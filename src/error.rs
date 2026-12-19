@@ -4,9 +4,17 @@ use std::fmt;
 pub enum Error {
     UnknownColumn(String),
     DuplicateColumn(String),
-    LengthMismatch { column: String, expected: usize, found: usize },
+    LengthMismatch {
+        column: String,
+        expected: usize,
+        found: usize,
+    },
     TypeMismatch(String),
     Overflow(String),
+    /// The backend cannot run this plan; another one can.
+    Unsupported(String),
+    /// Machine code could not be generated or loaded on this host.
+    Codegen(String),
 }
 
 impl fmt::Display for Error {
@@ -19,6 +27,8 @@ impl fmt::Display for Error {
             }
             Error::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
             Error::Overflow(what) => write!(f, "integer overflow in {what}"),
+            Error::Unsupported(what) => write!(f, "unsupported plan: {what}"),
+            Error::Codegen(msg) => write!(f, "code generation failed: {msg}"),
         }
     }
 }

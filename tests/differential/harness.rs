@@ -14,9 +14,16 @@ const REL_TOL: f64 = 1e-9;
 /// Far longer than the largest generated case needs, so only a hang reaches this.
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
+/// Makes the case for a seed: `Case::from_seed`, or one that keeps to a shape.
+pub type Generator = fn(u64) -> Case;
+
 /// `Err` describes the disagreement and names the seed that reproduces it.
-pub fn check(backend: &'static (dyn Backend + Sync), seed: u64) -> Result<(), String> {
-    let Case { table, query } = Case::from_seed(seed);
+pub fn check(
+    backend: &'static (dyn Backend + Sync),
+    generate: Generator,
+    seed: u64,
+) -> Result<(), String> {
+    let Case { table, query } = generate(seed);
     let plan = bind(&table, &query)
         .unwrap_or_else(|e| panic!("seed {seed}: generated query does not bind: {e}\n{query:#?}"));
     let expected = Reference
@@ -45,9 +52,13 @@ pub fn check(backend: &'static (dyn Backend + Sync), seed: u64) -> Result<(), St
     ))
 }
 
-pub fn assert_agrees(backend: &'static (dyn Backend + Sync), seeds: std::ops::Range<u64>) {
+pub fn assert_agrees(
+    backend: &'static (dyn Backend + Sync),
+    generate: Generator,
+    seeds: std::ops::Range<u64>,
+) {
     for seed in seeds {
-        if let Err(report) = check(backend, seed) {
+        if let Err(report) = check(backend, generate, seed) {
             panic!("{report}");
         }
     }

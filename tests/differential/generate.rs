@@ -21,6 +21,30 @@ impl Case {
         let table = Table::new(columns).expect("columns have one length and distinct names");
         Self { table, query }
     }
+
+    /// One `i64` comparison and one `i64` sum, with no group-by: a shape that
+    /// `from_seed` seldom produces.
+    pub fn filtered_sum(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let rows = row_count(&mut rng);
+        let mut columns = vec![("filter".to_owned(), i64_column(&mut rng, rows))];
+        let summand = loop {
+            let column = i64_column(&mut rng, rows);
+            if is_summable(&column) {
+                break column;
+            }
+        };
+        columns.push(("sum".to_owned(), summand));
+
+        let filter = comparison(&mut rng, &columns[..1]);
+        // Sometimes one column is both filtered and summed.
+        let summed = usize::from(!is_summable(&columns[0].1) || rng.below(4) > 0);
+        let query =
+            Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone()));
+        columns.rotate_left(rng.below(2));
+        let table = Table::new(columns).expect("columns have one length and distinct names");
+        Self { table, query }
+    }
 }
 
 /// SplitMix64 (Steele, Lea, Flood: "Fast Splittable Pseudorandom Number
@@ -45,10 +69,9 @@ impl Rng {
     }
 }
 
-/// One column of each type, then up to three more, in random order.
-fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
+fn row_count(rng: &mut Rng) -> usize {
     // Batch-at-a-time code breaks one row either side of a power of two.
-    let rows = match rng.below(40) {
+    match rng.below(40) {
         // Few, because they take most of the running time.
         0 => (8192 << rng.below(4)) - 1 + rng.below(3),
         n => match n % 8 {
@@ -58,7 +81,12 @@ fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
             4 | 5 => (32 << rng.below(8)) - 1 + rng.below(3),
             _ => rng.below(4096),
         },
-    };
+    }
+}
+
+/// One column of each type, then up to three more, in random order.
+fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
+    let rows = row_count(rng);
     let mut kinds = vec![0, 1, 2];
     for _ in 0..rng.below(4) {
         kinds.insert(rng.below(kinds.len() + 1), rng.below(3));
@@ -128,6 +156,14 @@ fn str_column(rng: &mut Rng, rows: usize) -> Column {
     })))
 }
 
+fn is_summable(column: &Column) -> bool {
+    match column {
+        Column::I64(v) => v.iter().all(|x| x.unsigned_abs() <= MAX_SUMMABLE),
+        Column::F64(_) => true,
+        Column::Dict(_) => false,
+    }
+}
+
 fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
     let keys: Vec<&str> = columns
         .iter()
@@ -136,14 +172,7 @@ fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
         .collect();
     let numeric: Vec<&(String, Column)> =
         columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
-    let summable: Vec<&(String, Column)> = numeric
-        .iter()
-        .copied()
-        .filter(|(_, c)| match c {
-            Column::I64(v) => v.iter().all(|x| x.unsigned_abs() <= MAX_SUMMABLE),
-            _ => true,
-        })
-        .collect();
+    let summable: Vec<&(String, Column)> = columns.iter().filter(|(_, c)| is_summable(c)).collect();
 
     let mut query = Query::new();
     if rng.below(4) > 0 {

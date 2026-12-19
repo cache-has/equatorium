@@ -7,8 +7,8 @@ mod harness;
 use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
-    Backend, BoundPred, CmpOp, Column, Error, Literal, Plan, Pred, Reference, ResultSet, Table,
-    Vectorised, bind,
+    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, Error, Literal, NumType, Plan, Pred,
+    Reference, ResultSet, Table, Vectorised, bind,
 };
 use generate::Case;
 use harness::{assert_agrees, check};
@@ -55,12 +55,19 @@ fn with_filter_edit(
 
 #[test]
 fn reference_agrees_with_itself() {
-    assert_agrees(&Reference, SEEDS);
+    assert_agrees(&Reference, Case::from_seed, SEEDS);
 }
 
 #[test]
 fn vectorised_agrees_with_reference() {
-    assert_agrees(&Vectorised, SEEDS);
+    assert_agrees(&Vectorised, Case::from_seed, SEEDS);
+}
+
+/// `Compiled` returns an error for a plan it cannot run, and an error is a
+/// disagreement, so every one of these cases ran as generated code.
+#[test]
+fn compiled_agrees_with_reference_on_filtered_sums() {
+    assert_agrees(&Compiled, Case::filtered_sum, SEEDS);
 }
 
 #[test]
@@ -119,7 +126,9 @@ fn broken_backends_are_caught() {
         },
     ];
     for backend in &BROKEN {
-        let caught = SEEDS.filter_map(|seed| check(backend, seed).err().map(|r| (seed, r))).next();
+        let caught = SEEDS
+            .filter_map(|seed| check(backend, Case::from_seed, seed).err().map(|r| (seed, r)))
+            .next();
         let (seed, report) = caught.unwrap_or_else(|| panic!("`{}` went unnoticed", backend.name));
         assert!(report.contains(&format!("seed: {seed}\n")), "{report}");
     }
@@ -128,7 +137,7 @@ fn broken_backends_are_caught() {
 #[test]
 fn a_panicking_backend_reports_its_seed() {
     static BACKEND: Broken = Broken { name: "panics", run: |_, _| panic!("deliberate") };
-    let report = check(&BACKEND, 7).unwrap_err();
+    let report = check(&BACKEND, Case::from_seed, 7).unwrap_err();
     assert!(report.contains("seed: 7\n") && report.contains("panicked"), "{report}");
 }
 
@@ -142,7 +151,7 @@ fn a_backend_that_never_returns_reports_its_seed() {
             }
         },
     };
-    let report = check(&BACKEND, 7).unwrap_err();
+    let report = check(&BACKEND, Case::from_seed, 7).unwrap_err();
     assert!(report.contains("seed: 7\n") && report.contains("still running"), "{report}");
 }
 
@@ -278,4 +287,37 @@ fn generated_cases_cover_the_edges() {
     wanted.extend((1..=4).map(|n| format!("{n} aggregates")));
     let missing: Vec<_> = wanted.iter().filter(|w| !seen.contains(*w)).collect();
     assert!(missing.is_empty(), "never generated: {missing:?}");
+}
+
+#[test]
+fn generated_filtered_sums_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::filtered_sum(seed);
+        let plan = bind(&table, &query).unwrap();
+        let Some(BoundPred::CmpI64 { col, op, value }) = plan.filter else {
+            panic!("seed {seed}: not a single i64 comparison: {plan:?}")
+        };
+        let Column::I64(values) = table.column(col) else { unreachable!("bind checked this") };
+        let some_pass = !Reference.execute(&table, &plan).unwrap().rows.is_empty();
+        let rows = table.rows();
+        // Separates `<` from `<=`, and each from the other operators.
+        if values.contains(&value) && values.iter().any(|&v| v < value) {
+            seen.insert(format!("{op:?} with a stored literal"));
+        }
+        let edges = [
+            ("no rows", rows == 0),
+            ("rows, none passing", rows > 0 && !some_pass),
+            ("rows, some passing", some_pass),
+            ("literal MIN", value == i64::MIN),
+            ("literal MAX", value == i64::MAX),
+            ("a power of two", rows > 30 && rows.is_power_of_two()),
+            ("one below a power of two", rows > 30 && (rows + 1).is_power_of_two()),
+            ("one above a power of two", rows > 30 && (rows - 1).is_power_of_two()),
+            ("one column for both", plan.aggs == [BoundAgg::Sum(col, NumType::I64)]),
+        ];
+        seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| name.to_string()));
+    }
+    // Six operators and nine edges.
+    assert_eq!(seen.len(), 15, "only generated: {seen:?}");
 }

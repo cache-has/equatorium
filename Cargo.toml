@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cranelift = { version = "0.136.7", features = ["jit", "module"] }
 
 [[bench]]
 name = "backends"

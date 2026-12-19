@@ -12,12 +12,15 @@ let plan = bind(&table, &query)?;
 let result = Vectorised.execute(&table, &plan)?;
 ```
 
-There are two backends. `Reference` runs a row at a time and is the correctness
+There are three backends. `Reference` runs a row at a time and is the correctness
 oracle. `Vectorised` runs batches of 1024 rows: filters narrow a list of selected
 row positions, each selected row gets a group number, then each aggregate loops
 over the selected values. Group numbers come from an array when the group-by
 columns are dictionary-encoded and have few possible combinations, and from a
-hash table otherwise. A compiled backend comes later.
+hash table otherwise. `Compiled` generates machine code for each query with
+Cranelift: one loop over the rows, with the comparison and its literal built into
+the instructions. So far it covers a single `i64` comparison as the filter and one
+`i64` sum with no group-by, and returns `Error::Unsupported` for anything else.
 
 `tests/differential/` checks any backend against `Reference` on seeded random
 tables and queries. A disagreement prints the seed, the plan and the first

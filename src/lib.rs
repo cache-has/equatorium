@@ -3,9 +3,11 @@
 //! A query is bound against a table into a [`Plan`]; every backend executes the
 //! same plan. [`Reference`] is the slow, obviously-correct backend that the
 //! others are tested against; [`Vectorised`] interprets the plan a batch of rows
-//! at a time.
+//! at a time; [`Compiled`] turns a plan into machine code, for one query shape
+//! so far.
 
 mod column;
+mod compiled;
 mod error;
 mod plan;
 mod query;
@@ -15,6 +17,7 @@ mod table;
 mod vectorised;
 
 pub use column::{Column, DataType, DictColumn};
+pub use compiled::Compiled;
 pub use error::Error;
 pub use plan::{BoundAgg, BoundPred, NumType, Plan, bind};
 pub use query::{Aggregate, CmpOp, Literal, Pred, Query};
