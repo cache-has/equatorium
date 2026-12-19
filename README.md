@@ -31,9 +31,10 @@ result row that differs.
 
 `benches/backends.rs` times the backends on one fixed query, with a new random
 table for every run, and checks that they agree on each. `benches/crossover.rs`
-times `Compiled` against `Vectorised` on a filtered sum over a range of table
-sizes, with compile time also measured alone, to find the row count at which
-compiling pays.
+times `Compiled` against `Vectorised` on a filtered sum, ungrouped and grouped by
+a string column, over a range of table sizes, to find the row count at which
+compiling pays. Compile time is also measured alone, as is the cost of setting up
+the groups and building the result.
 
 ```sh
 cargo test
