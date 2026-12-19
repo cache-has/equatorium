@@ -15,6 +15,10 @@ let result = Reference.execute(&table, &plan)?;
 Today there is one backend, `Reference`, which is the correctness oracle. A
 vectorised interpreter and a compiled backend come next.
 
+`tests/differential/` checks any backend against `Reference` on seeded random
+tables and queries. A disagreement prints the seed, the plan and the first
+result row that differs.
+
 ```sh
 cargo test
 ```

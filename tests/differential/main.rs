@@ -1,0 +1,212 @@
+//! Differential testing: every backend must agree with `Reference` on
+//! generated cases. The broken backends show that a disagreement is noticed.
+
+mod generate;
+mod harness;
+
+use std::collections::BTreeSet;
+
+use equatorium::{
+    Backend, BoundPred, CmpOp, Column, Error, Literal, Plan, Pred, Reference, ResultSet, Table,
+    bind,
+};
+use generate::Case;
+use harness::{assert_agrees, check};
+
+const SEEDS: std::ops::Range<u64> = 0..2000;
+
+struct Broken {
+    name: &'static str,
+    run: fn(&Table, &Plan) -> Result<ResultSet, Error>,
+}
+
+impl Backend for Broken {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+        (self.run)(table, plan)
+    }
+}
+
+/// Runs `Reference` with every comparison in the filter rewritten by `edit`.
+fn with_filter_edit(
+    table: &Table,
+    plan: &Plan,
+    edit: fn(&mut BoundPred),
+) -> Result<ResultSet, Error> {
+    fn walk(pred: &mut BoundPred, edit: fn(&mut BoundPred)) {
+        match pred {
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                walk(a, edit);
+                walk(b, edit);
+            }
+            BoundPred::Not(a) => walk(a, edit),
+            _ => edit(pred),
+        }
+    }
+    let mut plan = plan.clone();
+    if let Some(filter) = &mut plan.filter {
+        walk(filter, edit);
+    }
+    Reference.execute(table, &plan)
+}
+
+#[test]
+fn reference_agrees_with_itself() {
+    assert_agrees(&Reference, SEEDS);
+}
+
+#[test]
+fn broken_backends_are_caught() {
+    let broken = [
+        Broken {
+            name: "ignores the filter",
+            run: |table, plan| Reference.execute(table, &Plan { filter: None, ..plan.clone() }),
+        },
+        Broken {
+            name: "drops the last group",
+            run: |table, plan| {
+                let mut result = Reference.execute(table, plan)?;
+                result.rows.pop();
+                Ok(result)
+            },
+        },
+        Broken {
+            name: "integer < includes equality",
+            run: |table, plan| {
+                with_filter_edit(table, plan, |p| {
+                    if let BoundPred::CmpI64 { op: op @ CmpOp::Lt, .. } = p {
+                        *op = CmpOp::Le;
+                    }
+                })
+            },
+        },
+        Broken {
+            name: "float < includes equality",
+            run: |table, plan| {
+                with_filter_edit(table, plan, |p| {
+                    if let BoundPred::CmpF64 { op: op @ CmpOp::Lt, .. } = p {
+                        *op = CmpOp::Le;
+                    }
+                })
+            },
+        },
+        Broken {
+            name: "absent string treated as code 0",
+            run: |table, plan| {
+                with_filter_edit(table, plan, |p| {
+                    if let BoundPred::CodeEq { code: code @ None, .. } = p {
+                        *code = Some(0);
+                    }
+                })
+            },
+        },
+        Broken {
+            name: "fails on an empty table",
+            run: |table, plan| {
+                if table.rows() == 0 {
+                    return Err(Error::Overflow("nothing".into()));
+                }
+                Reference.execute(table, plan)
+            },
+        },
+    ];
+    for backend in &broken {
+        let caught = SEEDS.filter_map(|seed| check(backend, seed).err().map(|r| (seed, r))).next();
+        let (seed, report) = caught.unwrap_or_else(|| panic!("`{}` went unnoticed", backend.name));
+        assert!(report.contains(&format!("seed: {seed}\n")), "{report}");
+    }
+}
+
+#[test]
+fn a_panicking_backend_reports_its_seed() {
+    let backend = Broken { name: "panics", run: |_, _| panic!("deliberate") };
+    let report = check(&backend, 7).unwrap_err();
+    assert!(report.contains("seed: 7\n") && report.contains("panicked"), "{report}");
+}
+
+#[test]
+fn a_seed_reproduces_its_case() {
+    for seed in 0..100 {
+        let (a, b) = (Case::from_seed(seed), Case::from_seed(seed));
+        assert_eq!((a.table, a.query), (b.table, b.query), "seed {seed}");
+    }
+}
+
+/// Agreement only means something for shapes the generator really produces.
+#[test]
+fn generated_cases_cover_the_edges() {
+    fn note(pred: &Pred, table: &Table, seen: &mut BTreeSet<String>) {
+        match pred {
+            Pred::And(a, b) => {
+                seen.insert("and".into());
+                note(a, table, seen);
+                note(b, table, seen);
+            }
+            Pred::Or(a, b) => {
+                seen.insert("or".into());
+                note(a, table, seen);
+                note(b, table, seen);
+            }
+            Pred::Not(a) => {
+                seen.insert("not".into());
+                note(a, table, seen);
+            }
+            Pred::Cmp { column, op, value } => {
+                let kind = match (value, table.column(table.index_of(column).unwrap())) {
+                    (Literal::I64(_), _) => "i64",
+                    (Literal::F64(_), _) => "f64",
+                    (Literal::Str(s), Column::Dict(d)) if d.code_of(s).is_some() => "present str",
+                    (Literal::Str(_), _) => "absent str",
+                };
+                seen.insert(format!("{kind} {op:?}"));
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::from_seed(seed);
+        let plan = bind(&table, &query).unwrap();
+        let groups = Reference.execute(&table, &plan).unwrap().rows.len();
+        if let Some(filter) = &query.filter {
+            note(filter, &table, &mut seen);
+        }
+        seen.insert(format!("{} keys", plan.keys.len()));
+        seen.insert(format!("{} aggregates", plan.aggs.len()));
+        let edges = [
+            ("empty table", table.rows() == 0),
+            ("thousands of rows", table.rows() > 2000),
+            ("filter matches nothing", table.rows() > 0 && groups == 0),
+            ("keys but a single group", !plan.keys.is_empty() && groups == 1),
+            ("nearly unique groups", table.rows() > 1000 && groups * 10 > table.rows() * 9),
+        ];
+        seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| name.to_string()));
+    }
+
+    let mut wanted: Vec<String> = [
+        "and",
+        "or",
+        "not",
+        "present str Eq",
+        "present str Ne",
+        "absent str Eq",
+        "absent str Ne",
+        "empty table",
+        "thousands of rows",
+        "filter matches nothing",
+        "keys but a single group",
+        "nearly unique groups",
+    ]
+    .map(String::from)
+    .to_vec();
+    for op in ["Eq", "Ne", "Lt", "Le", "Gt", "Ge"] {
+        wanted.extend([format!("i64 {op}"), format!("f64 {op}")]);
+    }
+    wanted.extend((0..=3).map(|n| format!("{n} keys")));
+    wanted.extend((1..=4).map(|n| format!("{n} aggregates")));
+    let missing: Vec<_> = wanted.iter().filter(|w| !seen.contains(*w)).collect();
+    assert!(missing.is_empty(), "never generated: {missing:?}");
+}

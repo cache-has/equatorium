@@ -1,0 +1,211 @@
+//! Seeded random tables and queries. Every query binds, and no integer sum can
+//! overflow, so any error from a backend is a disagreement.
+
+use equatorium::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Table};
+
+/// Columns beyond this magnitude are never summed or averaged. At the largest
+/// row count the total stays below 2^53, so it fits `i64` and is exact in `f64`.
+const MAX_SUMMABLE: u64 = 1 << 40;
+
+pub struct Case {
+    pub table: Table,
+    pub query: Query,
+}
+
+impl Case {
+    pub fn from_seed(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let columns = columns(&mut rng);
+        let query = query(&mut rng, &columns);
+        let table = Table::new(columns).expect("columns have one length and distinct names");
+        Self { table, query }
+    }
+}
+
+/// SplitMix64 (Steele, Lea, Flood: "Fast Splittable Pseudorandom Number
+/// Generators", OOPSLA 2014). Adjacent seeds give unrelated streams.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+/// One column of each type, then up to three more, in random order.
+fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
+    let rows = match rng.below(8) {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2 + rng.below(30),
+        // Batch-at-a-time code breaks one row either side of a power of two.
+        4 | 5 => (32 << rng.below(8)) - 1 + rng.below(3),
+        _ => rng.below(4096),
+    };
+    let mut kinds = vec![0, 1, 2];
+    for _ in 0..rng.below(4) {
+        kinds.insert(rng.below(kinds.len() + 1), rng.below(3));
+    }
+    kinds.rotate_left(rng.below(3));
+    kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| match kind {
+            0 => (format!("i{i}"), i64_column(rng, rows)),
+            1 => (format!("f{i}"), f64_column(rng, rows)),
+            _ => (format!("s{i}"), str_column(rng, rows)),
+        })
+        .collect()
+}
+
+/// How many values a column may draw from: one up to nearly all-distinct.
+fn cardinality(rng: &mut Rng, rows: usize) -> usize {
+    match rng.below(5) {
+        0 => 1,
+        1 => 2,
+        2 => 3 + rng.below(14),
+        3 => 1 + rng.below(rows + 1),
+        _ => 8 * rows + 1,
+    }
+}
+
+fn i64_column(rng: &mut Rng, rows: usize) -> Column {
+    let card = cardinality(rng, rows);
+    let base = rng.below(2000) as i64 - 1000;
+    let stride = *rng.pick(&[1, 1, 7, 1 << 20]);
+    let extreme = rng.below(4) == 0;
+    Column::I64(
+        (0..rows)
+            .map(|_| match (extreme, rng.below(card) as i64) {
+                (false, k) => base + k * stride,
+                (true, 0) => i64::MIN,
+                (true, 1) => i64::MAX,
+                // An odd multiplier spreads k over all 64 bits without collisions.
+                (true, k) => k.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64),
+            })
+            .collect(),
+    )
+}
+
+/// Multiples of 2^-10 below 2^11, so sums are exact in any order. With
+/// arbitrary floats a sum that cancels to near zero would exceed any relative
+/// tolerance and report two correct backends as different.
+fn f64_column(rng: &mut Rng, rows: usize) -> Column {
+    let card = cardinality(rng, rows);
+    let base = rng.below(1 << 21) as i64 - (1 << 20);
+    Column::F64((0..rows).map(|_| (base + rng.below(card) as i64) as f64 / 1024.0).collect())
+}
+
+fn str_column(rng: &mut Rng, rows: usize) -> Column {
+    let card = cardinality(rng, rows);
+    Column::Dict(DictColumn::from_strs((0..rows).map(|_| match rng.below(card) {
+        0 => String::new(),
+        k => format!("v{k}"),
+    })))
+}
+
+fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
+    let keys: Vec<&str> = columns
+        .iter()
+        .filter(|(_, c)| !matches!(c, Column::F64(_)))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let numeric: Vec<&(String, Column)> =
+        columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
+    let summable: Vec<&(String, Column)> = numeric
+        .iter()
+        .copied()
+        .filter(|(_, c)| match c {
+            Column::I64(v) => v.iter().all(|x| x.unsigned_abs() <= MAX_SUMMABLE),
+            _ => true,
+        })
+        .collect();
+
+    let mut query = Query::new();
+    if rng.below(4) > 0 {
+        query = query.filter(pred(rng, columns, 3));
+    }
+    // Drawn with replacement: grouping by a column twice is legal.
+    for _ in 0..rng.below(4) {
+        query = query.group_by(rng.pick(&keys));
+    }
+    for _ in 0..1 + rng.below(4) {
+        query = query.aggregate(match rng.below(5) {
+            0 => Aggregate::Count,
+            1 => Aggregate::Sum(rng.pick(&summable).0.clone()),
+            2 => Aggregate::Avg(rng.pick(&summable).0.clone()),
+            3 => Aggregate::Min(rng.pick(&numeric).0.clone()),
+            _ => Aggregate::Max(rng.pick(&numeric).0.clone()),
+        });
+    }
+    query
+}
+
+fn pred(rng: &mut Rng, columns: &[(String, Column)], depth: usize) -> Pred {
+    if depth == 0 {
+        return comparison(rng, columns);
+    }
+    match rng.below(5) {
+        0 => Pred::And(
+            Box::new(pred(rng, columns, depth - 1)),
+            Box::new(pred(rng, columns, depth - 1)),
+        ),
+        1 => Pred::Or(
+            Box::new(pred(rng, columns, depth - 1)),
+            Box::new(pred(rng, columns, depth - 1)),
+        ),
+        2 => Pred::Not(Box::new(pred(rng, columns, depth - 1))),
+        _ => comparison(rng, columns),
+    }
+}
+
+/// Literals usually come from the data or sit one step beside it: a literal
+/// equal to a stored value is what separates `<` from `<=`.
+fn comparison(rng: &mut Rng, columns: &[(String, Column)]) -> Pred {
+    let (name, column) = rng.pick(columns);
+    let row = (!column.is_empty()).then(|| rng.below(column.len()));
+    let any_op = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+    match column {
+        Column::I64(v) => {
+            let near = row.map_or(0, |r| v[r]);
+            let value = match rng.below(8) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                2 => near.saturating_sub(1),
+                3 => near.saturating_add(1),
+                _ => near,
+            };
+            Pred::cmp(name, *rng.pick(&any_op), Literal::I64(value))
+        }
+        Column::F64(v) => {
+            let near = row.map_or(0.0, |r| v[r]);
+            let value = match rng.below(8) {
+                0 => -1e12,
+                1 => 1e12,
+                2 => near - 1.0 / 2048.0,
+                3 => near + 1.0 / 2048.0,
+                _ => near,
+            };
+            Pred::cmp(name, *rng.pick(&any_op), Literal::F64(value))
+        }
+        Column::Dict(d) => {
+            let value = match row {
+                Some(r) if rng.below(4) > 0 => &d.values()[d.codes()[r] as usize],
+                _ => "absent",
+            };
+            Pred::cmp(name, *rng.pick(&any_op[..2]), Literal::Str(value.to_owned()))
+        }
+    }
+}
