@@ -71,6 +71,11 @@ fn compiled_agrees_with_reference_on_filtered_sums() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_grouped_sums() {
+    assert_agrees(&Compiled, Case::grouped_sum, SEEDS);
+}
+
+#[test]
 fn broken_backends_are_caught() {
     static BROKEN: [Broken; 6] = [
         Broken {
@@ -320,4 +325,37 @@ fn generated_filtered_sums_cover_the_edges() {
     }
     // Six operators and nine edges.
     assert_eq!(seen.len(), 15, "only generated: {seen:?}");
+}
+
+#[test]
+fn generated_grouped_sums_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::grouped_sum(seed);
+        let plan = bind(&table, &query).unwrap();
+        let (Some(BoundPred::CmpI64 { .. }), [key], [BoundAgg::Sum(_, NumType::I64)]) =
+            (&plan.filter, &plan.keys[..], &plan.aggs[..])
+        else {
+            panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
+        };
+        let Column::Dict(key) = table.column(*key) else {
+            panic!("seed {seed}: the key is not a string column")
+        };
+        let rows = table.rows();
+        let possible = key.values().len();
+        let found = Reference.execute(&table, &plan).unwrap().rows.len();
+        let edges = [
+            ("no rows", rows == 0),
+            ("rows, none passing", rows > 0 && found == 0),
+            ("some groups with no passing row", 0 < found && found < possible),
+            ("every group with a passing row", possible > 1 && found == possible),
+            ("a single possible group", possible == 1),
+            // Codes that do not fit one byte.
+            ("over 1000 groups found", found > 1000),
+            ("large table", rows > 8000),
+            ("neighbouring rows in one group", key.codes().windows(2).any(|w| w[0] == w[1])),
+        ];
+        seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
+    }
+    assert_eq!(seen.len(), 8, "only generated: {seen:?}");
 }

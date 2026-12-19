@@ -37,6 +37,64 @@ fn a_sum_of_zero_is_not_an_empty_result() {
     assert_eq!(result.rows, [vec![Value::I64(0)]]);
 }
 
+/// `sum(x)` grouped by `k`, over the rows where `x` is not 5.
+fn grouped_sum(rows: &[(&str, i64)]) -> Result<Vec<Vec<Value>>, Error> {
+    let table = Table::new(vec![
+        ("k", Column::Dict(DictColumn::from_strs(rows.iter().map(|(k, _)| k)))),
+        ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
+    ])
+    .unwrap();
+    let query = Query::new()
+        .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
+        .group_by("k")
+        .aggregate(Aggregate::Sum("x".into()));
+    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+}
+
+fn group(key: &str, sum: i64) -> Vec<Value> {
+    vec![Value::Str(key.into()), Value::I64(sum)]
+}
+
+#[test]
+fn a_sum_that_overflows_in_one_group_is_an_error() {
+    let overflow = Err(Error::Overflow("sum(x)".into()));
+    assert_eq!(grouped_sum(&[("a", 1), ("b", i64::MAX), ("a", 2), ("b", 1)]), overflow);
+    // Overflow on a row that is not the last, in a group whose total would fit.
+    assert_eq!(grouped_sum(&[("b", i64::MIN), ("b", -1), ("b", 1), ("a", 2)]), overflow);
+
+    // The same values in different groups do not overflow.
+    assert_eq!(
+        grouped_sum(&[("a", i64::MAX), ("b", 1)]),
+        Ok(vec![group("a", i64::MAX), group("b", 1)])
+    );
+    // The row that would overflow is filtered out.
+    assert_eq!(
+        grouped_sum(&[("a", i64::MAX), ("a", 5), ("b", 1)]),
+        Ok(vec![group("a", i64::MAX), group("b", 1)])
+    );
+}
+
+#[test]
+fn a_group_appears_only_if_a_row_passed() {
+    // Both sums are 0, but every row of `none` fails the filter.
+    assert_eq!(
+        grouped_sum(&[("none", 5), ("zero", -1), ("zero", 1), ("none", 5), ("zero", 5)]),
+        Ok(vec![group("zero", 0)])
+    );
+}
+
+#[test]
+fn the_group_by_column_has_a_size_limit() {
+    let sum_over = |distinct: i64| {
+        let keys: Vec<String> = (0..distinct).map(|i| format!("{i:04}")).collect();
+        let rows: Vec<(&str, i64)> = keys.iter().map(String::as_str).zip(10..).collect();
+        grouped_sum(&rows)
+    };
+    let expected: Vec<_> = (0..4096).map(|i| group(&format!("{i:04}"), 10 + i)).collect();
+    assert_eq!(sum_over(4096), Ok(expected));
+    assert!(matches!(sum_over(4097), Err(Error::Unsupported(_))));
+}
+
 #[test]
 fn a_plan_outside_the_shape_is_unsupported() {
     let table = Table::new(vec![
@@ -55,6 +113,10 @@ fn a_plan_outside_the_shape_is_unsupported() {
         Query::new().filter(Pred::Not(Box::new(i_is_1()))).aggregate(sum()),
         filtered().filter(i_is_1()).aggregate(sum()),
         filtered().group_by("i").aggregate(sum()),
+        filtered().group_by("s").group_by("s").aggregate(sum()),
+        filtered().group_by("s"),
+        filtered().group_by("s").aggregate(sum()).aggregate(sum()),
+        Query::new().group_by("s").aggregate(sum()),
         filtered(),
         filtered().aggregate(sum()).aggregate(sum()),
         filtered().aggregate(Aggregate::Count),

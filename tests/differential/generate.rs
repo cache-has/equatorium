@@ -8,6 +8,9 @@ use equatorium::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Tab
 /// in `f64`.
 const MAX_SUMMABLE: u64 = 1 << 36;
 
+/// `Compiled` does not group by a column with more distinct strings than this.
+const MAX_COMPILED_GROUPS: usize = 4096;
+
 pub struct Case {
     pub table: Table,
     pub query: Query,
@@ -25,6 +28,15 @@ impl Case {
     /// One `i64` comparison and one `i64` sum, with no group-by: a shape that
     /// `from_seed` seldom produces.
     pub fn filtered_sum(seed: u64) -> Self {
+        Self::sum(seed, false)
+    }
+
+    /// The same, grouped by one string column.
+    pub fn grouped_sum(seed: u64) -> Self {
+        Self::sum(seed, true)
+    }
+
+    fn sum(seed: u64, grouped: bool) -> Self {
         let mut rng = Rng(seed);
         let rows = row_count(&mut rng);
         let mut columns = vec![("filter".to_owned(), i64_column(&mut rng, rows))];
@@ -39,9 +51,20 @@ impl Case {
         let filter = comparison(&mut rng, &columns[..1]);
         // Sometimes one column is both filtered and summed.
         let summed = usize::from(!is_summable(&columns[0].1) || rng.below(4) > 0);
-        let query =
+        let mut query =
             Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone()));
-        columns.rotate_left(rng.below(2));
+        if grouped {
+            let key = loop {
+                let column = str_column(&mut rng, rows);
+                if matches!(&column, Column::Dict(d) if d.values().len() <= MAX_COMPILED_GROUPS) {
+                    break column;
+                }
+            };
+            columns.push(("key".to_owned(), key));
+            query = query.group_by("key");
+        }
+        let first = rng.below(columns.len());
+        columns.rotate_left(first);
         let table = Table::new(columns).expect("columns have one length and distinct names");
         Self { table, query }
     }
