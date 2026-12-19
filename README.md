@@ -19,7 +19,8 @@ over the selected values. Group numbers come from an array when the group-by
 columns are dictionary-encoded and have few possible combinations, and from a
 hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparison and its literal built into
-the instructions. So far it covers a single `i64` comparison as the filter and one
+the instructions. The loop does not branch on the filter: a row that fails adds 0.
+So far it covers a single `i64` comparison as the filter and one
 `i64` sum with no group-by, and returns `Error::Unsupported` for anything else.
 
 `tests/differential/` checks any backend against `Reference` on seeded random

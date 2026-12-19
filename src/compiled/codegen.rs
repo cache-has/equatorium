@@ -88,16 +88,20 @@ impl Drop for CodeMemory {
 }
 
 /// ```text
-/// entry:    jump head(0, 0, NO_ROWS)
-/// head(at, total, status):
-///           if at < bytes: body else: done
-/// body:     if filter[at] op literal: add else: next(total, status)
-/// add:      new = total + sum[at]; if overflow: overflow else: next(new, SOME_ROWS)
-/// next(total, status):
-///           jump head(at + 8, total, status)
+/// entry:    jump head(-8, 0, NO_ROWS)
+/// head(before, total, status):
+///           at = before + 8; if at < bytes: body else: done
+/// body:     passes = filter[at] op literal
+///           new = total + (passes ? sum[at] : 0)
+///           if overflow: overflow else: head(at, new, status | passes)
 /// done:     *out = total; return status
 /// overflow: return OVERFLOW
 /// ```
+///
+/// The filter is not a branch, so there is none to mispredict (the predicated
+/// select of Boncz et al.: "MonetDB/X100", CIDR 2005). A row that fails adds 0,
+/// so only rows that pass can overflow. `at` starts one row early so that `head`
+/// can step it: each row then takes one jump, back to `head`.
 fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64) {
     let condition = match op {
         CmpOp::Eq => IntCC::Equal,
@@ -108,28 +112,31 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
         CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
     };
     let pointer = target.pointer_type();
+    let row_bytes = size_of::<i64>() as i64;
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
-    let [entry, head, body, add, next, done, overflow] = [(); 7].map(|()| b.create_block());
+    let [entry, head, body, done, overflow] = [(); 5].map(|()| b.create_block());
+    // Cold blocks are placed after the loop, so staying in it needs no extra jump.
+    b.set_cold_block(done);
+    b.set_cold_block(overflow);
 
     b.append_block_params_for_function_params(entry);
     let [filter, sum, bytes, out] = b.block_params(entry)[..] else {
         unreachable!("the signature has four parameters")
     };
-    let at = b.append_block_param(head, pointer);
+    let before = b.append_block_param(head, pointer);
     let total = b.append_block_param(head, types::I64);
     let status = b.append_block_param(head, types::I64);
-    let next_total = b.append_block_param(next, types::I64);
-    let next_status = b.append_block_param(next, types::I64);
 
     b.switch_to_block(entry);
-    let start = b.ins().iconst(pointer, 0);
+    let start = b.ins().iconst(pointer, -row_bytes);
     let zero = b.ins().iconst(types::I64, 0);
     let no_rows = b.ins().iconst(types::I64, NO_ROWS);
     let literal = b.ins().iconst(types::I64, literal);
     b.ins().jump(head, &[start.into(), zero.into(), no_rows.into()]);
 
     b.switch_to_block(head);
+    let at = b.ins().iadd_imm_s(before, row_bytes);
     let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
     b.ins().brif(more, body, &[], done, &[]);
 
@@ -137,18 +144,20 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     let address = b.ins().iadd(filter, at);
     let value = b.ins().load(types::I64, MemFlagsData::trusted(), address, 0);
     let passes = b.ins().icmp(condition, value, literal);
-    b.ins().brif(passes, add, &[], next, &[total.into(), status.into()]);
-
-    b.switch_to_block(add);
     let address = b.ins().iadd(sum, at);
     let value = b.ins().load(types::I64, MemFlagsData::trusted(), address, 0);
+    let value = b.ins().select(passes, value, zero);
     let (new_total, overflowed) = b.ins().sadd_overflow(total, value);
-    let some_rows = b.ins().iconst(types::I64, SOME_ROWS);
-    b.ins().brif(overflowed, overflow, &[], next, &[new_total.into(), some_rows.into()]);
-
-    b.switch_to_block(next);
-    let next_at = b.ins().iadd_imm_s(at, size_of::<i64>() as i64);
-    b.ins().jump(head, &[next_at.into(), next_total.into(), next_status.into()]);
+    // A comparison gives 0 or 1, which are NO_ROWS and SOME_ROWS.
+    let passed = b.ins().uextend(types::I64, passes);
+    let new_status = b.ins().bor(status, passed);
+    b.ins().brif(
+        overflowed,
+        overflow,
+        &[],
+        head,
+        &[at.into(), new_total.into(), new_status.into()],
+    );
 
     b.switch_to_block(done);
     b.ins().store(MemFlagsData::trusted(), total, out, 0);
