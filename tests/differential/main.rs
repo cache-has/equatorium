@@ -4,7 +4,7 @@
 mod generate;
 mod harness;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
     Backend, BoundPred, CmpOp, Column, Error, Literal, Plan, Pred, Reference, ResultSet, Table,
@@ -154,6 +154,24 @@ fn a_seed_reproduces_its_case() {
     }
 }
 
+/// Many distinct values, yet at least three rows in four hold one of the top three.
+fn is_skewed(column: &Column) -> bool {
+    fn counts<T: Eq + std::hash::Hash>(values: &[T]) -> Vec<usize> {
+        let mut counts = HashMap::new();
+        for value in values {
+            *counts.entry(value).or_insert(0) += 1;
+        }
+        counts.into_values().collect()
+    }
+    let mut counts = match column {
+        Column::I64(v) => counts(v),
+        Column::Dict(d) => counts(d.codes()),
+        Column::F64(_) => return false,
+    };
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    counts.len() >= 20 && counts[..3].iter().sum::<usize>() * 4 >= column.len() * 3
+}
+
 /// Agreement only means something for shapes the generator really produces.
 #[test]
 fn generated_cases_cover_the_edges() {
@@ -201,6 +219,10 @@ fn generated_cases_cover_the_edges() {
             _ => None,
         });
         let several = plan.keys.len() > 1;
+        let large = table.rows() > 8000;
+        let skewed_key = |wanted: fn(&Column) -> bool| {
+            plan.keys.iter().map(|&col| table.column(col)).any(|c| wanted(c) && is_skewed(c))
+        };
         let edges = [
             ("integer key", possible_keys.is_none()),
             ("few possible keys", several && possible_keys.is_some_and(|n| n > 1 && n < 1000)),
@@ -208,6 +230,15 @@ fn generated_cases_cover_the_edges() {
             ("possible key never seen", possible_keys.is_some_and(|n| n < 1000 && groups < n)),
             ("empty table", table.rows() == 0),
             ("thousands of rows", table.rows() > 2000),
+            ("large table, integer key", large && possible_keys.is_none()),
+            (
+                "large table, few possible keys",
+                large && possible_keys.is_some_and(|n| n > 1 && n < 1000),
+            ),
+            ("skewed integer key", skewed_key(|c| matches!(c, Column::I64(_)))),
+            ("skewed string key", skewed_key(|c| matches!(c, Column::Dict(_)))),
+            // So many that groups are still arriving long after the first batch.
+            ("skewed key, thousands of groups", groups > 2000 && skewed_key(|_| true)),
             ("filter matches nothing", table.rows() > 0 && groups == 0),
             ("keys but a single group", !plan.keys.is_empty() && groups == 1),
             ("nearly unique groups", table.rows() > 1000 && groups * 10 > table.rows() * 9),
@@ -225,6 +256,11 @@ fn generated_cases_cover_the_edges() {
         "absent str Ne",
         "empty table",
         "thousands of rows",
+        "large table, integer key",
+        "large table, few possible keys",
+        "skewed integer key",
+        "skewed string key",
+        "skewed key, thousands of groups",
         "filter matches nothing",
         "keys but a single group",
         "nearly unique groups",

@@ -3,9 +3,10 @@
 
 use equatorium::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Table};
 
-/// Columns beyond this magnitude are never summed or averaged. At the largest
-/// row count the total stays below 2^53, so it fits `i64` and is exact in `f64`.
-const MAX_SUMMABLE: u64 = 1 << 40;
+/// Columns beyond this magnitude are never summed or averaged. Over the largest
+/// table, 65,537 rows, the total stays below 2^53, so it fits `i64` and is exact
+/// in `f64`.
+const MAX_SUMMABLE: u64 = 1 << 36;
 
 pub struct Case {
     pub table: Table,
@@ -46,13 +47,17 @@ impl Rng {
 
 /// One column of each type, then up to three more, in random order.
 fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
-    let rows = match rng.below(8) {
-        0 => 0,
-        1 => 1,
-        2 | 3 => 2 + rng.below(30),
-        // Batch-at-a-time code breaks one row either side of a power of two.
-        4 | 5 => (32 << rng.below(8)) - 1 + rng.below(3),
-        _ => rng.below(4096),
+    // Batch-at-a-time code breaks one row either side of a power of two.
+    let rows = match rng.below(40) {
+        // Few, because they take most of the running time.
+        0 => (8192 << rng.below(4)) - 1 + rng.below(3),
+        n => match n % 8 {
+            0 => 0,
+            1 => 1,
+            2 | 3 => 2 + rng.below(30),
+            4 | 5 => (32 << rng.below(8)) - 1 + rng.below(3),
+            _ => rng.below(4096),
+        },
     };
     let mut kinds = vec![0, 1, 2];
     for _ in 0..rng.below(4) {
@@ -70,25 +75,34 @@ fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
         .collect()
 }
 
-/// How many values a column may draw from: one up to nearly all-distinct.
-fn cardinality(rng: &mut Rng, rows: usize) -> usize {
-    match rng.below(5) {
+/// Which of a column's possible values each row holds. There are from one to
+/// nearly all-distinct of them, drawn evenly or with most rows on the first few.
+fn draws(rng: &mut Rng, rows: usize) -> Vec<usize> {
+    let card = match rng.below(5) {
         0 => 1,
         1 => 2,
         2 => 3 + rng.below(14),
         3 => 1 + rng.below(rows + 1),
         _ => 8 * rows + 1,
-    }
+    };
+    let skewed = rng.below(4) == 0;
+    let common = card.min(1 + rng.below(3));
+    (0..rows)
+        .map(|_| {
+            let from = if skewed && rng.below(16) > 0 { common } else { card };
+            rng.below(from)
+        })
+        .collect()
 }
 
 fn i64_column(rng: &mut Rng, rows: usize) -> Column {
-    let card = cardinality(rng, rows);
     let base = rng.below(2000) as i64 - 1000;
     let stride = *rng.pick(&[1, 1, 7, 1 << 20]);
     let extreme = rng.below(4) == 0;
     Column::I64(
-        (0..rows)
-            .map(|_| match (extreme, rng.below(card) as i64) {
+        draws(rng, rows)
+            .into_iter()
+            .map(|k| match (extreme, k as i64) {
                 (false, k) => base + k * stride,
                 (true, 0) => i64::MIN,
                 (true, 1) => i64::MAX,
@@ -103,14 +117,12 @@ fn i64_column(rng: &mut Rng, rows: usize) -> Column {
 /// arbitrary floats a sum that cancels to near zero would exceed any relative
 /// tolerance and report two correct backends as different.
 fn f64_column(rng: &mut Rng, rows: usize) -> Column {
-    let card = cardinality(rng, rows);
     let base = rng.below(1 << 21) as i64 - (1 << 20);
-    Column::F64((0..rows).map(|_| (base + rng.below(card) as i64) as f64 / 1024.0).collect())
+    Column::F64(draws(rng, rows).into_iter().map(|k| (base + k as i64) as f64 / 1024.0).collect())
 }
 
 fn str_column(rng: &mut Rng, rows: usize) -> Column {
-    let card = cardinality(rng, rows);
-    Column::Dict(DictColumn::from_strs((0..rows).map(|_| match rng.below(card) {
+    Column::Dict(DictColumn::from_strs(draws(rng, rows).into_iter().map(|k| match k {
         0 => String::new(),
         k => format!("v{k}"),
     })))

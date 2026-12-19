@@ -11,7 +11,7 @@ use crate::generate::Case;
 
 const REL_TOL: f64 = 1e-9;
 
-/// Generated cases are small, so only a hang should reach this.
+/// Far longer than the largest generated case needs, so only a hang reaches this.
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// `Err` describes the disagreement and names the seed that reproduces it.
