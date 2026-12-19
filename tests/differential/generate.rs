@@ -127,7 +127,8 @@ fn columns(rng: &mut Rng) -> Vec<(String, Column)> {
 }
 
 /// Which of a column's possible values each row holds. There are from one to
-/// nearly all-distinct of them, drawn evenly or with most rows on the first few.
+/// nearly all-distinct of them, drawn evenly or with most rows on the first few,
+/// in random order or sorted.
 fn draws(rng: &mut Rng, rows: usize) -> Vec<usize> {
     let card = match rng.below(5) {
         0 => 1,
@@ -138,12 +139,16 @@ fn draws(rng: &mut Rng, rows: usize) -> Vec<usize> {
     };
     let skewed = rng.below(4) == 0;
     let common = card.min(1 + rng.below(3));
-    (0..rows)
+    let mut draws: Vec<usize> = (0..rows)
         .map(|_| {
             let from = if skewed && rng.below(16) > 0 { common } else { card };
             rng.below(from)
         })
-        .collect()
+        .collect();
+    if rng.below(4) == 0 {
+        draws.sort_unstable();
+    }
+    draws
 }
 
 fn i64_column(rng: &mut Rng, rows: usize) -> Column {

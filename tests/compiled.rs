@@ -83,6 +83,26 @@ fn a_group_appears_only_if_a_row_passed() {
     );
 }
 
+/// Rows that stay in one group for long run in a loop of their own, which sets a
+/// group aside when the next begins and must pick it up again.
+#[test]
+fn a_group_that_comes_back_continues_its_sum() {
+    let stretch = |key, first, rest| {
+        let mut rows = vec![(key, rest); 20];
+        rows[0].1 = first;
+        rows
+    };
+    let returning = |again| {
+        grouped_sum(
+            &[stretch("a", i64::MAX, 0), stretch("b", 5, 5), stretch("a", again, 5)].concat(),
+        )
+    };
+    // Every row of `b` fails the filter, as do those of `a` when it comes back.
+    assert_eq!(returning(5), Ok(vec![group("a", i64::MAX)]));
+    assert_eq!(returning(-1), Ok(vec![group("a", i64::MAX - 1)]));
+    assert_eq!(returning(1), Err(Error::Overflow("sum(x)".into())));
+}
+
 #[test]
 fn the_group_by_column_has_a_size_limit() {
     let sum_over = |distinct: i64| {

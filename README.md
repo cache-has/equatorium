@@ -22,8 +22,11 @@ Cranelift: one loop over the rows, with the comparison and its literal built int
 the instructions. The loop does not branch on the filter: a row that fails adds 0.
 So far it covers a single `i64` comparison as the filter and one `i64` sum, either
 ungrouped or grouped by one string column of at most 4096 distinct values, whose
-dictionary codes index an array of sums. It returns `Error::Unsupported` for
-anything else.
+dictionary codes index an array of sums. A grouped query gets one of two loops. One
+updates the array on every row. The other keeps the current group's sum in
+registers until the group changes, and is used when a sample of the column shows
+at most a fifth of neighbouring rows in different groups, as in a sorted column.
+Anything else returns `Error::Unsupported`.
 
 `tests/differential/` checks any backend against `Reference` on seeded random
 tables and queries. A disagreement prints the seed, the plan and the first

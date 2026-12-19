@@ -344,9 +344,13 @@ fn generated_grouped_sums_cover_the_edges() {
         let rows = table.rows();
         let possible = key.values().len();
         let found = Reference.execute(&table, &plan).unwrap().rows.len();
+        let changes = key.codes().windows(2).filter(|w| w[0] != w[1]).count();
         let edges = [
             ("no rows", rows == 0),
             ("rows, none passing", rows > 0 && found == 0),
+            // Far to either side of the share at which `Compiled` changes loop.
+            ("many rows, group seldom changes", rows > 100 && changes > 1 && changes * 20 < rows),
+            ("many rows, group mostly changes", rows > 100 && changes * 2 > rows),
             ("some groups with no passing row", 0 < found && found < possible),
             ("every group with a passing row", possible > 1 && found == possible),
             ("a single possible group", possible == 1),
@@ -357,5 +361,5 @@ fn generated_grouped_sums_cover_the_edges() {
         ];
         seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
     }
-    assert_eq!(seen.len(), 8, "only generated: {seen:?}");
+    assert_eq!(seen.len(), 10, "only generated: {seen:?}");
 }
