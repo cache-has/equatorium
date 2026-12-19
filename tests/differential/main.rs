@@ -65,7 +65,7 @@ fn vectorised_agrees_with_reference() {
 
 #[test]
 fn broken_backends_are_caught() {
-    let broken = [
+    static BROKEN: [Broken; 6] = [
         Broken {
             name: "ignores the filter",
             run: |table, plan| Reference.execute(table, &Plan { filter: None, ..plan.clone() }),
@@ -118,7 +118,7 @@ fn broken_backends_are_caught() {
             },
         },
     ];
-    for backend in &broken {
+    for backend in &BROKEN {
         let caught = SEEDS.filter_map(|seed| check(backend, seed).err().map(|r| (seed, r))).next();
         let (seed, report) = caught.unwrap_or_else(|| panic!("`{}` went unnoticed", backend.name));
         assert!(report.contains(&format!("seed: {seed}\n")), "{report}");
@@ -127,9 +127,23 @@ fn broken_backends_are_caught() {
 
 #[test]
 fn a_panicking_backend_reports_its_seed() {
-    let backend = Broken { name: "panics", run: |_, _| panic!("deliberate") };
-    let report = check(&backend, 7).unwrap_err();
+    static BACKEND: Broken = Broken { name: "panics", run: |_, _| panic!("deliberate") };
+    let report = check(&BACKEND, 7).unwrap_err();
     assert!(report.contains("seed: 7\n") && report.contains("panicked"), "{report}");
+}
+
+#[test]
+fn a_backend_that_never_returns_reports_its_seed() {
+    static BACKEND: Broken = Broken {
+        name: "hangs",
+        run: |_, _| {
+            loop {
+                std::thread::park();
+            }
+        },
+    };
+    let report = check(&BACKEND, 7).unwrap_err();
+    assert!(report.contains("seed: 7\n") && report.contains("still running"), "{report}");
 }
 
 #[test]

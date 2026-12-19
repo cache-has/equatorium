@@ -1,7 +1,9 @@
 //! Runs a backend and `Reference` on the same generated case and describes the
 //! first difference.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::Duration;
 
 use equatorium::{Backend, Reference, ResultSet, bind};
 
@@ -9,8 +11,11 @@ use crate::generate::Case;
 
 const REL_TOL: f64 = 1e-9;
 
+/// Generated cases are small, so only a hang should reach this.
+const TIME_LIMIT: Duration = Duration::from_secs(2);
+
 /// `Err` describes the disagreement and names the seed that reproduces it.
-pub fn check(backend: &dyn Backend, seed: u64) -> Result<(), String> {
+pub fn check(backend: &'static (dyn Backend + Sync), seed: u64) -> Result<(), String> {
     let Case { table, query } = Case::from_seed(seed);
     let plan = bind(&table, &query)
         .unwrap_or_else(|e| panic!("seed {seed}: generated query does not bind: {e}\n{query:#?}"));
@@ -18,21 +23,29 @@ pub fn check(backend: &dyn Backend, seed: u64) -> Result<(), String> {
         .execute(&table, &plan)
         .unwrap_or_else(|e| panic!("seed {seed}: reference failed: {e}\n{query:#?}"));
 
-    // A kernel that indexes out of bounds must still report its seed.
-    let difference = match catch_unwind(AssertUnwindSafe(|| backend.execute(&table, &plan))) {
+    // On its own thread, so that a kernel that panics or never returns still
+    // reports its seed. A stuck thread cannot be stopped; it ends with the process.
+    let rows = table.rows();
+    let (sender, receiver) = channel();
+    thread::spawn({
+        let plan = plan.clone();
+        move || sender.send(backend.execute(&table, &plan))
+    });
+    let difference = match receiver.recv_timeout(TIME_LIMIT) {
         Ok(Ok(found)) if expected.approx_eq(&found, REL_TOL) => return Ok(()),
         Ok(Ok(found)) => first_difference(&expected, &found),
         Ok(Err(e)) => format!("returned an error: {e}"),
-        Err(_) => "panicked".to_owned(),
+        Err(RecvTimeoutError::Timeout) => format!("still running after {TIME_LIMIT:?}"),
+        Err(RecvTimeoutError::Disconnected) => "panicked".to_owned(),
     };
     Err(format!(
         "backend `{}` disagrees with reference\nseed: {seed}\ntable rows: {}\n{difference}\nplan: {plan:#?}",
         backend.name(),
-        table.rows(),
+        rows,
     ))
 }
 
-pub fn assert_agrees(backend: &dyn Backend, seeds: std::ops::Range<u64>) {
+pub fn assert_agrees(backend: &'static (dyn Backend + Sync), seeds: std::ops::Range<u64>) {
     for seed in seeds {
         if let Err(report) = check(backend, seed) {
             panic!("{report}");
