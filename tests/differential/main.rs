@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use equatorium::{
     Backend, BoundPred, CmpOp, Column, Error, Literal, Plan, Pred, Reference, ResultSet, Table,
-    bind,
+    Vectorised, bind,
 };
 use generate::Case;
 use harness::{assert_agrees, check};
@@ -56,6 +56,11 @@ fn with_filter_edit(
 #[test]
 fn reference_agrees_with_itself() {
     assert_agrees(&Reference, SEEDS);
+}
+
+#[test]
+fn vectorised_agrees_with_reference() {
+    assert_agrees(&Vectorised, SEEDS);
 }
 
 #[test]

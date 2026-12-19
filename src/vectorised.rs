@@ -1,0 +1,68 @@
+//! The vectorised interpreter: the plan is interpreted once per batch, and the
+//! work per row happens in loops over plain slices (Boncz, Zukowski, Nes:
+//! "MonetDB/X100: Hyper-Pipelining Query Execution", CIDR 2005).
+
+mod aggregate;
+mod filter;
+
+use std::ops::Range;
+
+use crate::{Backend, Column, Error, Plan, ResultSet, Table};
+use aggregate::Aggregation;
+use filter::{Selection, select};
+
+/// X100's trade-off: large enough to spread the cost of interpreting the plan,
+/// small enough for a batch to stay in cache. A starting point, not tuned here.
+const BATCH_ROWS: usize = 1024;
+
+pub struct Vectorised;
+
+impl Backend for Vectorised {
+    fn name(&self) -> &'static str {
+        "vectorised"
+    }
+
+    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+        let mut aggregation = Aggregation::new(plan);
+        for start in (0..table.rows()).step_by(BATCH_ROWS) {
+            let batch = Batch { table, rows: start..table.rows().min(start + BATCH_ROWS) };
+            let all = Selection::All(batch.rows.len() as u32);
+            let selected = match &plan.filter {
+                Some(pred) => select(&batch, pred, &all),
+                None => all,
+            };
+            aggregation.consume(&batch, &selected)?;
+        }
+        Ok(aggregation.finish(table))
+    }
+}
+
+/// A run of consecutive rows. The accessors return only the batch's part of a
+/// column, so a row position always counts from the start of the batch.
+struct Batch<'a> {
+    table: &'a Table,
+    rows: Range<usize>,
+}
+
+impl<'a> Batch<'a> {
+    fn i64s(&self, col: usize) -> &'a [i64] {
+        match self.table.column(col) {
+            Column::I64(v) => &v[self.rows.clone()],
+            _ => unreachable!("bind checked this column is I64"),
+        }
+    }
+
+    fn f64s(&self, col: usize) -> &'a [f64] {
+        match self.table.column(col) {
+            Column::F64(v) => &v[self.rows.clone()],
+            _ => unreachable!("bind checked this column is F64"),
+        }
+    }
+
+    fn codes(&self, col: usize) -> &'a [u32] {
+        match self.table.column(col) {
+            Column::Dict(d) => &d.codes()[self.rows.clone()],
+            _ => unreachable!("bind checked this column is dictionary-encoded"),
+        }
+    }
+}

@@ -9,11 +9,13 @@ let query = Query::new()
     .group_by("region")
     .aggregate(Aggregate::Sum("units".into()));
 let plan = bind(&table, &query)?;
-let result = Reference.execute(&table, &plan)?;
+let result = Vectorised.execute(&table, &plan)?;
 ```
 
-Today there is one backend, `Reference`, which is the correctness oracle. A
-vectorised interpreter and a compiled backend come next.
+There are two backends. `Reference` runs a row at a time and is the correctness
+oracle. `Vectorised` runs batches of 1024 rows: filters narrow a list of selected
+row positions, then each aggregate loops over the selected values. Its grouping
+still uses a standard-library hash map. A compiled backend comes later.
 
 `tests/differential/` checks any backend against `Reference` on seeded random
 tables and queries. A disagreement prints the seed, the plan and the first

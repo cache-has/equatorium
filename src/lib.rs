@@ -2,7 +2,8 @@
 //!
 //! A query is bound against a table into a [`Plan`]; every backend executes the
 //! same plan. [`Reference`] is the slow, obviously-correct backend that the
-//! others are tested against.
+//! others are tested against; [`Vectorised`] interprets the plan a batch of rows
+//! at a time.
 
 mod column;
 mod error;
@@ -11,6 +12,7 @@ mod query;
 mod reference;
 mod result;
 mod table;
+mod vectorised;
 
 pub use column::{Column, DataType, DictColumn};
 pub use error::Error;
@@ -19,6 +21,7 @@ pub use query::{Aggregate, CmpOp, Literal, Pred, Query};
 pub use reference::Reference;
 pub use result::{ResultSet, Value};
 pub use table::Table;
+pub use vectorised::Vectorised;
 
 pub trait Backend {
     fn name(&self) -> &'static str;
