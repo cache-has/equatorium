@@ -19,11 +19,21 @@ impl Selection {
         }
     }
 
+    /// Writes every row and steps past only those kept, so there is no branch to
+    /// mispredict (the predicated select of the X100 paper).
     fn filter(&self, mut keep: impl FnMut(u32) -> bool) -> Selection {
-        Selection::Rows(match self {
-            Selection::All(n) => (0..*n).filter(|&row| keep(row)).collect(),
-            Selection::Rows(rows) => rows.iter().copied().filter(|&row| keep(row)).collect(),
-        })
+        let mut out = vec![0; self.len()];
+        let mut kept = 0;
+        let mut write = |row: u32| {
+            out[kept] = row;
+            kept += usize::from(keep(row));
+        };
+        match self {
+            Selection::All(n) => (0..*n).for_each(&mut write),
+            Selection::Rows(rows) => rows.iter().copied().for_each(&mut write),
+        }
+        out.truncate(kept);
+        Selection::Rows(out)
     }
 
     /// The selected values of one column, packed together.
