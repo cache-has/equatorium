@@ -76,6 +76,11 @@ fn compiled_agrees_with_reference_on_grouped_sums() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_sums_by_integer() {
+    assert_agrees(&Compiled, Case::sum_by_integer, SEEDS);
+}
+
+#[test]
 fn broken_backends_are_caught() {
     static BROKEN: [Broken; 6] = [
         Broken {
@@ -362,4 +367,69 @@ fn generated_grouped_sums_cover_the_edges() {
         seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
     }
     assert_eq!(seen.len(), 10, "only generated: {seen:?}");
+}
+
+#[test]
+fn generated_sums_by_integer_cover_the_edges() {
+    /// `Compiled`'s hash table first grows when it adds one group more than this.
+    const BEFORE_GROWTH: usize = 128;
+
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::sum_by_integer(seed);
+        let plan = bind(&table, &query).unwrap();
+        let (Some(BoundPred::CmpI64 { col, op, value }), [key], [BoundAgg::Sum(_, NumType::I64)]) =
+            (&plan.filter, &plan.keys[..], &plan.aggs[..])
+        else {
+            panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
+        };
+        let (Column::I64(filter), Column::I64(keys)) = (table.column(*col), table.column(*key))
+        else {
+            panic!("seed {seed}: the key is not an integer column")
+        };
+        let passes = |v: &i64| match op {
+            CmpOp::Eq => v == value,
+            CmpOp::Ne => v != value,
+            CmpOp::Lt => v < value,
+            CmpOp::Le => v <= value,
+            CmpOp::Gt => v > value,
+            CmpOp::Ge => v >= value,
+        };
+        let passing: Vec<i64> =
+            keys.iter().zip(filter).filter(|(_, v)| passes(v)).map(|(&k, _)| k).collect();
+        // Each key found, with how many were found before it.
+        let mut found = HashMap::new();
+        let mut returns_after_growth = false;
+        for &key in &passing {
+            let before = found.len();
+            let first_seen = *found.entry(key).or_insert(before);
+            returns_after_growth |= first_seen < BEFORE_GROWTH && before > BEFORE_GROWTH;
+        }
+        let rows = keys.len();
+        let possible = keys.iter().collect::<BTreeSet<_>>().len();
+        let changes = keys.windows(2).filter(|w| w[0] != w[1]).count();
+        let first_fails = rows > 0 && !passes(&filter[0]);
+        let first_found = rows > 0 && found.contains_key(&keys[0]);
+        let edges = [
+            ("no rows", rows == 0),
+            ("rows, none passing", rows > 0 && found.is_empty()),
+            ("many rows, group seldom changes", rows > 100 && changes > 1 && changes * 20 < rows),
+            ("many rows, group mostly changes", rows > 100 && changes * 2 > rows),
+            ("some groups with no passing row", !found.is_empty() && found.len() < possible),
+            ("every group with a passing row", possible > 1 && found.len() == possible),
+            ("the table grows", found.len() > BEFORE_GROWTH),
+            ("the table grows five times", found.len() > BEFORE_GROWTH << 4),
+            ("a group returns after growth", returns_after_growth),
+            ("key MIN", found.contains_key(&i64::MIN)),
+            ("key MAX", found.contains_key(&i64::MAX)),
+            (
+                "keys equal in their low bits",
+                found.len() > 1 && passing.iter().all(|k| (k ^ passing[0]) % (1 << 20) == 0),
+            ),
+            ("the first key never passes", !found.is_empty() && !first_found),
+            ("the first key passes later", first_fails && first_found),
+        ];
+        seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
+    }
+    assert_eq!(seen.len(), 14, "only generated: {seen:?}");
 }

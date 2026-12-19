@@ -28,15 +28,31 @@ impl Case {
     /// One `i64` comparison and one `i64` sum, with no group-by: a shape that
     /// `from_seed` seldom produces.
     pub fn filtered_sum(seed: u64) -> Self {
-        Self::sum(seed, false)
+        Self::sum(seed, None)
     }
 
     /// The same, grouped by one string column.
     pub fn grouped_sum(seed: u64) -> Self {
-        Self::sum(seed, true)
+        Self::sum(
+            seed,
+            Some(|rng, rows| {
+                loop {
+                    let column = str_column(rng, rows);
+                    if matches!(&column, Column::Dict(d) if d.values().len() <= MAX_COMPILED_GROUPS)
+                    {
+                        break column;
+                    }
+                }
+            }),
+        )
     }
 
-    fn sum(seed: u64, grouped: bool) -> Self {
+    /// The same, grouped by one `i64` column.
+    pub fn sum_by_integer(seed: u64) -> Self {
+        Self::sum(seed, Some(i64_column))
+    }
+
+    fn sum(seed: u64, key: Option<fn(&mut Rng, usize) -> Column>) -> Self {
         let mut rng = Rng(seed);
         let rows = row_count(&mut rng);
         let mut columns = vec![("filter".to_owned(), i64_column(&mut rng, rows))];
@@ -53,14 +69,8 @@ impl Case {
         let summed = usize::from(!is_summable(&columns[0].1) || rng.below(4) > 0);
         let mut query =
             Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone()));
-        if grouped {
-            let key = loop {
-                let column = str_column(&mut rng, rows);
-                if matches!(&column, Column::Dict(d) if d.values().len() <= MAX_COMPILED_GROUPS) {
-                    break column;
-                }
-            };
-            columns.push(("key".to_owned(), key));
+        if let Some(key) = key {
+            columns.push(("key".to_owned(), key(&mut rng, rows)));
             query = query.group_by("key");
         }
         let first = rng.below(columns.len());

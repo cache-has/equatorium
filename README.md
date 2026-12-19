@@ -21,11 +21,17 @@ hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparison and its literal built into
 the instructions. The loop does not branch on the filter: a row that fails adds 0.
 So far it covers a single `i64` comparison as the filter and one `i64` sum, either
-ungrouped or grouped by one string column of at most 4096 distinct values, whose
-dictionary codes index an array of sums. A grouped query gets one of two loops. One
-updates the array on every row. The other keeps the current group's sum in
-registers until the group changes, and is used when a sample of the column shows
-at most a fifth of neighbouring rows in different groups, as in a sorted column.
+ungrouped or grouped by one column.
+
+- A string column may have at most 4096 distinct values, whose dictionary codes
+  index an array of sums. There are two loops. One updates the array on every row.
+  The other keeps the current group's sum in registers until the group changes, and
+  is used when a sample of the column shows at most a fifth of neighbouring rows in
+  different groups, as in a sorted column.
+- An `i64` column may have any number of distinct values. The loop keeps the current
+  group in registers, and calls a hash table written in Rust only for a row that
+  passes the filter and has another key.
+
 Anything else returns `Error::Unsupported`.
 
 `tests/differential/` checks any backend against `Reference` on seeded random

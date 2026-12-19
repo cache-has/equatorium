@@ -115,6 +115,52 @@ fn the_group_by_column_has_a_size_limit() {
     assert!(matches!(sum_over(4097), Err(Error::Unsupported(_))));
 }
 
+/// `sum(x)` grouped by an integer `k`, over the rows where `x` is not 5.
+fn sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
+    let table = Table::new(vec![
+        ("k", Column::I64(rows.iter().map(|&(k, _)| k).collect())),
+        ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
+    ])
+    .unwrap();
+    let query = Query::new()
+        .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
+        .group_by("k")
+        .aggregate(Aggregate::Sum("x".into()));
+    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+}
+
+#[test]
+fn a_sum_that_overflows_in_one_integer_group_is_an_error() {
+    let groups = |groups: &[(i64, i64)]| {
+        Ok(groups.iter().map(|&(k, sum)| vec![Value::I64(k), Value::I64(sum)]).collect())
+    };
+    let overflow = Err(Error::Overflow("sum(x)".into()));
+    assert_eq!(sum_by_integer(&[(1, 1), (2, i64::MAX), (1, 2), (2, 1)]), overflow);
+    assert_eq!(sum_by_integer(&[(2, i64::MIN), (2, -1), (2, 1), (1, 2)]), overflow);
+    assert_eq!(sum_by_integer(&[(1, i64::MAX), (2, 1)]), groups(&[(1, i64::MAX), (2, 1)]));
+    // The row that would overflow is filtered out.
+    assert_eq!(
+        sum_by_integer(&[(1, i64::MAX), (1, 5), (2, 1), (1, 5)]),
+        groups(&[(1, i64::MAX), (2, 1)])
+    );
+
+    // The full group waits in the hash table while it grows.
+    let mut rows = vec![(-1, i64::MAX)];
+    rows.extend((0..1000).map(|k| (k, 0)));
+    rows.push((-1, 1));
+    assert_eq!(sum_by_integer(&rows), overflow);
+}
+
+#[test]
+fn an_integer_group_appears_only_if_a_row_passed() {
+    // The first row's group is in the table before the loop runs.
+    let zero = |k| vec![Value::I64(k), Value::I64(0)];
+    assert_eq!(sum_by_integer(&[(0, 5), (7, 5)]), Ok(vec![]));
+    assert_eq!(sum_by_integer(&[(7, 5), (0, 0)]), Ok(vec![zero(0)]));
+    assert_eq!(sum_by_integer(&[(0, 5), (7, 0), (0, 5)]), Ok(vec![zero(7)]));
+    assert_eq!(sum_by_integer(&[(0, 5), (7, 0), (0, 0)]), Ok(vec![zero(0), zero(7)]));
+}
+
 #[test]
 fn a_plan_outside_the_shape_is_unsupported() {
     let table = Table::new(vec![
@@ -132,7 +178,7 @@ fn a_plan_outside_the_shape_is_unsupported() {
         Query::new().filter(Pred::cmp("s", CmpOp::Eq, Literal::Str("a".into()))).aggregate(sum()),
         Query::new().filter(Pred::Not(Box::new(i_is_1()))).aggregate(sum()),
         filtered().filter(i_is_1()).aggregate(sum()),
-        filtered().group_by("i").aggregate(sum()),
+        filtered().group_by("i").group_by("s").aggregate(sum()),
         filtered().group_by("s").group_by("s").aggregate(sum()),
         filtered().group_by("s"),
         filtered().group_by("s").aggregate(sum()).aggregate(sum()),

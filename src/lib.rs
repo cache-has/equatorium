@@ -9,6 +9,7 @@
 mod column;
 mod compiled;
 mod error;
+mod hash;
 mod plan;
 mod query;
 mod reference;

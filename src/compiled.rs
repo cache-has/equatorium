@@ -3,17 +3,19 @@
 //! Compiling Efficient Query Plans for Modern Hardware", VLDB 2011). An ungrouped
 //! sum stays in a register from row to row; grouped sums are in an array that the
 //! dictionary codes index. Where neighbouring rows mostly share a group, the sum of
-//! the current group stays in a register too.
+//! the current group stays in a register too. It always does with an integer key,
+//! since reaching another group then takes a call to a hash table.
 //!
 //! It covers one shape so far: a single `i64` comparison as the filter, at most
-//! one dictionary-encoded group-by column, and one `i64` sum.
+//! one group-by column, and one `i64` sum.
 
 mod codegen;
+mod groups;
 
 use crate::{Backend, BoundAgg, BoundPred, Column, Error, NumType, Plan, ResultSet, Table, Value};
 use codegen::{FilteredSum, Grouping};
 
-/// The most dictionary values a group-by column may have, since each query fills
+/// The most dictionary values a string group-by column may have, since each query fills
 /// an array with one entry per value. A starting point, not tuned: the number of
 /// entries up to which `Vectorised` uses an array.
 const MAX_GROUPS: usize = 4096;
@@ -39,37 +41,42 @@ impl Backend for Compiled {
         };
         let key = match keys[..] {
             [] => None,
-            [col] => match table.column(col) {
-                Column::Dict(d) if d.values().len() <= MAX_GROUPS => Some(d),
-                Column::Dict(_) => {
-                    return Err(unsupported("the group-by column has too many distinct values"));
-                }
-                _ => return Err(unsupported("the group-by column must be a string column")),
-            },
+            [col] => Some(table.column(col)),
             _ => return Err(unsupported("more than one group-by column")),
         };
         let [BoundAgg::Sum(sum, NumType::I64)] = aggs[..] else {
             return Err(unsupported("the only aggregate must be one i64 sum"));
         };
 
-        let grouping = match key {
-            None => Grouping::None,
-            Some(key) if mostly_stays_in_group(key.codes()) => Grouping::CurrentInRegisters,
-            Some(_) => Grouping::InMemory,
+        let compile = |grouping| FilteredSum::compile(*op, *value, grouping);
+        let (filter, summed) = (i64s(table, *filter), i64s(table, sum));
+        let rows: Option<Vec<Vec<Value>>> = match key {
+            None => compile(Grouping::None)?.run(filter, summed, None).map(|groups| {
+                let passed = groups.iter().filter(|group| group.passed != 0);
+                passed.map(|group| vec![Value::I64(group.sum)]).collect()
+            }),
+            Some(Column::Dict(key)) => {
+                if key.values().len() > MAX_GROUPS {
+                    return Err(unsupported("the group-by column has too many distinct values"));
+                }
+                let grouping = if mostly_stays_in_group(key.codes()) {
+                    Grouping::CurrentInRegisters
+                } else {
+                    Grouping::InMemory
+                };
+                compile(grouping)?.run(filter, summed, Some(key)).map(|groups| {
+                    let passed = key.values().iter().zip(&groups).filter(|(_, g)| g.passed != 0);
+                    passed.map(|(k, g)| vec![Value::Str(k.clone()), Value::I64(g.sum)]).collect()
+                })
+            }
+            Some(Column::I64(keys)) => {
+                compile(Grouping::HashTable)?.run_hashed(filter, summed, keys).map(|groups| {
+                    groups.passed().map(|(k, sum)| vec![Value::I64(k), Value::I64(sum)]).collect()
+                })
+            }
+            Some(Column::F64(_)) => unreachable!("bind rejects float keys"),
         };
-        let code = FilteredSum::compile(*op, *value, grouping)?;
-        let groups = code
-            .run(i64s(table, *filter), i64s(table, sum), key)
-            .ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
-        let rows = groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| group.passed != 0)
-            .map(|(code, group)| {
-                let key = key.map(|d| Value::Str(d.values()[code].clone()));
-                key.into_iter().chain([Value::I64(group.sum)]).collect()
-            })
-            .collect();
+        let rows = rows.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
         Ok(ResultSet::new(output.clone(), keys.len(), rows))
     }
 }
