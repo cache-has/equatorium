@@ -4,12 +4,14 @@
 
 mod aggregate;
 mod filter;
+mod groups;
 
 use std::ops::Range;
 
 use crate::{Backend, Column, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
 use filter::{Selection, select};
+use groups::Groups;
 
 /// X100's trade-off: large enough to spread the cost of interpreting the plan,
 /// small enough for a batch to stay in cache. A starting point, not tuned here.

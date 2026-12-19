@@ -1,14 +1,12 @@
 //! Grouping and aggregation. Each selected row is first given a group number;
 //! each aggregate then runs its own loop over group numbers and values.
 
-use std::collections::HashMap;
-
-use super::{Batch, Selection};
+use super::{Batch, Groups, Selection};
 use crate::{BoundAgg, Column, Error, NumType, Plan, ResultSet, Table, Value};
 
 pub(super) struct Aggregation<'a> {
     plan: &'a Plan,
-    groups: HashMap<Vec<i64>, usize>,
+    groups: Groups,
     /// One entry per aggregate in the plan.
     states: Vec<States>,
 }
@@ -33,7 +31,7 @@ impl<'a> Aggregation<'a> {
                 _ => States::I64(Vec::new()),
             })
             .collect();
-        Self { plan, groups: HashMap::new(), states }
+        Self { plan, groups: Groups::default(), states }
     }
 
     pub(super) fn consume(&mut self, batch: &Batch, selected: &Selection) -> Result<(), Error> {
@@ -56,21 +54,15 @@ impl<'a> Aggregation<'a> {
                 Column::F64(_) => unreachable!("bind rejects float group keys"),
             })
             .collect();
-        (0..selected.len())
-            .map(|i| {
-                let key = parts.iter().map(|part| part[i]).collect();
-                let next = self.groups.len();
-                *self.groups.entry(key).or_insert(next)
-            })
-            .collect()
+        self.groups.assign(&parts, selected.len())
     }
 
     pub(super) fn finish(self, table: &Table) -> ResultSet {
         let Self { plan, groups, states } = self;
-        let rows = groups
-            .into_iter()
-            .map(|(key, group)| {
-                let keys = plan.keys.iter().zip(key).map(|(&col, part)| match table.column(col) {
+        let rows = (0..groups.len())
+            .map(|group| {
+                let key = groups.key(group, plan.keys.len());
+                let keys = plan.keys.iter().zip(key).map(|(&col, &part)| match table.column(col) {
                     Column::Dict(d) => Value::Str(d.values()[part as usize].clone()),
                     _ => Value::I64(part),
                 });
