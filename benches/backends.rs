@@ -15,47 +15,33 @@ const WARM_UP: usize = 20;
 const RUNS: usize = 201;
 
 fn main() {
-    let mut state = 1;
-    let filter: Vec<i64> = (0..ROWS).map(|_| (next(&mut state) % 1000) as i64).collect();
-    let region =
-        DictColumn::from_strs((0..ROWS).map(|_| format!("region {}", next(&mut state) % REGIONS)));
-    let units: Vec<i64> = (0..ROWS).map(|_| (next(&mut state) % 1000) as i64).collect();
-
-    let passing = filter.iter().filter(|&&v| v < 500).count();
-    let groups = region.values().len();
-    let table = Table::new(vec![
-        ("filter", Column::I64(filter)),
-        ("region", Column::Dict(region)),
-        ("units", Column::I64(units)),
-    ])
-    .expect("columns have one length and distinct names");
     let query = Query::new()
         .filter(Pred::cmp("filter", CmpOp::Lt, Literal::I64(500)))
         .group_by("region")
         .aggregate(Aggregate::Sum("units".into()));
-    let plan = bind(&table, &query).expect("the query names existing columns");
-
-    let expected = Reference.execute(&table, &plan).expect("the sums fit in i64");
-    let found = Vectorised.execute(&table, &plan).expect("the sums fit in i64");
-    assert_eq!(expected, found, "the backends disagree, so no timing is valid");
-
     // Alternating spreads any drift in clock speed over both backends.
     let backends: [&dyn Backend; 2] = [&Reference, &Vectorised];
     let mut times = [const { Vec::new() }; 2];
+    let mut state = 1;
     for run in 0..WARM_UP + RUNS {
+        // New data every run: the branch predictor learns a replayed row order,
+        // which hides much of the cost of an unpredictable filter.
+        let table = table(&mut state);
+        let plan = bind(&table, &query).expect("the query names existing columns");
+        let mut results = Vec::new();
         for (backend, times) in backends.iter().zip(&mut times) {
             let start = Instant::now();
             let result = backend.execute(black_box(&table), black_box(&plan));
             let elapsed = start.elapsed();
-            let _ = black_box(result);
+            results.push(black_box(result).expect("the sums fit in i64"));
             if run >= WARM_UP {
                 times.push(elapsed);
             }
         }
+        assert_eq!(results[0], results[1], "the backends disagree, so no timing is valid");
     }
 
-    let selectivity = 100.0 * passing as f64 / ROWS as f64;
-    println!("{ROWS} rows, {selectivity:.1}% pass, {groups} groups, {RUNS} runs after {WARM_UP}");
+    println!("{ROWS} rows, about 50% pass, {REGIONS} groups, {RUNS} runs after {WARM_UP}");
     println!(
         "{:<12}{:>12}{:>12}{:>12}{:>10}",
         "backend", "median us", "p10 us", "p90 us", "ns/row"
@@ -69,6 +55,19 @@ fn main() {
     }
     let [reference, vectorised] = times.map(|times| micros(times[RUNS / 2]));
     println!("median ratio {:.1}", reference / vectorised);
+}
+
+fn table(state: &mut u64) -> Table {
+    let mut below = |n: u64| next(state) % n;
+    let filter = (0..ROWS).map(|_| below(1000) as i64).collect();
+    let region = DictColumn::from_strs((0..ROWS).map(|_| format!("region {}", below(REGIONS))));
+    let units = (0..ROWS).map(|_| below(1000) as i64).collect();
+    Table::new(vec![
+        ("filter", Column::I64(filter)),
+        ("region", Column::Dict(region)),
+        ("units", Column::I64(units)),
+    ])
+    .expect("columns have one length and distinct names")
 }
 
 fn micros(time: Duration) -> f64 {

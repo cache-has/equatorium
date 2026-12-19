@@ -23,8 +23,8 @@ hash table otherwise. A compiled backend comes later.
 tables and queries. A disagreement prints the seed, the plan and the first
 result row that differs.
 
-`benches/backends.rs` times the backends on one fixed query, after checking that
-they agree on its table.
+`benches/backends.rs` times the backends on one fixed query, with a new random
+table for every run, and checks that they agree on each.
 
 ```sh
 cargo test
