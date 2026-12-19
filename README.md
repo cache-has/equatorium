@@ -27,9 +27,13 @@ tables and queries. A disagreement prints the seed, the plan and the first
 result row that differs.
 
 `benches/backends.rs` times the backends on one fixed query, with a new random
-table for every run, and checks that they agree on each.
+table for every run, and checks that they agree on each. `benches/crossover.rs`
+times `Compiled` against `Vectorised` on a filtered sum over a range of table
+sizes, with compile time also measured alone, to find the row count at which
+compiling pays.
 
 ```sh
 cargo test
 cargo bench --bench backends
+cargo bench --bench crossover
 ```

@@ -9,3 +9,7 @@ cranelift = { version = "0.136.7", features = ["jit", "module"] }
 [[bench]]
 name = "backends"
 harness = false
+
+[[bench]]
+name = "crossover"
+harness = false

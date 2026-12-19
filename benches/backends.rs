@@ -1,9 +1,12 @@
 //! Times each backend on one fixed query: one filter, one string group-by
 //! column, one integer sum. Warm, single-threaded; `bind` is not timed.
 
-use std::hint::black_box;
-use std::time::{Duration, Instant};
+mod common;
 
+use std::hint::black_box;
+use std::time::Instant;
+
+use common::{next, summary};
 use equatorium::{
     Aggregate, Backend, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, Table,
     Vectorised, bind,
@@ -46,14 +49,12 @@ fn main() {
         "{:<12}{:>12}{:>12}{:>12}{:>10}",
         "backend", "median us", "p10 us", "p90 us", "ns/row"
     );
-    for (backend, times) in backends.iter().zip(&mut times) {
-        times.sort();
-        let us = |percent: usize| micros(times[(RUNS - 1) * percent / 100]);
-        let (median, p10, p90) = (us(50), us(10), us(90));
+    let summaries = times.map(|mut times| summary(&mut times));
+    for (backend, [median, p10, p90]) in backends.iter().zip(summaries) {
         let per_row = median * 1000.0 / ROWS as f64;
         println!("{:<12}{median:>12.1}{p10:>12.1}{p90:>12.1}{per_row:>10.2}", backend.name());
     }
-    let [reference, vectorised] = times.map(|times| micros(times[RUNS / 2]));
+    let [[reference, ..], [vectorised, ..]] = summaries;
     println!("median ratio {:.1}", reference / vectorised);
 }
 
@@ -68,18 +69,4 @@ fn table(state: &mut u64) -> Table {
         ("units", Column::I64(units)),
     ])
     .expect("columns have one length and distinct names")
-}
-
-fn micros(time: Duration) -> f64 {
-    time.as_secs_f64() * 1e6
-}
-
-/// SplitMix64 (Steele, Lea, Flood: "Fast Splittable Pseudorandom Number
-/// Generators", OOPSLA 2014).
-fn next(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
