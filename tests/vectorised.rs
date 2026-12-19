@@ -1,8 +1,10 @@
 //! What the differential harness does not generate: integer sums that overflow,
-//! and enough groups to grow the hash table several times.
+//! enough groups to grow the hash table several times, and more possible keys
+//! than a `usize` can count.
 
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Error, Literal, Pred, Query, Table, Value, Vectorised, bind,
+    Aggregate, Backend, CmpOp, Column, DictColumn, Error, Literal, Pred, Query, Table, Value,
+    Vectorised, bind,
 };
 
 #[test]
@@ -42,6 +44,25 @@ fn groups_keep_their_rows_as_the_hash_table_grows() {
 
     let expected: Vec<_> = (0..GROUPS)
         .map(|id| [(id / 2) << 20, id % 2, 2, 2 * id + GROUPS].map(Value::I64).to_vec())
+        .collect();
+    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, expected);
+}
+
+#[test]
+fn a_key_domain_too_large_to_count_still_groups() {
+    // Six keys of 2^11 values: 2^66 possible keys, which wraps to 0 in 64 bits.
+    let names: Vec<String> = (0..2048).map(|id| format!("{id:04}")).collect();
+    let table = Table::new(vec![("s", Column::Dict(DictColumn::from_strs(&names)))]).unwrap();
+    let query = (0..6).fold(Query::new(), |q, _| q.group_by("s")).aggregate(Aggregate::Count);
+    let plan = bind(&table, &query).unwrap();
+
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut row = vec![Value::Str(name.clone()); 6];
+            row.push(Value::I64(1));
+            row
+        })
         .collect();
     assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, expected);
 }

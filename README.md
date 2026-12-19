@@ -14,8 +14,10 @@ let result = Vectorised.execute(&table, &plan)?;
 
 There are two backends. `Reference` runs a row at a time and is the correctness
 oracle. `Vectorised` runs batches of 1024 rows: filters narrow a list of selected
-row positions, a hash table gives each selected row a group number, then each
-aggregate loops over the selected values. A compiled backend comes later.
+row positions, each selected row gets a group number, then each aggregate loops
+over the selected values. Group numbers come from an array when the group-by
+columns are dictionary-encoded and have few possible combinations, and from a
+hash table otherwise. A compiled backend comes later.
 
 `tests/differential/` checks any backend against `Reference` on seeded random
 tables and queries. A disagreement prints the seed, the plan and the first

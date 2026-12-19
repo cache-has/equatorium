@@ -25,7 +25,7 @@ impl Backend for Vectorised {
     }
 
     fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        let mut aggregation = Aggregation::new(plan);
+        let mut aggregation = Aggregation::new(table, plan);
         for start in (0..table.rows()).step_by(BATCH_ROWS) {
             let batch = Batch { table, rows: start..table.rows().min(start + BATCH_ROWS) };
             let all = Selection::All(batch.rows.len() as u32);

@@ -19,7 +19,7 @@ enum States {
 }
 
 impl<'a> Aggregation<'a> {
-    pub(super) fn new(plan: &'a Plan) -> Self {
+    pub(super) fn new(table: &Table, plan: &'a Plan) -> Self {
         let states = plan
             .aggs
             .iter()
@@ -31,7 +31,7 @@ impl<'a> Aggregation<'a> {
                 _ => States::I64(Vec::new()),
             })
             .collect();
-        Self { plan, groups: Groups::default(), states }
+        Self { plan, groups: Groups::new(table, &plan.keys), states }
     }
 
     pub(super) fn consume(&mut self, batch: &Batch, selected: &Selection) -> Result<(), Error> {
@@ -61,8 +61,9 @@ impl<'a> Aggregation<'a> {
         let Self { plan, groups, states } = self;
         let rows = (0..groups.len())
             .map(|group| {
-                let key = groups.key(group, plan.keys.len());
-                let keys = plan.keys.iter().zip(key).map(|(&col, &part)| match table.column(col) {
+                let keys = plan.keys.iter().zip(groups.key(group)).map(|(&col, &part)| match table
+                    .column(col)
+                {
                     Column::Dict(d) => Value::Str(d.values()[part as usize].clone()),
                     _ => Value::I64(part),
                 });

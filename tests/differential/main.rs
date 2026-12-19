@@ -195,7 +195,17 @@ fn generated_cases_cover_the_edges() {
         }
         seen.insert(format!("{} keys", plan.keys.len()));
         seen.insert(format!("{} aggregates", plan.aggs.len()));
+        // Dictionary sizes bound how many keys are possible; an integer column does not.
+        let possible_keys = plan.keys.iter().try_fold(1, |n, &col| match table.column(col) {
+            Column::Dict(d) => Some(n * d.values().len()),
+            _ => None,
+        });
+        let several = plan.keys.len() > 1;
         let edges = [
+            ("integer key", possible_keys.is_none()),
+            ("few possible keys", several && possible_keys.is_some_and(|n| n > 1 && n < 1000)),
+            ("many possible keys", several && possible_keys.is_some_and(|n| n > 100_000)),
+            ("possible key never seen", possible_keys.is_some_and(|n| n < 1000 && groups < n)),
             ("empty table", table.rows() == 0),
             ("thousands of rows", table.rows() > 2000),
             ("filter matches nothing", table.rows() > 0 && groups == 0),
@@ -218,6 +228,10 @@ fn generated_cases_cover_the_edges() {
         "filter matches nothing",
         "keys but a single group",
         "nearly unique groups",
+        "integer key",
+        "few possible keys",
+        "many possible keys",
+        "possible key never seen",
     ]
     .map(String::from)
     .to_vec();

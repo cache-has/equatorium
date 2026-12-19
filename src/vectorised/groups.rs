@@ -1,34 +1,118 @@
-//! The hash table that numbers groups: open addressing with linear probing,
-//! worked a batch at a time.
+//! Numbers groups, a batch at a time. A small key domain indexes an array;
+//! any other goes through a hash table with open addressing and linear probing.
 
-/// Marks a free slot. Every `i64` is a legal key, so no key value could.
+use crate::{Column, Table};
+
+/// Marks an array entry or slot with no group yet.
 const EMPTY: usize = usize::MAX;
 
+/// The most array entries a query may use. A starting point, not tuned: a full
+/// batch already gives the hash table 2048 slots, so this is at most twice that.
+const MAX_ARRAY_ENTRIES: usize = 4096;
+
 /// Groups are numbered from 0 in the order they are first seen.
-#[derive(Default)]
 pub(super) struct Groups {
-    /// Group numbers, placed by hash. The length is a power of two and at least
-    /// twice the number of groups, so a probe always reaches a free slot.
-    slots: Vec<usize>,
-    /// One per group, so growing never reads the keys.
-    hashes: Vec<u64>,
-    /// One word per key column, group after group.
-    keys: Vec<i64>,
+    keys: Keys,
+    lookup: Lookup,
+}
+
+enum Lookup {
+    /// One entry per possible key. The key's codes, read as the digits of one
+    /// number, are its index, so different keys never share an entry.
+    Array {
+        sizes: Vec<usize>,
+        groups: Vec<usize>,
+    },
+    Hash(HashTable),
 }
 
 impl Groups {
-    pub(super) fn len(&self) -> usize {
-        self.hashes.len()
+    /// Chooses the lookup for the whole query from the group-by columns.
+    pub(super) fn new(table: &Table, key_columns: &[usize]) -> Self {
+        let sizes: Option<Vec<usize>> = key_columns
+            .iter()
+            .map(|&col| match table.column(col) {
+                Column::Dict(d) => Some(d.values().len()),
+                _ => None,
+            })
+            .collect();
+        let array = sizes.and_then(|sizes| {
+            // No group-by columns give a product of 1: one entry for the one group.
+            let entries = sizes.iter().try_fold(1_usize, |n, &size| n.checked_mul(size))?;
+            (entries <= MAX_ARRAY_ENTRIES)
+                .then(|| Lookup::Array { sizes, groups: vec![EMPTY; entries] })
+        });
+        Self {
+            keys: Keys { width: key_columns.len(), len: 0, words: Vec::new() },
+            lookup: array.unwrap_or_else(|| Lookup::Hash(HashTable::default())),
+        }
     }
 
-    /// The key of `group`, given the number of key columns.
-    pub(super) fn key(&self, group: usize, width: usize) -> &[i64] {
-        &self.keys[group * width..][..width]
+    pub(super) fn len(&self) -> usize {
+        self.keys.len
+    }
+
+    pub(super) fn key(&self, group: usize) -> &[i64] {
+        self.keys.get(group)
     }
 
     /// The group number of each of `rows` rows, adding groups not seen before.
     /// `parts` holds one vector per key column.
     pub(super) fn assign(&mut self, parts: &[Vec<i64>], rows: usize) -> Vec<usize> {
+        match &mut self.lookup {
+            Lookup::Array { sizes, groups } => {
+                let mut indexes = vec![0; rows];
+                for (part, &size) in parts.iter().zip(&*sizes) {
+                    for (index, &code) in indexes.iter_mut().zip(part) {
+                        *index = *index * size + code as usize;
+                    }
+                }
+                let keys = &mut self.keys;
+                let group_of = indexes.iter().enumerate().map(|(row, &index)| {
+                    if groups[index] == EMPTY {
+                        groups[index] = keys.push(parts, row);
+                    }
+                    groups[index]
+                });
+                group_of.collect()
+            }
+            Lookup::Hash(table) => table.assign(&mut self.keys, parts, rows),
+        }
+    }
+}
+
+/// The key of each group: one word per key column, group after group.
+struct Keys {
+    width: usize,
+    /// Counted apart from `words`, which stays empty without group-by columns.
+    len: usize,
+    words: Vec<i64>,
+}
+
+impl Keys {
+    fn get(&self, group: usize) -> &[i64] {
+        &self.words[group * self.width..][..self.width]
+    }
+
+    /// Adds the key at `row` and returns its group number.
+    fn push(&mut self, parts: &[Vec<i64>], row: usize) -> usize {
+        self.words.extend(parts.iter().map(|part| part[row]));
+        self.len += 1;
+        self.len - 1
+    }
+}
+
+#[derive(Default)]
+struct HashTable {
+    /// Group numbers, placed by hash. The length is a power of two and at least
+    /// twice the number of groups, so a probe always reaches a free slot.
+    slots: Vec<usize>,
+    /// One per group, so growing never reads the keys.
+    hashes: Vec<u64>,
+}
+
+impl HashTable {
+    fn assign(&mut self, keys: &mut Keys, parts: &[Vec<i64>], rows: usize) -> Vec<usize> {
         // Hashing first leaves lookups that do not wait for each other, so the
         // processor can overlap their cache misses (Kersten et al., VLDB 2018).
         let mut hashes = vec![0; rows];
@@ -38,12 +122,13 @@ impl Groups {
             }
         }
         self.reserve(rows);
-        hashes.iter().enumerate().map(|(row, &hash)| self.find_or_add(parts, row, hash)).collect()
+        let group_of = hashes.iter().enumerate();
+        group_of.map(|(row, &hash)| self.find_or_add(keys, parts, row, hash)).collect()
     }
 
     /// Makes room for `extra` new groups, so that lookups need not check.
     fn reserve(&mut self, extra: usize) {
-        let needed = 2 * (self.len() + extra);
+        let needed = 2 * (self.hashes.len() + extra);
         if self.slots.len() >= needed {
             return;
         }
@@ -58,20 +143,18 @@ impl Groups {
         }
     }
 
-    fn find_or_add(&mut self, parts: &[Vec<i64>], row: usize, hash: u64) -> usize {
+    fn find_or_add(&mut self, keys: &mut Keys, parts: &[Vec<i64>], row: usize, hash: u64) -> usize {
         let mask = self.slots.len() - 1;
         let mut slot = hash as usize & mask;
         loop {
             let group = self.slots[slot];
             if group == EMPTY {
-                let group = self.len();
+                let group = keys.push(parts, row);
                 self.slots[slot] = group;
                 self.hashes.push(hash);
-                self.keys.extend(parts.iter().map(|part| part[row]));
                 return group;
             }
-            let key = self.key(group, parts.len());
-            if parts.iter().zip(key).all(|(part, &word)| part[row] == word) {
+            if parts.iter().zip(keys.get(group)).all(|(part, &word)| part[row] == word) {
                 return group;
             }
             slot = (slot + 1) & mask;
