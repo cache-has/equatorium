@@ -40,17 +40,24 @@ sizes, and each `i64` column adds a number of its own to the key.
   used when a sample shows at most 12% of such rows, or if rows that fail are skipped,
   at most a fifth among those that pass.
 
-Anything else returns `Error::Unsupported`.
+A plan with more than 64 different aggregates returns `Error::Unsupported`.
+
+All backends give the same result for a plan. Rows are sorted by the group-by columns,
+strings in the order of their bytes. A sum of `i64` that overflows on the way is an
+error. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
+else.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
 backend that ran. The engine keeps generated code, which depends on the shape of the
 filter, the aggregates, the kinds of the group-by columns and the loop, but not on the
-table, the literals or the strings. `Auto` interprets until the runs of a query have scanned 100,000 rows.
+table, the literals or the strings. It drops them when there are 256 of a kind. An
+engine is for one thread. `Auto` interprets until the runs of a query have scanned 100,000 rows.
 Then it compiles if the table has at least 5,000 rows, 20,000 with a group-by, and if
 enough rows pass for the groups that a hash table must hold: 16 for each and 10,000
 more. The number of groups is that of the last run, or before one an estimate from a
-sample. These limits were fitted to timings of both backends.
+sample. These limits were fitted to timings like those of
+`benches/auto.rs`.
 If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it
 decides the mode of every query; leave it unset for the tests.
 
@@ -65,11 +72,14 @@ a string or an integer column, over a range of table sizes, to find the row coun
 compiling pays. Compile time is also measured alone, as is the cost of setting up
 the groups and building the result. `benches/grid.rs` compares the two over a grid of table sizes, group-by
 columns, possible groups, shares of rows passing and row orders, and prints one line
-of comma-separated values per cell.
+of comma-separated values per cell. `benches/auto.rs` compares the three modes of an
+engine that has its code already, over kinds of key, numbers of aggregates, shares of
+rows passing and table sizes, also one line per cell.
 
 ```sh
 cargo test
 cargo bench --bench backends
 cargo bench --bench crossover
 cargo bench --bench grid
+cargo bench --bench auto
 ```

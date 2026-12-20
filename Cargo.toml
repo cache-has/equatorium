@@ -17,3 +17,7 @@ harness = false
 [[bench]]
 name = "grid"
 harness = false
+
+[[bench]]
+name = "auto"
+harness = false

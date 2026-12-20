@@ -3,8 +3,7 @@
 //! A query is bound against a table into a [`Plan`]; every backend executes the
 //! same plan. [`Reference`] is the slow, obviously-correct backend that the
 //! others are tested against; [`Vectorised`] interprets the plan a batch of rows
-//! at a time; [`Compiled`] turns a plan into machine code, for one query shape
-//! so far. [`Engine`] chooses between the last two, as told or by itself.
+//! at a time; [`Compiled`] turns a plan into machine code. [`Engine`] chooses between the last two, as told or by itself.
 
 mod column;
 mod compiled;

@@ -45,11 +45,11 @@ pub fn passing_share(table: &Table, plan: &Plan) -> f64 {
 
 /// The share of rows that pass, and that of neighbouring rows of which only one does. Not
 /// numbers, so neither above nor below any limit, if there are too few rows to tell. A
-/// quarter of the sample tells enough, and on small tables looking costs time that counts.
+/// quarter of each stretch tells enough, but of a small table all rows are looked at.
 fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
     let (mut rows, mut passing, mut pairs, mut changes) = (0, 0, 0, 0);
     for stretch in stretches(table.rows()) {
-        // Of a table that is a single stretch, its first quarter would not do.
+        // A single stretch is a small table, whose first quarter may be unlike the rest.
         let looked_at = if stretch.len() > STRETCH_ROWS { stretch.len() } else { STRETCH_ROWS / 4 };
         let mut before = None;
         for row in stretch.take(looked_at) {

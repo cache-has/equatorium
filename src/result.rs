@@ -54,8 +54,8 @@ impl ResultSet {
         Self { columns: plan.output.clone(), n_keys, rows: order.into_iter().map(row).collect() }
     }
 
-    /// Equality with a relative tolerance on floats: backends sum in different
-    /// orders, so float aggregates legitimately differ in the last bits.
+    /// Equality with a relative tolerance on floats. All backends add them in the order of
+    /// the rows, so they should not need it; one that adds in another order would.
     pub fn approx_eq(&self, other: &ResultSet, rel_tol: f64) -> bool {
         self.columns == other.columns
             && self.n_keys == other.n_keys

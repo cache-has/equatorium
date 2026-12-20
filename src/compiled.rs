@@ -21,6 +21,7 @@ mod sample;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::Hash;
 
 use crate::{Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
@@ -55,8 +56,9 @@ pub struct Codes {
     probing: HashMap<(Layout, RowShape), ProbingLoop>,
 }
 
-/// When there is code for this many shapes, all of it is dropped. Few programs have so
-/// many kinds of query, and one that has should not collect code for ever.
+/// When there is code for this many shapes and another comes, all of it is dropped, for
+/// each of the two kinds of loop by itself. Few programs have so many kinds of query, and
+/// one that has should not collect code for ever.
 const MAX_CODES: usize = 256;
 
 /// Which of the loops to run. Each gives the right result for every plan.
@@ -167,39 +169,33 @@ impl Codes {
         layout: Option<Layout>,
         row: &RowShape,
     ) -> Result<&RegisterLoop, Error> {
-        let shape = (grouping, layout, row.clone());
-        if !self.in_registers.contains_key(&shape) {
-            self.make_room();
-        }
-        Ok(match self.in_registers.entry(shape) {
-            Entry::Occupied(code) => code.into_mut(),
-            Entry::Vacant(place) => {
-                let layout = place.key().1.clone();
-                place.insert(RegisterLoop::compile(grouping, layout, row.clone())?)
-            }
+        get_or_compile(&mut self.in_registers, (grouping, layout, row.clone()), |shape| {
+            RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone())
         })
     }
 
     fn probing(&mut self, layout: Layout, row: &RowShape) -> Result<&ProbingLoop, Error> {
-        let shape = (layout, row.clone());
-        if !self.probing.contains_key(&shape) {
-            self.make_room();
-        }
-        Ok(match self.probing.entry(shape) {
-            Entry::Occupied(code) => code.into_mut(),
-            Entry::Vacant(place) => {
-                let layout = place.key().0.clone();
-                place.insert(ProbingLoop::compile(layout, row.clone())?)
-            }
+        get_or_compile(&mut self.probing, (layout, row.clone()), |shape| {
+            ProbingLoop::compile(shape.0.clone(), shape.1.clone())
         })
     }
+}
 
-    /// For one more.
-    fn make_room(&mut self) {
-        if self.in_registers.len() + self.probing.len() >= MAX_CODES {
-            *self = Self::default();
-        }
+fn get_or_compile<K: Eq + Hash, V>(
+    codes: &mut HashMap<K, V>,
+    shape: K,
+    compile: impl FnOnce(&K) -> Result<V, Error>,
+) -> Result<&V, Error> {
+    if codes.len() >= MAX_CODES && !codes.contains_key(&shape) {
+        codes.clear();
     }
+    Ok(match codes.entry(shape) {
+        Entry::Occupied(code) => code.into_mut(),
+        Entry::Vacant(place) => {
+            let code = compile(place.key())?;
+            place.insert(code)
+        }
+    })
 }
 
 /// This backend covers every plan with at most 64 different aggregates, counts aside.
@@ -212,7 +208,7 @@ pub fn supported(plan: &Plan) -> Result<Row, Error> {
 ///
 /// Per row it nearly always does. What can cost more is what it starts with: filling an
 /// array, or adding each group to the hash table, which rows that pass must earn back.
-/// The numbers were fitted to timings of both backends on 840 queries.
+/// The numbers were fitted to timings like those of `benches/auto.rs`.
 pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> bool {
     let rows = table.rows();
     if supported(plan).is_err() {
@@ -259,6 +255,8 @@ mod tests {
             ("filter", scattered(100)),
             ("x", scattered(1000)),
             ("y", Column::F64(floats.collect())),
+            // Sums of these depend on the order of adding.
+            ("z", Column::F64((0..rows).map(|row| 1.0 / (row + 1) as f64).collect())),
             // Overflows in some groups, in the second of two rows that pass.
             ("large", Column::I64((0..rows).map(|row| i64::MAX / 2 + row).collect())),
             ("integer", scattered(700)),
@@ -276,7 +274,7 @@ mod tests {
             &["many", "other", "string"],
         ];
         let filters = [None, Some(0), Some(3), Some(50), Some(100)];
-        let aggregates: [&[Aggregate]; 4] = [
+        let aggregates: [&[Aggregate]; 5] = [
             &[],
             &[Aggregate::Sum("x".into())],
             &[
@@ -286,6 +284,7 @@ mod tests {
                 Aggregate::Avg("x".into()),
                 Aggregate::Min("y".into()),
             ],
+            &[Aggregate::Sum("z".into()), Aggregate::Avg("z".into()), Aggregate::Sum("x".into())],
             &[Aggregate::Sum("x".into()), Aggregate::Sum("large".into())],
         ];
         let mut codes = Codes::default();

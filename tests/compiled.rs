@@ -105,7 +105,7 @@ fn a_group_that_comes_back_continues_its_sum() {
 
 /// `sum(x)` grouped by string columns `k0`, `k1` and so on, over the rows where `x` is
 /// not 5. Runs the rows as they are, and again with many rows that fail the filter after
-/// them. That changes no result, but `Compiled` then uses its other loop.
+/// them. That changes no result, but `Compiled` may then use another loop.
 fn sum_by_strings(rows: &[(Vec<String>, i64)]) -> Result<Vec<Vec<Value>>, Error> {
     let run = |rows: &[(Vec<String>, i64)]| {
         let mut columns = vec![("x".to_owned(), Column::I64(rows.iter().map(|r| r.1).collect()))];
@@ -178,7 +178,7 @@ fn a_sum_that_overflows_in_one_combination_is_an_error() {
 
 /// `sum(x)` grouped by an integer `k`, over the rows where `x` is not 5. Runs the rows
 /// as they are, and again with many rows that fail the filter after them. That changes
-/// no result, but `Compiled` then uses its other loop.
+/// no result, but `Compiled` may then use another loop.
 fn sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
     let failing = vec![(rows[rows.len() - 1].0, 5); 20 * rows.len()];
     let result = run_sum_by_integer(rows);
@@ -232,7 +232,7 @@ fn an_integer_group_appears_only_if_a_row_passed() {
 }
 
 /// `sum(x)` grouped by integer columns `k0`, `k1` and so on, over the rows where `x` is
-/// not 5, once as they are and once for the other loop, as in `sum_by_strings`.
+/// not 5, once as they are and once with rows that fail, as in `sum_by_strings`.
 fn sum_by_integers<const N: usize>(rows: &[([i64; N], i64)]) -> Result<Vec<Vec<Value>>, Error> {
     let run = |rows: &[([i64; N], i64)]| {
         let mut columns = vec![("x".to_owned(), Column::I64(rows.iter().map(|r| r.1).collect()))];
@@ -294,8 +294,8 @@ fn a_key_of_zeros_is_a_key() {
 
 /// Aggregates over rows of a key and two values, `x` and `y`, where `x` is not 5. The key
 /// is taken as an integer and as a string, for the hash table and the array. Both run
-/// once as they are and once with many rows that fail the filter after them. If the rows
-/// as they are change key at least every few rows, that takes all four loops.
+/// once as they are and once with many rows that fail the filter after them, for which
+/// another loop may be used. The sample decides. A test in `src/compiled.rs` forces each.
 fn aggregates(
     rows: &[(i64, i64, i64)],
     aggregates: &[Aggregate],
@@ -459,7 +459,7 @@ fn a_filter_may_have_many_comparisons() {
     assert_eq!(passing(Column::I64((0..60).collect()), multiple_of_3), expected);
 }
 
-/// Both loops of the hash table and of the array, as in `aggregates`.
+/// For the hash table and the array, without and with rows that fail, as in `aggregates`.
 #[test]
 fn floats_aggregate_as_in_the_reference() {
     let (nan, infinity) = (f64::NAN, f64::INFINITY);
