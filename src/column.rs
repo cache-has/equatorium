@@ -16,7 +16,15 @@ pub struct DictColumn {
 }
 
 impl DictColumn {
-    /// Codes are assigned in first-seen order.
+    /// Codes are in the order of the strings, so comparing two compares their strings.
+    ///
+    /// ```
+    /// let column = equatorium::DictColumn::from_strs(["pear", "apple", "pear", "fig"]);
+    /// assert_eq!(column.values(), ["apple", "fig", "pear"]);
+    /// assert_eq!(column.codes(), [2, 0, 2, 1]);
+    /// assert_eq!(column.code_of("fig"), Some(1));
+    /// assert_eq!(column.code_of("plum"), None);
+    /// ```
     pub fn from_strs<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Self {
         let mut lookup: HashMap<String, u32> = HashMap::new();
         let mut values = Vec::new();
@@ -35,6 +43,14 @@ impl DictColumn {
             };
             codes.push(code);
         }
+        let mut by_value: Vec<usize> = (0..values.len()).collect();
+        by_value.sort_unstable_by_key(|&code| &values[code]);
+        let mut sorted_code = vec![0; values.len()];
+        for (new, old) in (0..).zip(by_value) {
+            sorted_code[old] = new;
+        }
+        codes.iter_mut().for_each(|code| *code = sorted_code[*code as usize]);
+        values.sort_unstable();
         Self { codes, values }
     }
 
@@ -47,7 +63,7 @@ impl DictColumn {
     }
 
     pub fn code_of(&self, s: &str) -> Option<u32> {
-        self.values.iter().position(|v| v == s).map(|i| i as u32)
+        self.values.binary_search_by(|v| v.as_str().cmp(s)).ok().map(|i| i as u32)
     }
 }
 

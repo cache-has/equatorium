@@ -59,23 +59,13 @@ impl<'a> Aggregation<'a> {
 
     pub(super) fn finish(self, table: &Table) -> ResultSet {
         let Self { plan, groups, states } = self;
-        let rows = (0..groups.len())
-            .map(|group| {
-                let keys = plan.keys.iter().zip(groups.key(group)).map(|(&col, &part)| match table
-                    .column(col)
-                {
-                    Column::Dict(d) => Value::Str(d.values()[part as usize].clone()),
-                    _ => Value::I64(part),
-                });
-                let aggs = states.iter().map(|states| match states {
-                    States::I64(v) => Value::I64(v[group]),
-                    States::F64(v) => Value::F64(v[group]),
-                    States::Avg(v) => Value::F64(v[group].0 / v[group].1 as f64),
-                });
-                keys.chain(aggs).collect()
-            })
-            .collect();
-        ResultSet::new(plan.output.clone(), plan.keys.len(), rows)
+        ResultSet::from_groups(table, plan, groups.len(), groups.keys(), |group, row| {
+            row.extend(states.iter().map(|states| match states {
+                States::I64(v) => Value::I64(v[group]),
+                States::F64(v) => Value::F64(v[group]),
+                States::Avg(v) => Value::F64(v[group].0 / v[group].1 as f64),
+            }));
+        })
     }
 }
 

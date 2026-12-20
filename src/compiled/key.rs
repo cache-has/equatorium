@@ -83,30 +83,25 @@ impl<'t> Key<'t> {
         }
     }
 
-    /// The result row of one group: the value of each group-by column, in their order,
-    /// that the words stand for, then the sum.
-    pub fn result_row(&self, words: &[i64], sum: i64) -> Vec<crate::Value> {
-        // Made in one step, as filling the row first costs 3% with many groups.
-        if let ([Word::Integer(..)], &[word]) = (&self.words[..], words) {
-            return vec![crate::Value::I64(word), crate::Value::I64(sum)];
-        }
-        // The sum is last and already there. The loop replaces the others.
-        let mut row = vec![crate::Value::I64(sum); self.columns() + 1];
+    /// Adds to `numbers` one per group-by column, in their order: the integer or the code
+    /// that the words stand for.
+    pub fn push_columns(&self, words: &[i64], numbers: &mut Vec<i64>) {
+        let start = numbers.len();
+        numbers.resize(start + self.columns(), 0);
+        let numbers = &mut numbers[start..];
         for (word, &number) in self.words.iter().zip(words) {
             match word {
-                Word::Integer(place, _) => row[*place] = crate::Value::I64(number),
+                Word::Integer(place, _) => numbers[*place] = number,
                 Word::Codes(columns) => {
                     let mut rest = number as u64;
                     for (place, d) in columns.iter().rev() {
                         let size = d.values().len() as u64;
-                        let value = &d.values()[(rest % size) as usize];
-                        row[*place] = crate::Value::Str(value.clone());
+                        numbers[*place] = (rest % size) as i64;
                         rest /= size;
                     }
                 }
             }
         }
-        row
     }
 
     fn columns(&self) -> usize {

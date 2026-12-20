@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use crate::{Column, Plan, Table};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     I64(i64),
@@ -20,6 +22,36 @@ impl ResultSet {
     pub fn new(columns: Vec<String>, n_keys: usize, mut rows: Vec<Vec<Value>>) -> Self {
         rows.sort_by(|a, b| cmp_keys(&a[..n_keys], &b[..n_keys]));
         Self { columns, n_keys, rows }
+    }
+
+    /// For groups whose keys are still numbers: `keys` has one per group-by column, group
+    /// after group, a string as its code. Sorting them before any `Value` exists is
+    /// cheaper than sorting the rows. `push_aggregates` adds those of a group to its row.
+    pub(crate) fn from_groups(
+        table: &Table,
+        plan: &Plan,
+        groups: usize,
+        keys: &[i64],
+        push_aggregates: impl Fn(usize, &mut Vec<Value>),
+    ) -> Self {
+        let n_keys = plan.keys.len();
+        let key = |group: usize| &keys[group * n_keys..][..n_keys];
+        // The first number is kept beside its group, as most comparisons need no more.
+        let mut order: Vec<(i64, usize)> = (0..groups)
+            .map(|group| (key(group).first().map_or(0, |&first| first), group))
+            .collect();
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+        let columns: Vec<&Column> = plan.keys.iter().map(|&col| table.column(col)).collect();
+        let row = |(_, group)| {
+            let mut row = Vec::with_capacity(plan.output.len());
+            row.extend(columns.iter().zip(key(group)).map(|(column, &number)| match column {
+                Column::Dict(d) => Value::Str(d.values()[number as usize].clone()),
+                _ => Value::I64(number),
+            }));
+            push_aggregates(group, &mut row);
+            row
+        };
+        Self { columns: plan.output.clone(), n_keys, rows: order.into_iter().map(row).collect() }
     }
 
     /// Equality with a relative tolerance on floats: backends sum in different

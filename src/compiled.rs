@@ -59,7 +59,7 @@ pub struct Codes {
 impl Codes {
     /// Compiles only what is not there yet.
     pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        let Plan { filter: Some(BoundPred::CmpI64 { col: filter, op, value }), keys, aggs, output } =
+        let Plan { filter: Some(BoundPred::CmpI64 { col: filter, op, value }), keys, aggs, .. } =
             plan
         else {
             return Err(unsupported("the filter must be a single i64 comparison"));
@@ -71,14 +71,16 @@ impl Codes {
         let key = (!keys.is_empty()).then(|| Key::new(table, keys));
         let layout = key.as_ref().map(Key::layout);
         let (filter, summed) = (i64s(table, *filter), i64s(table, sum));
-        let rows: Option<Vec<Vec<Value>>> = match &key {
-            None => self
-                .filtered(*op, Grouping::None, layout)?
-                .run(filter, *value, summed, None)
-                .map(|groups| {
-                    let passed = groups.iter().filter(|group| group.passed != 0);
-                    passed.map(|group| vec![Value::I64(group.sum)]).collect()
-                }),
+        // The key and the sum of each group with a row that passed, or `None` if a sum
+        // overflowed.
+        let (mut numbers, mut sums) = (vec![], vec![]);
+        let finished = match &key {
+            None => {
+                let code = self.filtered(*op, Grouping::None, layout)?;
+                code.run(filter, *value, summed, None).map(|groups| {
+                    sums.extend(groups.iter().filter(|g| g.passed != 0).map(|g| g.sum));
+                })
+            }
             Some(key) if key.combinations().is_some_and(|n| n <= MAX_ARRAY_ENTRIES) => {
                 let grouping = if mostly_stays_in_group(key) {
                     Grouping::CurrentInRegisters
@@ -87,8 +89,10 @@ impl Codes {
                 };
                 let code = self.filtered(*op, grouping, layout)?;
                 code.run(filter, *value, summed, Some(key)).map(|groups| {
-                    let passed = (0..).zip(&groups).filter(|(_, group)| group.passed != 0);
-                    passed.map(|(number, group)| key.result_row(&[number], group.sum)).collect()
+                    for (number, group) in (0..).zip(&groups).filter(|(_, g)| g.passed != 0) {
+                        key.push_columns(&[number], &mut numbers);
+                        sums.push(group.sum);
+                    }
                 })
             }
             Some(key) => {
@@ -99,12 +103,17 @@ impl Codes {
                     self.probing(*op, key.layout())?.run(filter, *value, summed, key)
                 };
                 groups.map(|groups| {
-                    groups.passed().map(|(words, sum)| key.result_row(words, sum)).collect()
+                    for (words, sum) in groups.passed() {
+                        key.push_columns(words, &mut numbers);
+                        sums.push(sum);
+                    }
                 })
             }
         };
-        let rows = rows.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
-        Ok(ResultSet::new(output.clone(), keys.len(), rows))
+        finished.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
+        Ok(ResultSet::from_groups(table, plan, sums.len(), &numbers, |group, row| {
+            row.push(Value::I64(sums[group]));
+        }))
     }
 
     fn filtered(

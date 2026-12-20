@@ -53,8 +53,9 @@ impl Groups {
         self.keys.len
     }
 
-    pub(super) fn key(&self, group: usize) -> &[i64] {
-        self.keys.get(group)
+    /// The key of each group, one number per column, group after group.
+    pub(super) fn keys(&self) -> &[i64] {
+        &self.keys.words
     }
 
     /// The group number of each of `rows` rows, adding groups not seen before.
