@@ -2,12 +2,12 @@
 //! comparison and the literal fixed in the instructions (Neumann: "Efficiently
 //! Compiling Efficient Query Plans for Modern Hardware", VLDB 2011). An ungrouped
 //! sum stays in a register from row to row; grouped sums are in an array that the
-//! dictionary codes index, or in a hash table if the key is an integer or there are too
+//! dictionary codes index, or in a hash table if the key has an integer or there are too
 //! many possible combinations of strings. Where neighbouring rows mostly share a group,
 //! another loop keeps the current group's sum in a register too.
 //!
 //! It covers one shape so far: a single `i64` comparison as the filter, one
-//! `i64` sum, and as group-by any number of string columns or one `i64` column.
+//! `i64` sum, and any number of string and `i64` columns as group-by.
 
 mod codegen;
 mod groups;
@@ -51,21 +51,9 @@ impl Backend for Compiled {
             return Err(unsupported("the only aggregate must be one i64 sum"));
         };
 
-        let key = if keys.is_empty() {
-            None
-        } else {
-            let Some(key) = Key::new(table, keys) else {
-                return Err(unsupported("the group-by columns do not fit one number"));
-            };
-            Some(key)
-        };
+        let key = (!keys.is_empty()).then(|| Key::new(table, keys));
         let compile = |grouping| FilteredSum::compile(*op, *value, grouping, key.as_ref());
         let (filter, summed) = (i64s(table, *filter), i64s(table, sum));
-        let row = |key: &Key, number, sum| {
-            let mut row = key.values(number);
-            row.push(Value::I64(sum));
-            row
-        };
         let rows: Option<Vec<Vec<Value>>> = match &key {
             None => compile(Grouping::None)?.run(filter, summed).map(|groups| {
                 let passed = groups.iter().filter(|group| group.passed != 0);
@@ -79,7 +67,7 @@ impl Backend for Compiled {
                 };
                 compile(grouping)?.run(filter, summed).map(|groups| {
                     let passed = (0..).zip(&groups).filter(|(_, group)| group.passed != 0);
-                    passed.map(|(number, group)| row(key, number, group.sum)).collect()
+                    passed.map(|(number, group)| key.result_row(&[number], group.sum)).collect()
                 })
             }
             Some(key) => {
@@ -89,7 +77,7 @@ impl Backend for Compiled {
                     ProbingSum::compile(*op, *value, key)?.run(filter, summed)
                 };
                 groups.map(|groups| {
-                    groups.passed().map(|(number, sum)| row(key, number, sum)).collect()
+                    groups.passed().map(|(words, sum)| key.result_row(words, sum)).collect()
                 })
             }
         };
@@ -104,11 +92,11 @@ impl Backend for Compiled {
 fn mostly_stays_in_group(key: &Key) -> bool {
     let (mut pairs, mut changes) = (0, 0);
     for mut stretch in stretches(key.rows()) {
-        let Some(mut current) = stretch.next().map(|row| key.at(row)) else { continue };
+        let Some(mut current) = stretch.next() else { continue };
         pairs += stretch.len();
-        for number in stretch.map(|row| key.at(row)) {
-            changes += usize::from(number != current);
-            current = number;
+        for row in stretch {
+            changes += usize::from(key.at(row).ne(key.at(current)));
+            current = row;
         }
     }
     changes * 5 <= pairs
@@ -131,11 +119,10 @@ fn seldom_switches(filter: &[i64], op: CmpOp, literal: i64, key: &Key) -> bool {
     let (mut rows, mut switches) = (0, 0);
     for mut stretch in stretches(filter.len()) {
         rows += stretch.len();
-        let Some(mut current) = stretch.next().map(|row| key.at(row)) else { continue };
+        let Some(mut current) = stretch.next() else { continue };
         for row in stretch.filter(|&row| passes(filter[row])) {
-            let number = key.at(row);
-            switches += usize::from(number != current);
-            current = number;
+            switches += usize::from(key.at(row).ne(key.at(current)));
+            current = row;
         }
     }
     switches * 100 <= rows * 12

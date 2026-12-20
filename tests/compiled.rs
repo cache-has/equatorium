@@ -149,11 +149,13 @@ fn strings_group_on_both_sides_of_the_array_limit() {
 }
 
 #[test]
-fn string_columns_may_have_2_to_the_64_combinations() {
+fn string_columns_may_have_more_than_2_to_the_64_combinations() {
     // 16 values in each of 16 columns: the last number is the largest u64.
     let rows = diagonal(16, 16);
     assert_eq!(sum_by_strings(&rows), Ok(expected(&rows)));
-    assert!(matches!(sum_by_strings(&diagonal(16, 17)), Err(Error::Unsupported(_))));
+    // One more column does not fit, and is hashed beside that number.
+    let rows = diagonal(16, 17);
+    assert_eq!(sum_by_strings(&rows), Ok(expected(&rows)));
 }
 
 #[test]
@@ -229,6 +231,67 @@ fn an_integer_group_appears_only_if_a_row_passed() {
     assert_eq!(sum_by_integer(&[(0, 5), (7, 0), (0, 0)]), Ok(vec![zero(0), zero(7)]));
 }
 
+/// `sum(x)` grouped by integer columns `k0`, `k1` and so on, over the rows where `x` is
+/// not 5, once as they are and once for the other loop, as in `sum_by_strings`.
+fn sum_by_integers<const N: usize>(rows: &[([i64; N], i64)]) -> Result<Vec<Vec<Value>>, Error> {
+    let run = |rows: &[([i64; N], i64)]| {
+        let mut columns = vec![("x".to_owned(), Column::I64(rows.iter().map(|r| r.1).collect()))];
+        let mut query = Query::new()
+            .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
+            .aggregate(Aggregate::Sum("x".into()));
+        for i in 0..N {
+            columns.push((format!("k{i}"), Column::I64(rows.iter().map(|r| r.0[i]).collect())));
+            query = query.group_by(&format!("k{i}"));
+        }
+        let table = Table::new(columns).unwrap();
+        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+    };
+    let failing = vec![(rows[rows.len() - 1].0, 5); 20 * rows.len()];
+    let result = run(rows);
+    assert_eq!(run(&[rows, &failing].concat()), result);
+    result
+}
+
+/// Enough keys that some meet in one part of the hash table. Each differs from the others
+/// in one column only, so a loop that does not compare that column merges groups.
+#[test]
+fn every_column_tells_groups_apart() {
+    for column in 0..3 {
+        let rows: Vec<([i64; 3], i64)> = (0..20_000)
+            .map(|i| {
+                let mut key = [7; 3];
+                key[column] = i % 10_000;
+                (key, 10 + i)
+            })
+            .collect();
+        let expected: Vec<Vec<Value>> = (0..10_000)
+            .map(|i| {
+                let mut row = vec![Value::I64(7); 3];
+                row[column] = Value::I64(i);
+                row.push(Value::I64(10_020 + 2 * i));
+                row
+            })
+            .collect();
+        assert_eq!(sum_by_integers(&rows), Ok(expected));
+    }
+}
+
+/// A key of zeros looks like the key of a free slot.
+#[test]
+fn a_key_of_zeros_is_a_key() {
+    let row = |key: [i64; 2], sum| [key[0], key[1], sum].map(Value::I64).to_vec();
+    assert_eq!(sum_by_integers(&[([0, 0], 5), ([0, 1], 5)]), Ok(vec![]));
+    assert_eq!(sum_by_integers(&[([0, 0], 0), ([0, 1], 5)]), Ok(vec![row([0, 0], 0)]));
+    assert_eq!(
+        sum_by_integers(&[([0, 0], 5), ([0, 1], 2), ([1, 0], 3), ([0, 0], 4), ([0, 1], 1)]),
+        Ok(vec![row([0, 0], 4), row([0, 1], 3), row([1, 0], 3)])
+    );
+    // It waits among others while the table grows.
+    let mut rows: Vec<([i64; 2], i64)> = (0..1000).map(|i| ([0, i], 10)).collect();
+    rows.push(([0, 0], i64::MAX));
+    assert_eq!(sum_by_integers(&rows), Err(Error::Overflow("sum(x)".into())));
+}
+
 #[test]
 fn a_plan_outside_the_shape_is_unsupported() {
     let table = Table::new(vec![
@@ -246,7 +309,6 @@ fn a_plan_outside_the_shape_is_unsupported() {
         Query::new().filter(Pred::cmp("s", CmpOp::Eq, Literal::Str("a".into()))).aggregate(sum()),
         Query::new().filter(Pred::Not(Box::new(i_is_1()))).aggregate(sum()),
         filtered().filter(i_is_1()).aggregate(sum()),
-        filtered().group_by("i").group_by("s").aggregate(sum()),
         filtered().group_by("s"),
         filtered().group_by("s").aggregate(sum()).aggregate(sum()),
         Query::new().group_by("s").aggregate(sum()),

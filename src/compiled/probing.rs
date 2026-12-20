@@ -10,7 +10,7 @@ use cranelift::codegen::isa::TargetFrontendConfig;
 use cranelift::prelude::*;
 
 use super::codegen::Group;
-use super::groups::{HashGroups, Slot};
+use super::groups::{HashGroups, KEY, slot_words};
 use super::jit::{self, CodeMemory};
 use super::key::Key;
 use crate::{CmpOp, Error};
@@ -23,7 +23,7 @@ type Entry = unsafe extern "C" fn(
     *const i64,
     usize,
     *const *const u8,
-    *mut Slot,
+    *mut i64,
     usize,
     usize,
 ) -> usize;
@@ -48,17 +48,17 @@ impl<'k> ProbingSum<'k> {
     }
 
     /// `None` if a sum overflowed.
-    pub fn run(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups> {
+    pub fn run(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups<'k>> {
         assert_eq!(filter.len(), sum.len());
         assert_eq!(filter.len(), self.key.rows());
         let columns = self.key.addresses();
-        let mut groups = HashGroups::new();
+        let mut groups = HashGroups::new(self.key);
         let bytes = size_of_val(filter);
         let mut at = 0;
         let mut added = None;
         loop {
-            let slots = groups.slots_mut();
-            let mask = slots.len() - 1;
+            let mask = groups.mask();
+            let slots = groups.words_mut();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
             // from each i64 column, which is its length, and half as many from each
             // column of u32 codes, which has as many rows. `columns` has the address
@@ -79,7 +79,7 @@ impl<'k> ProbingSum<'k> {
             // the same row again would mean that it looked elsewhere than `groups` did.
             debug_assert_ne!(added, Some(at), "the group just added was not found");
             added = Some(at);
-            groups.find_or_add(self.key.at(at / size_of::<i64>()));
+            groups.find_or_add(at / size_of::<i64>());
         }
     }
 }
@@ -104,20 +104,20 @@ impl<'k> ProbingSum<'k> {
 /// A new group is added by returning and not by a call, so that no register has to
 /// survive one. The loop is then entered again at the same row.
 ///
-/// `key(at)` is the number that the group-by columns give, from `Key::emit`.
+/// `key(at)` is what `Key::emit` makes of the group-by columns: one word or more, compared
+/// without a branch between them, as they are in one slot.
 ///
 /// The key is compared before the flag, because a group just added has its key but
-/// not yet its flag. Key 0 therefore also matches a free slot, which is where its
+/// not yet its flag. A key of zeros therefore also matches a free slot, which is where its
 /// group belongs.
 fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64, key: &Key) {
     let pointer = target.pointer_type();
     ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
     ctx.func.signature.returns.push(AbiParam::new(pointer));
     let row_bytes = size_of::<i64>() as i64;
-    let group_offset = offset_of!(Slot, group);
-    let sum_offset = (group_offset + offset_of!(Group, sum)) as i32;
-    let passed_offset = (group_offset + offset_of!(Group, passed)) as i32;
-    let key_offset = offset_of!(Slot, key) as i32;
+    // A slot starts with its group.
+    let sum_offset = offset_of!(Group, sum) as i32;
+    let passed_offset = offset_of!(Group, passed) as i32;
     let memory = MemFlagsData::trusted();
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
@@ -150,33 +150,49 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
         let address = b.ins().iadd(column, at);
         b.ins().load(types::I64, memory, address, 0)
     });
-    let key = key.emit(&mut b, &columns, at);
+    let words = key.emit(&mut b, &columns, at);
     let passes = b.ins().icmp(jit::condition(op), value, literal);
     let value = b.ins().select(passes, summand, zero);
     let passes_i64 = b.ins().uextend(types::I64, passes);
     // The same function as `hash::mix`.
-    let mut hash = key;
-    for (shift, factor) in [(30, 0xbf58_476d_1ce4_e5b9_u64), (27, 0x94d0_49bb_1331_11eb)] {
-        let high = b.ins().ushr_imm_u(hash, shift);
-        let folded = b.ins().bxor(hash, high);
-        let factor = b.ins().iconst(types::I64, factor as i64);
-        hash = b.ins().imul(folded, factor);
+    let mix = |b: &mut FunctionBuilder, mut hash| {
+        for (shift, factor) in [(30, 0xbf58_476d_1ce4_e5b9_u64), (27, 0x94d0_49bb_1331_11eb)] {
+            let high = b.ins().ushr_imm_u(hash, shift);
+            let folded = b.ins().bxor(hash, high);
+            let factor = b.ins().iconst(types::I64, factor as i64);
+            hash = b.ins().imul(folded, factor);
+        }
+        let high = b.ins().ushr_imm_u(hash, 31);
+        b.ins().bxor(hash, high)
+    };
+    let mut hash = mix(&mut b, words[0]);
+    for &word in &words[1..] {
+        let chained = b.ins().bxor(hash, word);
+        hash = mix(&mut b, chained);
     }
-    let high = b.ins().ushr_imm_u(hash, 31);
-    let hash = b.ins().bxor(hash, high);
     let home = b.ins().band(hash, mask);
     b.ins().jump(probe, &[home.into()]);
 
     b.switch_to_block(probe);
     let index = b.append_block_param(probe, pointer);
-    // A `Slot` is 24 bytes: 8 times 3.
-    const { assert!(size_of::<Slot>() == 24) };
-    let twice = b.ins().ishl_imm_u(index, 1);
-    let thrice = b.ins().iadd(index, twice);
-    let slot_at = b.ins().ishl_imm_u(thrice, 3);
+    let first_word = match slot_words(key) {
+        3 => {
+            let twice = b.ins().ishl_imm_u(index, 1);
+            b.ins().iadd(index, twice)
+        }
+        words if words.is_power_of_two() => b.ins().ishl_imm_u(index, i64::from(words.ilog2())),
+        words => b.ins().imul_imm_s(index, words as i64),
+    };
+    let slot_at = b.ins().ishl_imm_u(first_word, 3);
     let slot = b.ins().iadd(slots, slot_at);
-    let slot_key = b.ins().load(types::I64, memory, slot, key_offset);
-    let same = b.ins().icmp(IntCC::Equal, slot_key, key);
+    let mut same = None;
+    for (offset, &word) in (KEY..).zip(&words) {
+        let offset = (offset * size_of::<i64>()) as i32;
+        let slot_word = b.ins().load(types::I64, memory, slot, offset);
+        let equal = b.ins().icmp(IntCC::Equal, slot_word, word);
+        same = Some(same.map_or(equal, |same| b.ins().band(same, equal)));
+    }
+    let same = same.expect("a key has at least one word");
     b.ins().brif(same, add, &[], other, &[]);
 
     b.switch_to_block(add);

@@ -45,7 +45,24 @@ impl Case {
                 (0..2 + rng.below(3)).map(|_| str_column(rng, rows)).collect();
             // Unless all are in order, the group changes often.
             if rng.below(4) == 0 {
-                columns.iter_mut().for_each(sort_strings);
+                columns.iter_mut().for_each(sort);
+            }
+            columns
+        })
+    }
+
+    /// The same, grouped by one to three `i64` columns and up to two string columns, in
+    /// any order, and sometimes by one of them twice.
+    pub fn sum_by_mixed(seed: u64) -> Self {
+        Self::sum(seed, |rng, rows| {
+            let mut columns: Vec<_> =
+                (0..1 + rng.below(3)).map(|_| i64_column(rng, rows)).collect();
+            for _ in 0..rng.below(3) {
+                columns.insert(rng.below(columns.len() + 1), str_column(rng, rows));
+            }
+            // Unless all are in order, the group changes often.
+            if rng.below(4) == 0 {
+                columns.iter_mut().for_each(sort);
             }
             columns
         })
@@ -199,11 +216,17 @@ fn str_column(rng: &mut Rng, rows: usize) -> Column {
     })))
 }
 
-fn sort_strings(column: &mut Column) {
-    let Column::Dict(d) = column else { unreachable!("only called with string columns") };
-    let mut strings: Vec<&str> = d.codes().iter().map(|&c| &*d.values()[c as usize]).collect();
-    strings.sort_unstable();
-    *column = Column::Dict(DictColumn::from_strs(strings));
+fn sort(column: &mut Column) {
+    match column {
+        Column::I64(v) => v.sort_unstable(),
+        Column::F64(_) => unreachable!("only called with group-by columns"),
+        Column::Dict(d) => {
+            let mut strings: Vec<&str> =
+                d.codes().iter().map(|&code| &*d.values()[code as usize]).collect();
+            strings.sort_unstable();
+            *column = Column::Dict(DictColumn::from_strs(strings));
+        }
+    }
 }
 
 fn is_summable(column: &Column) -> bool {

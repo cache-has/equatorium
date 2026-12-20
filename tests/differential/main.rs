@@ -81,6 +81,11 @@ fn compiled_agrees_with_reference_on_sums_by_strings() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_sums_by_mixed_columns() {
+    assert_agrees(&Compiled, Case::sum_by_mixed, SEEDS);
+}
+
+#[test]
 fn compiled_agrees_with_reference_on_sums_by_integer() {
     assert_agrees(&Compiled, Case::sum_by_integer, SEEDS);
 }
@@ -490,4 +495,56 @@ fn generated_sums_by_strings_cover_the_edges() {
         seen.insert(format!("{} columns, {lookup}", keys.len()));
     }
     assert_eq!(seen.len(), 26, "only generated: {seen:#?}");
+}
+
+#[test]
+fn generated_sums_by_mixed_columns_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::sum_by_mixed(seed);
+        let plan = bind(&table, &query).unwrap();
+        let found = Reference.execute(&table, &plan).unwrap().rows;
+        let rows = table.rows();
+        let is_integer = |col: &usize| matches!(table.column(*col), Column::I64(_));
+        let integers = plan.keys.iter().filter(|col| is_integer(col)).count();
+        let strings = plan.keys.len() - integers;
+        // The key in `Compiled`'s hash table has one word per integer column, and one
+        // for all string columns.
+        let words = integers + usize::from(strings > 0);
+        let changes = (1..rows)
+            .filter(|&r| {
+                plan.keys.iter().any(|&col| match table.column(col) {
+                    Column::I64(v) => v[r] != v[r - 1],
+                    Column::Dict(d) => d.codes()[r] != d.codes()[r - 1],
+                    Column::F64(_) => unreachable!("bind rejects float keys"),
+                })
+            })
+            .count();
+        let edges = [
+            ("no rows", rows == 0),
+            ("rows, none passing", rows > 0 && found.is_empty()),
+            ("many rows, group seldom changes", rows > 100 && changes > 1 && changes * 20 < rows),
+            ("many rows, group mostly changes", rows > 100 && changes * 2 > rows),
+            // The table grows at 256 groups, then each time their number doubles.
+            ("the table grows", found.len() > 256),
+            ("the table grows four times", found.len() > 256 << 3),
+            (
+                "two groups that differ only in the last column",
+                found
+                    .windows(2)
+                    .any(|w| w[0][..plan.keys.len() - 1] == w[1][..plan.keys.len() - 1]),
+            ),
+            ("strings before an integer", strings > 0 && !is_integer(&plan.keys[0])),
+            (
+                "one column twice",
+                (1..plan.keys.len()).any(|i| plan.keys[..i].contains(&plan.keys[i])),
+            ),
+        ];
+        let hit = edges.iter().filter(|(_, hit)| *hit);
+        seen.extend(hit.map(|(name, _)| format!("{name}, {words} words")));
+        if strings > 1 {
+            seen.insert(format!("several string columns, {words} words"));
+        }
+    }
+    assert_eq!(seen.len(), 44, "only generated: {seen:#?}");
 }

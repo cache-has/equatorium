@@ -4,80 +4,125 @@
 //! through a group number instead, and overlaps the lookups of a batch.
 
 use super::codegen::Group;
+use super::key::Key;
 use crate::hash::mix;
 
 /// A power of two. A starting point, not tuned.
 const FIRST_SLOTS: usize = 2048;
 
-/// Below this many slots, 1.5 MB, at most an eighth are taken, so that few keys are
-/// out of their first slot. From there on memory matters more and the limit is a half.
-const ROOMY_SLOTS: usize = 1 << 16;
+/// While the table is smaller than this, 1.5 MB, at most an eighth of its slots are
+/// taken, so that few keys are out of their first slot. From there on memory matters
+/// more and the limit is a half.
+const ROOMY_WORDS: usize = 3 << 16;
 
-/// Free while `group.passed` is 0, whatever its key. Its sum is then 0 too. The probing
-/// loop reads and writes this, so its layout is fixed.
-#[repr(C)]
-#[derive(Clone, Default)]
-pub struct Slot {
-    pub group: Group,
-    pub key: i64,
-}
+/// Where a slot has its parts, in words of 8 bytes: a `Group`, then the key. The probing
+/// loop reads and writes slots too. A slot is free while `passed` is 0, whatever
+/// its key. Its sum is then 0 too.
+const PASSED: usize = std::mem::offset_of!(Group, passed) / size_of::<i64>();
+const SUM: usize = std::mem::offset_of!(Group, sum) / size_of::<i64>();
+pub const KEY: usize = size_of::<Group>() / size_of::<i64>();
 
-pub struct HashGroups {
-    /// The length is a power of two. At most half are taken, so a probe always
-    /// reaches a free one.
-    slots: Vec<Slot>,
-    /// Groups added since the table last grew. Never fewer than the slots taken.
+pub struct HashGroups<'k> {
+    key: &'k Key<'k>,
+    /// Space for the key being looked up, kept between calls.
+    wanted: Vec<i64>,
+    /// Slot after slot, each `slot_words` long.
+    words: Vec<i64>,
+    /// The number of slots less one. That number is a power of two, and at most half
+    /// the slots are taken, so a probe always reaches a free one.
+    mask: usize,
+    /// Groups added since the table last grew. Never fewer than the slots taken, but
+    /// for one whose key is all zeros, which the probing loop may find in a free slot.
     added: usize,
 }
 
-impl HashGroups {
-    pub fn new() -> Self {
-        Self { slots: vec![Slot::default(); FIRST_SLOTS], added: 0 }
+pub fn slot_words(key: &Key) -> usize {
+    KEY + key.width()
+}
+
+impl<'k> HashGroups<'k> {
+    pub fn new(key: &'k Key<'k>) -> Self {
+        let words = vec![0; FIRST_SLOTS * slot_words(key)];
+        Self { key, wanted: vec![], words, mask: FIRST_SLOTS - 1, added: 0 }
     }
 
-    pub fn slots_mut(&mut self) -> &mut [Slot] {
-        &mut self.slots
+    pub fn words_mut(&mut self) -> &mut [i64] {
+        &mut self.words
     }
 
-    /// The group of `key`, all zeros if it is new. The address holds until the next
-    /// call. By then the caller must have stored the group: if its flag is still 0,
-    /// its slot is free again.
-    pub extern "C" fn find_or_add(&mut self, key: i64) -> *mut Group {
+    pub fn mask(&self) -> usize {
+        self.mask
+    }
+
+    /// The group of the key at `row`, all zeros if it is new. The address holds until
+    /// the next call. By then the caller must have stored the group: if its flag is
+    /// still 0, its slot is free again.
+    pub extern "C" fn find_or_add(&mut self, row: usize) -> *mut Group {
+        if self.key.width() == 1 {
+            return self.find_or_add_word(self.key.word_at(0, row));
+        }
+        let mut key = std::mem::take(&mut self.wanted);
+        key.clear();
+        key.extend(self.key.at(row));
+        let group = self.find(&key);
+        self.wanted = key;
+        group
+    }
+
+    /// The same for a key of one word. Compiled apart, for a slot of known size.
+    pub extern "C" fn find_or_add_word(&mut self, word: i64) -> *mut Group {
+        self.find(&[word])
+    }
+
+    #[inline(always)]
+    fn find(&mut self, key: &[i64]) -> *mut Group {
         let mut slot = self.probe(key);
-        if self.slots[slot].group.passed == 0 {
-            let room = if self.slots.len() < ROOMY_SLOTS { 8 } else { 2 };
-            if room * (self.added + 1) > self.slots.len() {
-                self.grow();
+        if self.words[slot + PASSED] == 0 {
+            let room = if self.words.len() < ROOMY_WORDS { 8 } else { 2 };
+            if room * (self.added + 1) > self.mask + 1 {
+                self.grow(key.len());
                 slot = self.probe(key);
             }
-            self.slots[slot].key = key;
+            for (word, &value) in self.words[slot + KEY..].iter_mut().zip(key) {
+                *word = value;
+            }
             self.added += 1;
         }
-        &mut self.slots[slot].group
+        self.words[slot..slot + KEY].as_mut_ptr().cast()
     }
 
-    /// The groups with a row that passed, in no particular order.
-    pub fn passed(&self) -> impl Iterator<Item = (i64, i64)> {
-        self.slots.iter().filter(|s| s.group.passed != 0).map(|s| (s.key, s.group.sum))
+    /// The key and the sum of each group with a row that passed, in no particular order.
+    pub fn passed(&self) -> impl Iterator<Item = (&[i64], i64)> {
+        let slots = self.words.chunks_exact(slot_words(self.key));
+        slots.filter(|slot| slot[PASSED] != 0).map(|slot| (&slot[KEY..], slot[SUM]))
     }
 
-    /// The slot that holds `key`, or else the free one where it belongs.
-    fn probe(&self, key: i64) -> usize {
-        let mask = self.slots.len() - 1;
-        let mut at = mix(key as u64) as usize & mask;
-        while self.slots[at].group.passed != 0 && self.slots[at].key != key {
-            at = (at + 1) & mask;
+    /// Where the slot that holds `key` starts, or else the free one where it belongs.
+    #[inline(always)]
+    fn probe(&self, key: &[i64]) -> usize {
+        let stride = KEY + key.len();
+        let mut at = key.iter().fold(0, |hash, &word| mix(hash ^ word as u64)) as usize;
+        loop {
+            let start = (at & self.mask) * stride;
+            let slot = &self.words[start..][..stride];
+            if slot[PASSED] == 0 || slot[KEY..].iter().zip(key).all(|(a, b)| a == b) {
+                return start;
+            }
+            at = at.wrapping_add(1);
         }
-        at
     }
 
-    fn grow(&mut self) {
-        let larger = vec![Slot::default(); 2 * self.slots.len()];
-        let old = std::mem::replace(&mut self.slots, larger);
+    #[inline(always)]
+    fn grow(&mut self, width: usize) {
+        let larger = vec![0; 2 * self.words.len()];
+        let old = std::mem::replace(&mut self.words, larger);
+        self.mask = 2 * self.mask + 1;
         self.added = 0;
-        for slot in old.into_iter().filter(|s| s.group.passed != 0) {
-            let at = self.probe(slot.key);
-            self.slots[at] = slot;
+        for slot in old.chunks_exact(KEY + width).filter(|slot| slot[PASSED] != 0) {
+            let at = self.probe(&slot[KEY..][..width]);
+            for (to, &from) in self.words[at..].iter_mut().zip(slot) {
+                *to = from;
+            }
             self.added += 1;
         }
     }

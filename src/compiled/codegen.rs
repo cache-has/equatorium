@@ -114,16 +114,16 @@ impl<'k> FilteredSum<'k> {
     }
 
     /// `run` with a hash table.
-    pub fn run_hashed(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups> {
+    pub fn run_hashed(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups<'k>> {
         assert!(self.grouping == Grouping::HashTable);
         let key = self.key.expect("checked in `compile`");
         assert_eq!(filter.len(), sum.len());
         assert_eq!(filter.len(), key.rows());
-        let mut groups = HashGroups::new();
+        let mut groups = HashGroups::new(key);
         if filter.is_empty() {
             return Some(groups);
         }
-        let current = groups.find_or_add(key.at(0));
+        let current = groups.find_or_add(0);
         let columns = key.addresses();
         // SAFETY: `_code` keeps the code mapped. The loop reads `size_of_val`
         // bytes from each i64 column, and half as many from each column of u32
@@ -154,6 +154,10 @@ fn finished(status: i64) -> bool {
     }
 }
 
+fn block_args(values: impl IntoIterator<Item = Value>) -> Vec<BlockArg> {
+    values.into_iter().map(BlockArg::from).collect()
+}
+
 /// Without a group-by, the sum and the flag stay in registers:
 ///
 /// ```text
@@ -167,7 +171,7 @@ fn finished(status: i64) -> bool {
 /// overflow: return OVERFLOW
 /// ```
 ///
-/// `key(at)` is the number that the group-by columns give, from `Key::emit`. With
+/// `key(at)` is what `Key::emit` makes of the group-by columns: one number. With
 /// `InMemory`, `head` takes only `before`, `done` stores nothing, and `body` is:
 ///
 /// ```text
@@ -192,7 +196,8 @@ fn finished(status: i64) -> bool {
 ///           if overflow: overflow else: head(at, new, passed | passes, group)
 /// ```
 ///
-/// With `HashTable`, `head` takes `current_key` as well. It starts as `key(0)`, and
+/// With `HashTable`, `key(at)` is one word or more, compared without a branch between
+/// them. `head` takes `current_key` as well. It starts as `key(0)`, and
 /// `current` as that key's group. `body` is:
 ///
 /// ```text
@@ -200,7 +205,7 @@ fn finished(status: i64) -> bool {
 ///           if passes & (key(at) != current_key): switch
 ///           else: add(total, passed, current, current_key)
 /// switch:   *current = { total, passed }
-///           group = find_or_add(table, key(at))
+///           group = find_or_add(table, row of at), or find_or_add_word(table, key(at))
 ///           jump add(group.sum, 0, group, key(at))
 /// add(total, passed, current, current_key):
 ///           new = total + (passes ? sum[at] : 0)
@@ -246,21 +251,21 @@ fn emit(
     let start = b.ins().iconst(pointer, -row_bytes);
     let zero = b.ins().iconst(types::I64, 0);
     let literal = b.ins().iconst(types::I64, literal);
+    let width = key.map_or(0, Key::width);
     let key = key.map(|key| (key, key.emit_columns(&mut b, columns)));
     let emit_key = |b: &mut FunctionBuilder, at| {
         let (key, columns) = key.as_ref().expect("checked in `compile`");
         key.emit(b, columns, at)
     };
-    let first: &[BlockArg] = match grouping {
-        Grouping::None => &[start.into(), zero.into(), zero.into()],
-        Grouping::InMemory => &[start.into()],
-        Grouping::CurrentInRegisters => &[start.into(), zero.into(), zero.into(), groups.into()],
-        Grouping::HashTable => {
-            let key = emit_key(&mut b, zero);
-            &[start.into(), zero.into(), zero.into(), groups.into(), key.into()]
-        }
+    let mut first = match grouping {
+        Grouping::None => vec![start, zero, zero],
+        Grouping::InMemory => vec![start],
+        Grouping::CurrentInRegisters | Grouping::HashTable => vec![start, zero, zero, groups],
     };
-    b.ins().jump(head, first);
+    if grouping == Grouping::HashTable {
+        first.extend(emit_key(&mut b, zero));
+    }
+    b.ins().jump(head, &block_args(first));
 
     b.switch_to_block(head);
     let before = b.append_block_param(head, pointer);
@@ -270,8 +275,9 @@ fn emit(
         Grouping::CurrentInRegisters | Grouping::HashTable => b.append_block_param(head, pointer),
         _ => groups,
     };
-    let current_key =
-        (grouping == Grouping::HashTable).then(|| b.append_block_param(head, types::I64));
+    let current_key = (grouping == Grouping::HashTable).then(|| -> Vec<_> {
+        (0..width).map(|_| b.append_block_param(head, types::I64)).collect()
+    });
     let at = b.ins().iadd_imm_s(before, row_bytes);
     let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
     b.ins().brif(more, body, &[], done, &[]);
@@ -287,7 +293,8 @@ fn emit(
     let group = if matches!(grouping, Grouping::None | Grouping::HashTable) {
         current
     } else {
-        let number = emit_key(&mut b, at);
+        // A key that indexes an array is one word.
+        let number = emit_key(&mut b, at)[0];
         // A `Group` is 16 bytes, so its offset is a shift and not a multiplication.
         let group_at = b.ins().ishl_imm_u(number, i64::from(size_of::<Group>().ilog2()));
         b.ins().iadd(groups, group_at)
@@ -297,32 +304,43 @@ fn emit(
             let [switch, add] = [(); 2].map(|()| b.create_block());
             b.set_cold_block(switch);
             let key = emit_key(&mut b, at);
-            let differs = b.ins().icmp(IntCC::NotEqual, key, current_key);
-            let leave = b.ins().band(passes, differs);
-            let stay = [total, passed, current, current_key].map(BlockArg::from);
-            b.ins().brif(leave, switch, &[], add, &stay);
+            let words = key.iter().zip(&current_key);
+            let differs: Vec<_> =
+                words.map(|(&new, &old)| b.ins().icmp(IntCC::NotEqual, new, old)).collect();
+            let differs = differs.into_iter().reduce(|any, word| b.ins().bor(any, word));
+            let leave = b.ins().band(passes, differs.expect("a key has at least one word"));
+            let stay = [total, passed, current].into_iter().chain(current_key);
+            b.ins().brif(leave, switch, &[], add, &block_args(stay));
 
             b.switch_to_block(switch);
             b.ins().store(memory, total, current, sum_offset);
             b.ins().store(memory, passed, current, passed_offset);
             let mut signature = Signature::new(target.default_call_conv);
-            signature.params.extend([AbiParam::new(pointer), AbiParam::new(types::I64)]);
+            signature.params.extend([AbiParam::new(pointer); 2]);
             signature.returns.push(AbiParam::new(pointer));
             let signature = b.import_signature(signature);
-            let find_or_add: extern "C" fn(&mut HashGroups, i64) -> *mut Group =
-                HashGroups::find_or_add;
-            let find_or_add = b.ins().iconst(pointer, find_or_add as usize as i64);
-            let call = b.ins().call_indirect(signature, find_or_add, &[table, key]);
+            let (function, argument) = if let [word] = key[..] {
+                let find: for<'a> extern "C" fn(&'a mut HashGroups<'static>, i64) -> _ =
+                    HashGroups::find_or_add_word;
+                (find as usize, word)
+            } else {
+                let find: for<'a> extern "C" fn(&'a mut HashGroups<'static>, usize) -> _ =
+                    HashGroups::find_or_add;
+                (find as usize, b.ins().ushr_imm_u(at, i64::from(row_bytes.ilog2())))
+            };
+            let function = b.ins().iconst(pointer, function as i64);
+            let call = b.ins().call_indirect(signature, function, &[table, argument]);
             let group = b.inst_results(call)[0];
             let stored_total = b.ins().load(types::I64, memory, group, sum_offset);
             // The row that led here passes, so it sets the flag itself.
-            b.ins().jump(add, &[stored_total, zero, group, key].map(BlockArg::from));
+            let switched = [stored_total, zero, group].into_iter().chain(key);
+            b.ins().jump(add, &block_args(switched));
 
             b.switch_to_block(add);
             let [total, passed] = [(); 2].map(|()| b.append_block_param(add, types::I64));
             let group = b.append_block_param(add, pointer);
-            let key = b.append_block_param(add, types::I64);
-            (total, passed, vec![group, key])
+            let key = (0..width).map(|_| b.append_block_param(add, types::I64));
+            (total, passed, [group].into_iter().chain(key).collect())
         } else if grouping == Grouping::None {
             (total, passed, vec![])
         } else {
@@ -344,12 +362,8 @@ fn emit(
         };
         let (new_total, overflowed) = b.ins().sadd_overflow(old_total, value);
         let new_passed = b.ins().bor(old_passed, passes_i64);
-        let next: Vec<BlockArg> = [at, new_total, new_passed]
-            .into_iter()
-            .chain(now_current)
-            .map(BlockArg::from)
-            .collect();
-        b.ins().brif(overflowed, overflow, &[], head, &next);
+        let next = [at, new_total, new_passed].into_iter().chain(now_current);
+        b.ins().brif(overflowed, overflow, &[], head, &block_args(next));
 
         b.switch_to_block(done);
         b.ins().store(memory, total, current, sum_offset);
