@@ -1,10 +1,10 @@
 //! What the differential harness does not generate: integer sums that overflow,
 //! enough groups to grow the hash table several times, and more possible keys
-//! than a `usize` can count.
+//! than a `usize` can count. Also result rows in order for keys of any range.
 
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, DictColumn, Error, Literal, Pred, Query, Table, Value,
-    Vectorised, bind,
+    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
+    Reference, Table, Value, Vectorised, bind,
 };
 
 #[test]
@@ -65,4 +65,40 @@ fn a_key_domain_too_large_to_count_still_groups() {
         })
         .collect();
     assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, expected);
+}
+
+#[test]
+fn rows_are_in_order_whatever_the_range_of_the_keys() {
+    let ends = [i64::MIN, -1, 0, 1, i64::MAX];
+    // Two columns of 2^32 values make exactly 2^64 combinations, and one more value too many.
+    let (low, high) = (i64::from(i32::MIN), i64::from(i32::MAX));
+    let half = [low, -1, 0, 1, high];
+    let more = [low, -1, 0, 1, high + 1];
+    let one = [7_i64; 5];
+    let few = [-2, -1, 0, 1, 2];
+    for columns in [
+        [ends, ends, few],
+        [ends, one, few],
+        [one, ends, few],
+        [one, one, ends],
+        [few, ends, few],
+        [few, few, ends],
+        [half, half, one],
+        [half, half, few],
+        [half, more, few],
+        [few, few, few],
+    ] {
+        // Every combination, in an order that is not sorted: 48 and 125 have no common factor.
+        let key = |column: usize| {
+            let place = 5_usize.pow(column as u32);
+            (0..125).map(|row| columns[column][row * 48 % 125 / place % 5]).collect()
+        };
+        let table = Table::new((0..3).map(|i| (format!("k{i}"), Column::I64(key(i)))).collect());
+        let table = table.unwrap();
+        let query = Query::new().group_by("k0").group_by("k1").group_by("k2");
+        let plan = bind(&table, &query.aggregate(Aggregate::Count)).unwrap();
+        let expected = Reference.execute(&table, &plan).unwrap();
+        assert_eq!(Vectorised.execute(&table, &plan).unwrap(), expected, "{columns:?}");
+        assert_eq!(Compiled.execute(&table, &plan).unwrap(), expected, "{columns:?}");
+    }
 }

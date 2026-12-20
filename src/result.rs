@@ -36,11 +36,27 @@ impl ResultSet {
     ) -> Self {
         let n_keys = plan.keys.len();
         let key = |group: usize| &keys[group * n_keys..][..n_keys];
-        // The first number is kept beside its group, as most comparisons need no more.
-        let mut order: Vec<(i64, usize)> = (0..groups)
-            .map(|group| (key(group).first().map_or(0, |&first| first), group))
-            .collect();
-        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+        // Beside each group is one number made of its first keys, as many as fit, each a digit
+        // that counts from the smallest of its column. Only a tie needs the keys themselves.
+        let mut order: Vec<(u64, usize)> = (0..groups).map(|group| (0, group)).collect();
+        if !(1..groups).all(|group| key(group - 1) < key(group)) {
+            let mut combinations = 1_u128;
+            for column in 0..n_keys {
+                let numbers = || keys[column..].iter().step_by(n_keys);
+                let (min, max) =
+                    numbers().fold((i64::MAX, i64::MIN), |(min, max), &n| (min.min(n), max.max(n)));
+                let values = u128::from(max.abs_diff(min)) + 1;
+                match combinations.checked_mul(values) {
+                    Some(product) if product <= 1 << 64 => combinations = product,
+                    _ => break,
+                }
+                for ((packed, _), &number) in order.iter_mut().zip(numbers()) {
+                    // 2^64 values wrap to a factor of 0: only 0 was packed before them.
+                    *packed = packed.wrapping_mul(values as u64).wrapping_add(number.abs_diff(min));
+                }
+            }
+            order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+        }
         let columns: Vec<&Column> = plan.keys.iter().map(|&col| table.column(col)).collect();
         let row = |(_, group)| {
             let mut row = Vec::with_capacity(plan.output.len());
