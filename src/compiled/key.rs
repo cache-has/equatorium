@@ -1,5 +1,7 @@
 //! What the generated loops group by: one or more numbers per row, the words of its key.
 
+use std::mem::offset_of;
+
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
@@ -115,60 +117,114 @@ impl<'t> Key<'t> {
         columns.sum()
     }
 
-    /// The address of each column, as `emit_columns` expects them.
-    pub fn addresses(&self) -> Vec<*const u8> {
-        let mut addresses = vec![];
-        for word in &self.words {
-            match word {
-                Word::Integer(_, values) => addresses.push(values.as_ptr().cast()),
-                Word::Codes(columns) => {
-                    addresses.extend(columns.iter().map(|(_, d)| d.codes().as_ptr().cast::<u8>()));
-                }
-            }
-        }
-        addresses
+    pub fn layout(&self) -> Layout {
+        let words = self.words.iter().map(|word| match word {
+            Word::Integer(..) => WordLayout::Integer,
+            Word::Codes(columns) => WordLayout::Codes(columns.len()),
+        });
+        Layout(words.collect())
     }
 
-    /// Loads the column addresses from the list at `addresses`.
-    pub fn emit_columns(&self, b: &mut FunctionBuilder, addresses: ir::Value) -> Vec<ir::Value> {
-        let pointer = b.func.dfg.value_type(addresses);
-        let offsets = (0..self.columns()).map(|i| (i * size_of::<*const u8>()) as i32);
-        offsets
-            .map(|offset| b.ins().load(pointer, MemFlagsData::trusted(), addresses, offset))
-            .collect()
+    /// What the code from `Layout::emit` needs to know of this key's columns.
+    pub fn column_arguments(&self) -> Vec<ColumnArgument> {
+        let mut arguments = vec![];
+        for word in &self.words {
+            match word {
+                Word::Integer(_, values) => {
+                    arguments.push(ColumnArgument { address: values.as_ptr().cast(), size: 0 });
+                }
+                Word::Codes(columns) => arguments.extend(columns.iter().map(|(_, d)| {
+                    ColumnArgument { address: d.codes().as_ptr().cast(), size: d.values().len() }
+                })),
+            }
+        }
+        arguments
+    }
+}
+
+/// Generated code reads this, so its layout is fixed.
+#[repr(C)]
+pub struct ColumnArgument {
+    address: *const u8,
+    /// Of the dictionary. Not read for an integer column.
+    size: usize,
+}
+
+/// What generated code fixes about a key: the kinds of its words. Code serves any key
+/// of the same layout, whatever the table and the dictionaries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Layout(Vec<WordLayout>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum WordLayout {
+    Integer,
+    /// Of this many columns.
+    Codes(usize),
+}
+
+/// A column argument once loaded. The size only where `emit` needs it.
+pub struct LoadedColumn {
+    address: ir::Value,
+    size: Option<ir::Value>,
+}
+
+impl Layout {
+    pub fn width(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Loads the column arguments from the list at `arguments`.
+    pub fn emit_columns(&self, b: &mut FunctionBuilder, arguments: ir::Value) -> Vec<LoadedColumn> {
+        let memory = MemFlagsData::trusted();
+        let pointer = b.func.dfg.value_type(arguments);
+        // The first digit of a number is not multiplied, so its size is not needed.
+        let digits = self.0.iter().flat_map(|word| match word {
+            WordLayout::Integer => 0..1,
+            WordLayout::Codes(columns) => 0..*columns,
+        });
+        let mut columns = vec![];
+        for (i, digit) in digits.enumerate() {
+            let start = i * size_of::<ColumnArgument>();
+            let mut load =
+                |offset| b.ins().load(pointer, memory, arguments, (start + offset) as i32);
+            let address = load(offset_of!(ColumnArgument, address));
+            let size = (digit > 0).then(|| load(offset_of!(ColumnArgument, size)));
+            columns.push(LoadedColumn { address, size });
+        }
+        columns
     }
 
     /// The words of the row whose `i64` values are `at` bytes into their columns.
     pub fn emit(
         &self,
         b: &mut FunctionBuilder,
-        columns: &[ir::Value],
+        columns: &[LoadedColumn],
         at: ir::Value,
     ) -> Vec<ir::Value> {
         let memory = MemFlagsData::trusted();
-        let mut addresses = columns.iter();
-        let mut next = || *addresses.next().expect("`emit_columns` loaded one per column");
+        let mut columns = columns.iter();
         let mut words = vec![];
-        for word in &self.words {
+        for word in &self.0 {
+            let columns = columns.by_ref();
             words.push(match word {
-                Word::Integer(..) => {
-                    let address = b.ins().iadd(next(), at);
+                WordLayout::Integer => {
+                    let column = columns.next().expect("`emit_columns` loaded it");
+                    let address = b.ins().iadd(column.address, at);
                     b.ins().load(types::I64, memory, address, 0)
                 }
-                Word::Codes(columns) => {
+                WordLayout::Codes(count) => {
                     // A code is half as wide as an `i64`.
                     let code_at = b.ins().ushr_imm_u(at, 1);
                     let mut number = None;
-                    for (_, d) in columns {
-                        let address = b.ins().iadd(next(), code_at);
+                    for column in columns.take(*count) {
+                        let address = b.ins().iadd(column.address, code_at);
                         let code = b.ins().uload32(memory, address, 0);
-                        number = Some(match number {
-                            None => code,
-                            Some(number) => {
-                                let size = b.ins().iconst(types::I64, d.values().len() as i64);
+                        number = Some(match (number, column.size) {
+                            (Some(number), Some(size)) => {
                                 let shifted = b.ins().imul(number, size);
                                 b.ins().iadd(shifted, code)
                             }
+                            _ => code,
                         });
                     }
                     number.expect("a word has at least one column")

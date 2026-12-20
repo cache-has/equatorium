@@ -36,7 +36,7 @@ pub struct HashGroups<'k> {
     added: usize,
 }
 
-pub fn slot_words(key: &Key) -> usize {
+fn slot_words(key: &Key) -> usize {
     KEY + key.width()
 }
 

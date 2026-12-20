@@ -10,20 +10,21 @@ use cranelift::codegen::isa::TargetFrontendConfig;
 use cranelift::prelude::*;
 
 use super::codegen::Group;
-use super::groups::{HashGroups, KEY, slot_words};
+use super::groups::{HashGroups, KEY};
 use super::jit::{self, CodeMemory};
-use super::key::Key;
+use super::key::{ColumnArgument, Key, Layout};
 use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
 use crate::{CmpOp, Error};
 
-/// Filter column, sum column, length of each in bytes, addresses of the group-by
+/// Filter column, sum column, length of each in bytes, literal of the filter, group-by
 /// columns, slots, number of slots less one, byte offset of the row to start at. Returns the length once every row
 /// is done, `OVERFLOW`, or the offset of a row whose group must be added first.
 type Entry = unsafe extern "C" fn(
     *const i64,
     *const i64,
     usize,
-    *const *const u8,
+    i64,
+    *const ColumnArgument,
     *mut i64,
     usize,
     usize,
@@ -31,29 +32,38 @@ type Entry = unsafe extern "C" fn(
 
 const OVERFLOW: usize = usize::MAX;
 
-pub struct ProbingSum<'k> {
+/// The code depends on no table and no literal, so it can run again with others.
+pub struct ProbingSum {
     entry: Entry,
-    key: &'k Key<'k>,
+    layout: Layout,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
     _code: CodeMemory,
 }
 
-impl<'k> ProbingSum<'k> {
-    pub fn compile(op: CmpOp, literal: i64, key: &'k Key<'k>) -> Result<Self, Error> {
-        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal, key))?;
+impl ProbingSum {
+    pub fn compile(op: CmpOp, layout: Layout) -> Result<Self, Error> {
+        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, &layout))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
-        // sets, which is `Entry`: seven pointer-sized parameters, one such result, and
-        // the target's default calling convention, which is the C one.
+        // sets, which is `Entry`: the literal is an i64, the seven others and the
+        // result are pointer-sized, and the calling convention is the target's
+        // default, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, key, _code: code })
+        Ok(Self { entry, layout, _code: code })
     }
 
     /// `None` if a sum overflowed.
-    pub fn run(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups<'k>> {
+    pub fn run<'k>(
+        &self,
+        filter: &[i64],
+        literal: i64,
+        sum: &[i64],
+        key: &'k Key<'k>,
+    ) -> Option<HashGroups<'k>> {
         assert_eq!(filter.len(), sum.len());
-        assert_eq!(filter.len(), self.key.rows());
-        let columns = self.key.addresses();
-        let mut groups = HashGroups::new(self.key);
+        assert_eq!(filter.len(), key.rows());
+        assert_eq!(key.layout(), self.layout);
+        let columns = key.column_arguments();
+        let mut groups = HashGroups::new(key);
         let bytes = size_of_val(filter);
         let mut at = 0;
         let mut added = None;
@@ -62,13 +72,13 @@ impl<'k> ProbingSum<'k> {
             let slots = groups.words_mut();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
             // from each i64 column, which is its length, and half as many from each
-            // column of u32 codes, which has as many rows. `columns` has the address
-            // of each column of the key that the code was generated for. It starts at
+            // column of u32 codes, which has as many rows. `columns` describes
+            // each column of a key with the layout that the code was generated for. It starts at
             // `at`, which is 0 or a row it returned. Every slot index is masked with the
             // number of slots less one, a power of two less one, so it stays inside.
             at = unsafe {
                 let (filter, sum, columns) = (filter.as_ptr(), sum.as_ptr(), columns.as_ptr());
-                (self.entry)(filter, sum, bytes, columns, slots.as_mut_ptr(), mask, at)
+                (self.entry)(filter, sum, bytes, literal, columns, slots.as_mut_ptr(), mask, at)
             };
             if at == bytes {
                 return Some(groups);
@@ -105,15 +115,17 @@ impl<'k> ProbingSum<'k> {
 /// A new group is added by returning and not by a call, so that no register has to
 /// survive one. The loop is then entered again at the same row.
 ///
-/// `key(at)` is what `Key::emit` makes of the group-by columns: one word or more, compared
+/// `key(at)` is what `Layout::emit` makes of the group-by columns: one word or more, compared
 /// without a branch between them, as they are in one slot.
 ///
 /// The key is compared before the flag, because a group just added has its key but
 /// not yet its flag. A key of zeros therefore also matches a free slot, which is where its
 /// group belongs.
-fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64, key: &Key) {
+fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, layout: &Layout) {
     let pointer = target.pointer_type();
-    ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
+    let [address, word] = [pointer, types::I64].map(AbiParam::new);
+    let parameters = [address, address, address, word, address, address, address, address];
+    ctx.func.signature.params.extend(parameters);
     ctx.func.signature.returns.push(AbiParam::new(pointer));
     let row_bytes = size_of::<i64>() as i64;
     // A slot starts with its group.
@@ -129,18 +141,18 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     }
 
     b.append_block_params_for_function_params(entry);
-    let [filter, sum, bytes, columns, slots, mask, start] = b.block_params(entry)[..] else {
-        unreachable!("the signature has seven parameters")
+    let [filter, sum, bytes, literal, columns, slots, mask, start] = b.block_params(entry)[..]
+    else {
+        unreachable!("the signature has eight parameters")
     };
 
     b.switch_to_block(entry);
     let zero = b.ins().iconst(types::I64, 0);
-    let literal = b.ins().iconst(types::I64, literal);
-    let columns = key.emit_columns(&mut b, columns);
+    let columns = layout.emit_columns(&mut b, columns);
     // Made here, as they would otherwise be rebuilt on every row.
     let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);
     let mix_factors = MIX.map(|(shift, factor)| (shift, constant(factor)));
-    let word_factors: Vec<_> = (1..key.width()).map(|word| constant(factor(word))).collect();
+    let word_factors: Vec<_> = (1..layout.width()).map(|word| constant(factor(word))).collect();
     let before = b.ins().iadd_imm_s(start, -row_bytes);
     b.ins().jump(head, &[before.into()]);
 
@@ -155,7 +167,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
         let address = b.ins().iadd(column, at);
         b.ins().load(types::I64, memory, address, 0)
     });
-    let words = key.emit(&mut b, &columns, at);
+    let words = layout.emit(&mut b, &columns, at);
     let passes = b.ins().icmp(jit::condition(op), value, literal);
     let value = b.ins().select(passes, summand, zero);
     let passes_i64 = b.ins().uextend(types::I64, passes);
@@ -177,7 +189,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
 
     b.switch_to_block(probe);
     let index = b.append_block_param(probe, pointer);
-    let first_word = match slot_words(key) {
+    let first_word = match KEY + layout.width() {
         3 => {
             let twice = b.ins().ishl_imm_u(index, 1);
             b.ins().iadd(index, twice)

@@ -1,5 +1,5 @@
 //! The compiled backend: each query becomes one machine-code loop, with the
-//! comparison and the literal fixed in the instructions (Neumann: "Efficiently
+//! comparison and the columns of the key fixed in the instructions (Neumann: "Efficiently
 //! Compiling Efficient Query Plans for Modern Hardware", VLDB 2011). An ungrouped
 //! sum stays in a register from row to row; grouped sums are in an array that the
 //! dictionary codes index, or in a hash table if the key has an integer or there are too
@@ -15,13 +15,15 @@ mod jit;
 mod key;
 mod probing;
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 use crate::{
     Backend, BoundAgg, BoundPred, CmpOp, Column, Error, NumType, Plan, ResultSet, Table, Value,
 };
 use codegen::{FilteredSum, Grouping};
-use key::Key;
+use key::{Key, Layout};
 use probing::ProbingSum;
 
 /// The most array entries a query may use, as each query fills them all. A starting
@@ -42,6 +44,21 @@ impl Backend for Compiled {
     }
 
     fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+        Codes::default().execute(table, plan)
+    }
+}
+
+/// Generated code, kept for later plans that need the same. It is never dropped: there
+/// are only as many entries as operators, loops and key layouts in use.
+#[derive(Default)]
+pub struct Codes {
+    filtered: HashMap<(CmpOp, Grouping, Option<Layout>), FilteredSum>,
+    probing: HashMap<(CmpOp, Layout), ProbingSum>,
+}
+
+impl Codes {
+    /// Compiles only what is not there yet.
+    pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
         let Plan { filter: Some(BoundPred::CmpI64 { col: filter, op, value }), keys, aggs, output } =
             plan
         else {
@@ -52,29 +69,34 @@ impl Backend for Compiled {
         };
 
         let key = (!keys.is_empty()).then(|| Key::new(table, keys));
-        let compile = |grouping| FilteredSum::compile(*op, *value, grouping, key.as_ref());
+        let layout = key.as_ref().map(Key::layout);
         let (filter, summed) = (i64s(table, *filter), i64s(table, sum));
         let rows: Option<Vec<Vec<Value>>> = match &key {
-            None => compile(Grouping::None)?.run(filter, summed).map(|groups| {
-                let passed = groups.iter().filter(|group| group.passed != 0);
-                passed.map(|group| vec![Value::I64(group.sum)]).collect()
-            }),
+            None => self
+                .filtered(*op, Grouping::None, layout)?
+                .run(filter, *value, summed, None)
+                .map(|groups| {
+                    let passed = groups.iter().filter(|group| group.passed != 0);
+                    passed.map(|group| vec![Value::I64(group.sum)]).collect()
+                }),
             Some(key) if key.combinations().is_some_and(|n| n <= MAX_ARRAY_ENTRIES) => {
                 let grouping = if mostly_stays_in_group(key) {
                     Grouping::CurrentInRegisters
                 } else {
                     Grouping::InMemory
                 };
-                compile(grouping)?.run(filter, summed).map(|groups| {
+                let code = self.filtered(*op, grouping, layout)?;
+                code.run(filter, *value, summed, Some(key)).map(|groups| {
                     let passed = (0..).zip(&groups).filter(|(_, group)| group.passed != 0);
                     passed.map(|(number, group)| key.result_row(&[number], group.sum)).collect()
                 })
             }
             Some(key) => {
                 let groups = if seldom_switches(filter, *op, *value, key) {
-                    compile(Grouping::HashTable)?.run_hashed(filter, summed)
+                    let code = self.filtered(*op, Grouping::HashTable, layout)?;
+                    code.run_hashed(filter, *value, summed, key)
                 } else {
-                    ProbingSum::compile(*op, *value, key)?.run(filter, summed)
+                    self.probing(*op, key.layout())?.run(filter, *value, summed, key)
                 };
                 groups.map(|groups| {
                     groups.passed().map(|(words, sum)| key.result_row(words, sum)).collect()
@@ -83,6 +105,31 @@ impl Backend for Compiled {
         };
         let rows = rows.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
         Ok(ResultSet::new(output.clone(), keys.len(), rows))
+    }
+
+    fn filtered(
+        &mut self,
+        op: CmpOp,
+        grouping: Grouping,
+        layout: Option<Layout>,
+    ) -> Result<&FilteredSum, Error> {
+        Ok(match self.filtered.entry((op, grouping, layout)) {
+            Entry::Occupied(code) => code.into_mut(),
+            Entry::Vacant(place) => {
+                let code = FilteredSum::compile(op, grouping, place.key().2.clone())?;
+                place.insert(code)
+            }
+        })
+    }
+
+    fn probing(&mut self, op: CmpOp, layout: Layout) -> Result<&ProbingSum, Error> {
+        Ok(match self.probing.entry((op, layout)) {
+            Entry::Occupied(code) => code.into_mut(),
+            Entry::Vacant(place) => {
+                let code = ProbingSum::compile(op, place.key().1.clone())?;
+                place.insert(code)
+            }
+        })
     }
 }
 
