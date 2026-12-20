@@ -38,6 +38,17 @@ dictionary sizes. Each `i64` column adds a number of its own to the key.
 
 Anything else returns `Error::Unsupported`.
 
+`Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
+`Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
+backend that ran. The engine keeps generated code, which depends on the comparison,
+the kinds of the group-by columns and the loop, but not on the table, the literal or
+the strings. `Auto` interprets until the runs of a query have scanned 100,000 rows.
+Then it compiles if enough of the sampled rows pass the filter: 5% without a group-by,
+12% with groups in an array and over 25% with a hash table, where the table must also
+be large for its number of groups. These limits were fitted to timings of both backends.
+If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it
+decides the mode of every query; leave it unset for the tests.
+
 `tests/differential/` checks any backend against `Reference` on seeded random
 tables and queries. A disagreement prints the seed, the plan and the first
 result row that differs.

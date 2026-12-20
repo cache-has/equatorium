@@ -7,11 +7,11 @@ mod harness;
 use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
-    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, DictColumn, Error, Literal, NumType,
-    Plan, Pred, Reference, ResultSet, Table, Vectorised, bind,
+    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine, Error, Literal,
+    Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Vectorised, bind,
 };
 use generate::Case;
-use harness::{assert_agrees, check};
+use harness::{Generator, assert_agrees, check};
 
 const SEEDS: std::ops::Range<u64> = 0..2000;
 
@@ -88,6 +88,38 @@ fn compiled_agrees_with_reference_on_sums_by_mixed_columns() {
 #[test]
 fn compiled_agrees_with_reference_on_sums_by_integer() {
     assert_agrees(&Compiled, Case::sum_by_integer, SEEDS);
+}
+
+/// One engine for all cases, so that generated code runs again with other tables,
+/// literals and dictionaries than it was first generated for.
+#[test]
+fn an_engine_agrees_with_reference_in_every_mode() {
+    let engine = Engine::new().unwrap();
+    let shapes: [Generator; 4] =
+        [Case::filtered_sum, Case::sum_by_integer, Case::sum_by_strings, Case::sum_by_mixed];
+    let mut chosen = BTreeSet::new();
+    for seed in SEEDS {
+        for (shape, generate) in shapes.into_iter().enumerate() {
+            // Each shape takes every fourth seed, to keep the test short.
+            if seed % 4 != shape as u64 {
+                continue;
+            }
+            let Case { table, query } = generate(seed);
+            let plan = bind(&table, &query).unwrap();
+            let expected = Reference.execute(&table, &plan).unwrap();
+            for mode in [Mode::Interpret, Mode::Compile, Mode::Auto] {
+                let found = engine.execute(&table, &plan, mode).unwrap();
+                assert!(
+                    expected.approx_eq(&found.result, 1e-9),
+                    "seed {seed}, {mode:?}: {plan:#?}"
+                );
+                if mode == Mode::Auto {
+                    chosen.insert(found.backend);
+                }
+            }
+        }
+    }
+    assert_eq!(chosen, BTreeSet::from(["compiled", "vectorised"]));
 }
 
 #[test]

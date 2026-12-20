@@ -56,39 +56,51 @@ pub struct Codes {
     probing: HashMap<(CmpOp, Layout), ProbingSum>,
 }
 
+/// The plans this backend covers: one `i64` sum over the rows that pass one comparison.
+struct Sum {
+    filter: usize,
+    op: CmpOp,
+    literal: i64,
+    summed: usize,
+}
+
+impl Sum {
+    fn of(plan: &Plan) -> Result<Self, Error> {
+        let Some(BoundPred::CmpI64 { col: filter, op, value: literal }) = plan.filter else {
+            return Err(unsupported("the filter must be a single i64 comparison"));
+        };
+        let [BoundAgg::Sum(summed, NumType::I64)] = plan.aggs[..] else {
+            return Err(unsupported("the only aggregate must be one i64 sum"));
+        };
+        Ok(Self { filter, op, literal, summed })
+    }
+}
+
 impl Codes {
     /// Compiles only what is not there yet.
     pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        let Plan { filter: Some(BoundPred::CmpI64 { col: filter, op, value }), keys, aggs, .. } =
-            plan
-        else {
-            return Err(unsupported("the filter must be a single i64 comparison"));
-        };
-        let [BoundAgg::Sum(sum, NumType::I64)] = aggs[..] else {
-            return Err(unsupported("the only aggregate must be one i64 sum"));
-        };
-
-        let key = (!keys.is_empty()).then(|| Key::new(table, keys));
+        let Sum { filter, op, literal, summed } = Sum::of(plan)?;
+        let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let layout = key.as_ref().map(Key::layout);
-        let (filter, summed) = (i64s(table, *filter), i64s(table, sum));
+        let (filter, sum) = (i64s(table, filter), i64s(table, summed));
         // The key and the sum of each group with a row that passed, or `None` if a sum
         // overflowed.
         let (mut numbers, mut sums) = (vec![], vec![]);
         let finished = match &key {
             None => {
-                let code = self.filtered(*op, Grouping::None, layout)?;
-                code.run(filter, *value, summed, None).map(|groups| {
+                let code = self.filtered(op, Grouping::None, layout)?;
+                code.run(filter, literal, sum, None).map(|groups| {
                     sums.extend(groups.iter().filter(|g| g.passed != 0).map(|g| g.sum));
                 })
             }
-            Some(key) if key.combinations().is_some_and(|n| n <= MAX_ARRAY_ENTRIES) => {
+            Some(key) if indexes_array(key) => {
                 let grouping = if mostly_stays_in_group(key) {
                     Grouping::CurrentInRegisters
                 } else {
                     Grouping::InMemory
                 };
-                let code = self.filtered(*op, grouping, layout)?;
-                code.run(filter, *value, summed, Some(key)).map(|groups| {
+                let code = self.filtered(op, grouping, layout)?;
+                code.run(filter, literal, sum, Some(key)).map(|groups| {
                     for (number, group) in (0..).zip(&groups).filter(|(_, g)| g.passed != 0) {
                         key.push_columns(&[number], &mut numbers);
                         sums.push(group.sum);
@@ -96,11 +108,11 @@ impl Codes {
                 })
             }
             Some(key) => {
-                let groups = if seldom_switches(filter, *op, *value, key) {
-                    let code = self.filtered(*op, Grouping::HashTable, layout)?;
-                    code.run_hashed(filter, *value, summed, key)
+                let groups = if seldom_switches(filter, op, literal, key) {
+                    let code = self.filtered(op, Grouping::HashTable, layout)?;
+                    code.run_hashed(filter, literal, sum, key)
                 } else {
-                    self.probing(*op, key.layout())?.run(filter, *value, summed, key)
+                    self.probing(op, key.layout())?.run(filter, literal, sum, key)
                 };
                 groups.map(|groups| {
                     for (words, sum) in groups.passed() {
@@ -110,7 +122,7 @@ impl Codes {
                 })
             }
         };
-        finished.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(sum))))?;
+        finished.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(summed))))?;
         Ok(ResultSet::from_groups(table, plan, sums.len(), &numbers, |group, row| {
             row.push(Value::I64(sums[group]));
         }))
@@ -164,19 +176,11 @@ fn mostly_stays_in_group(key: &Key) -> bool {
 /// 4096. With a million `FilteredSum` is as fast or faster whatever the share, which
 /// this does not see.
 fn seldom_switches(filter: &[i64], op: CmpOp, literal: i64, key: &Key) -> bool {
-    let passes = |value: i64| match op {
-        CmpOp::Eq => value == literal,
-        CmpOp::Ne => value != literal,
-        CmpOp::Lt => value < literal,
-        CmpOp::Le => value <= literal,
-        CmpOp::Gt => value > literal,
-        CmpOp::Ge => value >= literal,
-    };
     let (mut rows, mut switches) = (0, 0);
     for mut stretch in stretches(filter.len()) {
         rows += stretch.len();
         let Some(mut current) = stretch.next() else { continue };
-        for row in stretch.filter(|&row| passes(filter[row])) {
+        for row in stretch.filter(|&row| passes(op, filter[row], literal)) {
             switches += usize::from(key.at(row).ne(key.at(current)));
             current = row;
         }
@@ -184,12 +188,62 @@ fn seldom_switches(filter: &[i64], op: CmpOp, literal: i64, key: &Key) -> bool {
     switches * 100 <= rows * 12
 }
 
-/// The rows to sample. In a small table the stretches overlap.
+fn passes(op: CmpOp, value: i64, literal: i64) -> bool {
+    match op {
+        CmpOp::Eq => value == literal,
+        CmpOp::Ne => value != literal,
+        CmpOp::Lt => value < literal,
+        CmpOp::Le => value <= literal,
+        CmpOp::Gt => value > literal,
+        CmpOp::Ge => value >= literal,
+    }
+}
+
+/// Whether the generated loop is likely to beat `Vectorised` once it has been compiled.
+/// `groups` is how many an earlier run found, if there was one.
+///
+/// The loop does the same work for every row, `Vectorised` much less for one that fails,
+/// so a certain share must pass. The numbers were fitted to timings of both backends on
+/// about a thousand queries, `benches/grid.rs` among them.
+pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> bool {
+    let Ok(Sum { filter, op, literal, .. }) = Sum::of(plan) else { return false };
+    let rows = table.rows();
+    let passing = || passing_share(i64s(table, filter), op, literal);
+    if plan.keys.is_empty() {
+        passing() >= 0.05
+    } else if indexes_array(&Key::new(table, &plan.keys)) {
+        // The array is filled and read whatever the number of rows.
+        rows >= 10_000 && passing() >= 0.12
+    } else if let Some(groups) = groups {
+        // What the loop gains per row must also pay for the groups, since adding one to
+        // the hash table costs more than it does `Vectorised`.
+        rows >= 20_000 && (passing() - 0.25) * rows as f64 >= 8.0 * groups as f64
+    } else {
+        false
+    }
+}
+
+/// Of a sample of the rows.
+fn passing_share(filter: &[i64], op: CmpOp, literal: i64) -> f64 {
+    let (mut rows, mut passing) = (0, 0);
+    for stretch in stretches(filter.len()) {
+        rows += stretch.len();
+        passing += stretch.filter(|&row| passes(op, filter[row], literal)).count();
+    }
+    passing as f64 / rows as f64
+}
+
+fn indexes_array(key: &Key) -> bool {
+    key.combinations().is_some_and(|n| n <= MAX_ARRAY_ENTRIES)
+}
+
+/// The rows to sample: all of a small table, else stretches spread evenly.
 fn stretches(rows: usize) -> impl Iterator<Item = Range<usize>> {
-    let last = rows.saturating_sub(STRETCH_ROWS);
-    (0..STRETCHES).map(move |i| {
-        let start = i * last / (STRETCHES - 1);
-        start..rows.min(start + STRETCH_ROWS)
+    let (count, length) =
+        if rows <= STRETCHES * STRETCH_ROWS { (1, rows) } else { (STRETCHES, STRETCH_ROWS) };
+    (0..count).map(move |i| {
+        let start = i * (rows - length) / (count - 1).max(1);
+        start..start + length
     })
 }
 

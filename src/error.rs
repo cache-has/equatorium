@@ -15,6 +15,8 @@ pub enum Error {
     Unsupported(String),
     /// Machine code could not be generated or loaded on this host.
     Codegen(String),
+    /// The environment asks for a mode that does not exist.
+    InvalidMode(String),
 }
 
 impl fmt::Display for Error {
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::Overflow(what) => write!(f, "integer overflow in {what}"),
             Error::Unsupported(what) => write!(f, "unsupported plan: {what}"),
             Error::Codegen(msg) => write!(f, "code generation failed: {msg}"),
+            Error::InvalidMode(mode) => write!(f, "EQUATORIUM_MODE is `{mode}`"),
         }
     }
 }

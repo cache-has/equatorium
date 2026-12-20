@@ -4,10 +4,11 @@
 //! same plan. [`Reference`] is the slow, obviously-correct backend that the
 //! others are tested against; [`Vectorised`] interprets the plan a batch of rows
 //! at a time; [`Compiled`] turns a plan into machine code, for one query shape
-//! so far.
+//! so far. [`Engine`] chooses between the last two, as told or by itself.
 
 mod column;
 mod compiled;
+mod engine;
 mod error;
 mod hash;
 mod plan;
@@ -19,6 +20,7 @@ mod vectorised;
 
 pub use column::{Column, DataType, DictColumn};
 pub use compiled::Compiled;
+pub use engine::{Engine, Execution, Mode};
 pub use error::Error;
 pub use plan::{BoundAgg, BoundPred, NumType, Plan, bind};
 pub use query::{Aggregate, CmpOp, Literal, Pred, Query};
