@@ -64,7 +64,12 @@ fn vectorised_agrees_with_reference() {
 }
 
 /// `Compiled` returns an error for a plan it cannot run, and an error is a
-/// disagreement, so every one of these cases ran as generated code.
+/// disagreement, so every case of these tests ran as generated code.
+#[test]
+fn compiled_agrees_with_reference() {
+    assert_agrees(&Compiled, Case::from_seed, SEEDS);
+}
+
 #[test]
 fn compiled_agrees_with_reference_on_filtered_sums() {
     assert_agrees(&Compiled, Case::filtered_sum, SEEDS);
@@ -686,6 +691,15 @@ fn generated_filters_cover_the_edges() {
                 }
             }
         }
+        for agg in &plan.aggs {
+            match agg {
+                BoundAgg::Avg(_, ty) => seen.insert(format!("average of {ty:?}")),
+                BoundAgg::Sum(_, NumType::F64) => seen.insert("sum of F64".to_owned()),
+                BoundAgg::Min(_, NumType::F64) => seen.insert("minimum of F64".to_owned()),
+                BoundAgg::Max(_, NumType::F64) => seen.insert("maximum of F64".to_owned()),
+                _ => false,
+            };
+        }
         if let Some(BoundPred::CodeEq { col, .. }) = plan.filter
             && plan.keys.contains(&col)
         {
@@ -693,6 +707,6 @@ fn generated_filters_cover_the_edges() {
         }
     }
     // Six operators of two types, four kinds of string comparison, three joins at three
-    // depths, and three more.
-    assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
+    // depths, five aggregates with floats, and three more.
+    assert_eq!(seen.len(), 33, "only generated: {seen:#?}");
 }

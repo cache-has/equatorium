@@ -2,8 +2,8 @@
 //! sums that overflow, and plans it does not support.
 
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query, Table,
-    Value, bind,
+    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
+    Reference, Table, Value, bind,
 };
 
 #[test]
@@ -459,24 +459,59 @@ fn a_filter_may_have_many_comparisons() {
     assert_eq!(passing(Column::I64((0..60).collect()), multiple_of_3), expected);
 }
 
+/// Both loops of the hash table and of the array, as in `aggregates`.
 #[test]
-fn a_plan_outside_the_shape_is_unsupported() {
-    let table = Table::new(vec![
-        ("i", Column::I64(vec![1])),
-        ("f", Column::F64(vec![1.0])),
-        ("s", Column::Dict(DictColumn::from_strs(["a"]))),
-    ])
-    .unwrap();
-    let sum = Aggregate::Sum("i".into());
-    let queries = [
-        Query::new().aggregate(Aggregate::Sum("f".into())),
-        Query::new().aggregate(Aggregate::Min("f".into())),
-        Query::new().aggregate(Aggregate::Avg("i".into())),
-        Query::new().group_by("s").aggregate(sum).aggregate(Aggregate::Max("f".into())),
+fn floats_aggregate_as_in_the_reference() {
+    let (nan, infinity) = (f64::NAN, f64::INFINITY);
+    let groups: [&[f64]; 6] = [
+        &[nan, nan],
+        // A NaN has a sign too.
+        &[nan, 2.5, -3.5, -nan],
+        &[-infinity, 7.0, infinity],
+        &[-infinity, -infinity],
+        &[-0.0, -1e-310, 1e-310],
+        // Adding in another order would give another sum.
+        &[1e16, 1.0, -1e16, 1.0],
     ];
-    for query in queries {
-        let plan = bind(&table, &query).unwrap();
-        let result = Compiled.execute(&table, &plan);
-        assert!(matches!(result, Err(Error::Unsupported(_))), "{query:?} gave {result:?}");
+    // The groups take turns, a row each.
+    let rows: Vec<(i64, f64)> = (0..4)
+        .flat_map(|turn| {
+            (0..).zip(&groups).filter_map(move |(key, group)| Some((key, *group.get(turn)?)))
+        })
+        .collect();
+    for failing in [0, 1000] {
+        let mut keys: Vec<i64> = rows.iter().map(|row| row.0).collect();
+        let mut values: Vec<f64> = rows.iter().map(|row| row.1).collect();
+        let mut passes = vec![1; rows.len()];
+        keys.resize(rows.len() + failing, 0);
+        values.resize(rows.len() + failing, -infinity);
+        passes.resize(rows.len() + failing, 0);
+        let strings = DictColumn::from_strs(keys.iter().map(|key| key.to_string()));
+        let table = Table::new(vec![
+            ("passes", Column::I64(passes)),
+            ("integer", Column::I64(keys)),
+            ("string", Column::Dict(strings)),
+            ("x", Column::F64(values)),
+            // Not a float each, so an average must convert every value before adding.
+            ("odd", Column::I64(vec![(1 << 53) + 1; rows.len() + failing])),
+        ])
+        .unwrap();
+        for key in ["integer", "string"] {
+            let query = Query::new()
+                .filter(Pred::cmp("passes", CmpOp::Eq, Literal::I64(1)))
+                .group_by(key)
+                .aggregate(Aggregate::Sum("x".into()))
+                .aggregate(Aggregate::Min("x".into()))
+                .aggregate(Aggregate::Max("x".into()))
+                .aggregate(Aggregate::Avg("x".into()))
+                .aggregate(Aggregate::Avg("odd".into()));
+            let plan = bind(&table, &query).unwrap();
+            let found = Compiled.execute(&table, &plan).unwrap();
+            let expected = Reference.execute(&table, &plan).unwrap();
+            // As text, where a NaN equals a NaN. The sign of a zero minimum or maximum is
+            // not defined, so it is left out.
+            let text = |rows: &[Vec<Value>]| format!("{rows:?}").replace("-0.0", "0.0");
+            assert_eq!(text(&found.rows), text(&expected.rows), "by {key}, {failing} failing");
+        }
     }
 }

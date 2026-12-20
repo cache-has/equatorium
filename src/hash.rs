@@ -20,7 +20,7 @@ pub(crate) fn factor(word: usize) -> u64 {
     mix(word as u64) & !3 | 1
 }
 
-pub(crate) fn hash(key: &[i64]) -> u64 {
-    let products = key.iter().enumerate().map(|(i, &word)| (word as u64).wrapping_mul(factor(i)));
+pub(crate) fn hash(key: impl Iterator<Item = i64>) -> u64 {
+    let products = key.enumerate().map(|(i, word)| (word as u64).wrapping_mul(factor(i)));
     mix(products.fold(0, u64::wrapping_add))
 }

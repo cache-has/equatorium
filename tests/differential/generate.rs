@@ -60,7 +60,7 @@ impl Case {
         let mut query = Query::new().filter(comparison(&mut rng, &columns[..1]));
         for _ in 0..1 + rng.below(5) {
             let (name, column) = &columns[rng.below(columns.len())];
-            let aggregate = integer_aggregate(&mut rng, name, column);
+            let aggregate = count_sum_min_or_max(&mut rng, name, column);
             query = query.aggregate(aggregate);
         }
         let keys = match rng.below(4) {
@@ -79,7 +79,7 @@ impl Case {
     }
 
     /// Any filter over columns of all types or none, with any group-by, and one to five
-    /// counts, sums, minima and maxima of `i64` columns.
+    /// aggregates. More of each than in `from_seed`.
     pub fn any_filter(seed: u64) -> Self {
         let mut rng = Rng(seed);
         let columns = columns(&mut rng);
@@ -92,11 +92,16 @@ impl Case {
         for _ in 0..rng.below(4) {
             query = query.group_by(&rng.pick(&keys).0);
         }
-        let integers: Vec<_> =
-            columns.iter().filter(|(_, c)| matches!(c, Column::I64(_))).collect();
+        let numeric: Vec<_> =
+            columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
         for _ in 0..1 + rng.below(5) {
-            let (name, column) = *rng.pick(&integers);
-            query = query.aggregate(integer_aggregate(&mut rng, name, column));
+            let (name, column) = *rng.pick(&numeric);
+            let aggregate = if rng.below(4) == 0 && is_summable(column) {
+                Aggregate::Avg(name.clone())
+            } else {
+                count_sum_min_or_max(&mut rng, name, column)
+            };
+            query = query.aggregate(aggregate);
         }
         let table = Table::new(columns).expect("columns have one length and distinct names");
         Self { table, query }
@@ -136,7 +141,7 @@ impl Case {
     }
 }
 
-fn integer_aggregate(rng: &mut Rng, name: &str, column: &Column) -> Aggregate {
+fn count_sum_min_or_max(rng: &mut Rng, name: &str, column: &Column) -> Aggregate {
     match rng.below(4) {
         0 => Aggregate::Count,
         1 if is_summable(column) => Aggregate::Sum(name.to_owned()),

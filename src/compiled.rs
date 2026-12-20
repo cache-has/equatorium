@@ -6,8 +6,7 @@
 //! integer or there are too many possible combinations of strings. Where neighbouring
 //! rows mostly share a group, another loop keeps the current group in registers too.
 //!
-//! It covers any filter and group-by, with counts and the sums, minima and maxima of
-//! `i64` columns.
+//! It covers every plan but those with more than 64 different aggregates.
 
 mod aggregates;
 mod codegen;
@@ -18,14 +17,13 @@ mod jit;
 mod key;
 mod probing;
 mod row;
+mod sample;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::ops::Range;
 
 use crate::{Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
-use filter::passes;
 use groups::COUNT;
 use key::{Key, Layout};
 use probing::ProbingLoop;
@@ -35,10 +33,6 @@ pub use row::RowShape;
 /// The most array entries a query may use, as each query fills them all. A starting
 /// point, not tuned: the number up to which `Vectorised` uses an array.
 const MAX_ARRAY_ENTRIES: u128 = 4096;
-
-/// Sampling looks at this many stretches of neighbouring rows, spread evenly.
-const STRETCHES: usize = 64;
-const STRETCH_ROWS: usize = 65;
 
 /// Compiles on every call. A plan outside the supported shape is
 /// [`Error::Unsupported`]; no other backend runs in its place.
@@ -65,12 +59,57 @@ pub struct Codes {
 /// many kinds of query, and one that has should not collect code for ever.
 const MAX_CODES: usize = 256;
 
+/// Which of the loops to run. Each gives the right result for every plan.
+struct Loop {
+    /// Whether it branches on the filter and goes on to the next row if one fails. If not
+    /// it does the same for every row, and one that fails changes nothing.
+    skips: bool,
+    /// Whether it keeps the group of the last row in registers until another comes. If
+    /// not every row updates its group in the array or hash table. No matter without a
+    /// group-by.
+    keeps_current: bool,
+}
+
+impl Loop {
+    fn choose(table: &Table, plan: &Plan, row: &RowShape, key: Option<&Key>) -> Self {
+        // Skipping saves more the more there is to do for a row: a lookup, and an update for
+        // each aggregate. The numbers are from timings of 1 to 8 sums. Above a half, where
+        // fewer rows fail than pass, nothing was gained.
+        let least = match key {
+            None => 0.04,
+            Some(key) if indexes_array(key) => 0.07,
+            Some(_) => 0.25,
+        };
+        let further_states = row.group_words().saturating_sub(2) as f64;
+        let limit = f64::min(least + 0.05 * further_states, 0.5);
+        let skips = sample::skipping_pays(table, plan, limit);
+        let keeps_current = match key {
+            None => true,
+            Some(key) if indexes_array(key) => sample::mostly_stays_in_group(key),
+            Some(key) => sample::seldom_switches(table, plan, key, skips),
+        };
+        Self { skips, keeps_current }
+    }
+}
+
 impl Codes {
     /// Compiles only what is not there yet.
     pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        let row = supported(plan)?;
-        let group_words = row.shape.group_words();
+        self.execute_with(table, plan, None)
+    }
+
+    fn execute_with(
+        &mut self,
+        table: &Table,
+        plan: &Plan,
+        forced: Option<Loop>,
+    ) -> Result<ResultSet, Error> {
+        let mut row = supported(plan)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
+        let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
+        let Loop { skips, keeps_current } = forced.unwrap_or_else(choose);
+        row.shape.skips = skips;
+        let group_words = row.shape.group_words();
         // The key columns, and the count and states, of each group with a row that
         // passed.
         let (mut keys, mut groups) = (vec![], vec![]);
@@ -84,11 +123,8 @@ impl Codes {
                 })
             }
             Some(key) if indexes_array(key) => {
-                let grouping = if mostly_stays_in_group(key) {
-                    Grouping::CurrentInRegisters
-                } else {
-                    Grouping::InMemory
-                };
+                let grouping =
+                    if keeps_current { Grouping::CurrentInRegisters } else { Grouping::InMemory };
                 let code = self.in_registers(grouping, Some(key.layout()), &row.shape)?;
                 code.run(table, &row, Some(key)).map(|entries| {
                     keys.reserve(entries.len() / group_words * plan.keys.len());
@@ -101,7 +137,7 @@ impl Codes {
                 })
             }
             Some(key) => {
-                let found = if seldom_switches(table, plan, key) {
+                let found = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
                     code.run_hashed(table, &row, key)
@@ -166,100 +202,119 @@ impl Codes {
     }
 }
 
-/// This backend covers any filter and group-by, with counts and the sums, minima and
-/// maxima of `i64` columns, at most 64 of the last three.
+/// This backend covers every plan with at most 64 different aggregates, counts aside.
 pub fn supported(plan: &Plan) -> Result<Row, Error> {
-    Row::of(plan).ok_or_else(|| {
-        unsupported("an aggregate is an average or of a float column, or there are over 64")
-    })
-}
-
-/// Whether at most a fifth of neighbouring rows differ in group, judged from a
-/// sample of 4096 pairs. The two loops take equally long at about that share; where
-/// exactly depends on how predictable the changes are.
-fn mostly_stays_in_group(key: &Key) -> bool {
-    let (mut pairs, mut changes) = (0, 0);
-    for mut stretch in stretches(key.rows()) {
-        let Some(mut current) = stretch.next() else { continue };
-        pairs += stretch.len();
-        for row in stretch {
-            changes += usize::from(key.at(row).ne(key.at(current)));
-            current = row;
-        }
-    }
-    changes * 5 <= pairs
-}
-
-/// Whether `RegisterLoop` would call the hash table for at most 12% of rows, judged from
-/// a sample of 4160: those that pass with another key than the last one that passed.
-/// The two loops take equally long at 5 to 10% with 16 groups and at 11 to 17% with
-/// 4096. With a million `RegisterLoop` is as fast or faster whatever the share, which
-/// this does not see.
-fn seldom_switches(table: &Table, plan: &Plan, key: &Key) -> bool {
-    let (mut rows, mut switches) = (0, 0);
-    for mut stretch in stretches(table.rows()) {
-        rows += stretch.len();
-        let Some(mut current) = stretch.next() else { continue };
-        for row in stretch {
-            if key.at(row).ne(key.at(current)) && passes(table, plan.filter.as_ref(), row) {
-                switches += 1;
-                current = row;
-            }
-        }
-    }
-    switches * 100 <= rows * 12
+    Row::of(plan).ok_or_else(|| unsupported("there are over 64 different aggregates"))
 }
 
 /// Whether the generated loop is likely to beat `Vectorised` once it has been compiled.
-/// `groups` is how many an earlier run found, if there was one.
+/// `groups` is how many an earlier run found, if there was one. Else it is estimated.
 ///
-/// The loop does the same work for every row, `Vectorised` much less for one that fails,
-/// so a certain share must pass. The numbers were fitted to timings of both backends on
-/// about a thousand queries, `benches/grid.rs` among them.
+/// Per row it nearly always does. What can cost more is what it starts with: filling an
+/// array, or adding each group to the hash table, which rows that pass must earn back.
+/// The numbers were fitted to timings of both backends on 840 queries.
 pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> bool {
+    let rows = table.rows();
     if supported(plan).is_err() {
         return false;
     }
-    let rows = table.rows();
-    let passing = || passing_share(table, plan);
     if plan.keys.is_empty() {
-        passing() >= 0.05
-    } else if indexes_array(&Key::new(table, &plan.keys)) {
-        // The array is filled and read whatever the number of rows.
-        rows >= 10_000 && passing() >= 0.12
-    } else if let Some(groups) = groups {
-        // What the loop gains per row must also pay for the groups, since adding one to
-        // the hash table costs more than it does `Vectorised`.
-        rows >= 20_000 && (passing() - 0.25) * rows as f64 >= 8.0 * groups as f64
-    } else {
-        false
+        return rows >= 5_000;
     }
-}
-
-/// Of a sample of the rows.
-fn passing_share(table: &Table, plan: &Plan) -> f64 {
-    let (mut rows, mut passing) = (0, 0);
-    for stretch in stretches(table.rows()) {
-        rows += stretch.len();
-        passing += stretch.filter(|&row| passes(table, plan.filter.as_ref(), row)).count();
+    let key = Key::new(table, &plan.keys);
+    if rows < 20_000 || indexes_array(&key) {
+        return rows >= 20_000;
     }
-    passing as f64 / rows as f64
+    let groups = groups.map_or_else(|| sample::groups(&key), |groups| groups as f64);
+    sample::passing_share(table, plan) * rows as f64 >= 16.0 * groups + 10_000.0
 }
 
 fn indexes_array(key: &Key) -> bool {
     key.combinations().is_some_and(|n| n <= MAX_ARRAY_ENTRIES)
 }
 
-/// The rows to sample: all of a small table, else stretches spread evenly.
-fn stretches(rows: usize) -> impl Iterator<Item = Range<usize>> {
-    let (count, length) =
-        if rows <= STRETCHES * STRETCH_ROWS { (1, rows) } else { (STRETCHES, STRETCH_ROWS) };
-    (0..count).map(move |i| {
-        let start = i * (rows - length) / (count - 1).max(1);
-        start..start + length
-    })
-}
-
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("compiled backend: {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, bind};
+
+    /// Which loop runs depends on a sample, so the tests of the public interface cannot
+    /// tell whether they reach all of them. A query of each kind, through every loop.
+    #[test]
+    fn every_loop_agrees_with_reference() {
+        let rows = 3000;
+        // Scattered, with runs, and a key of zeros.
+        let scattered =
+            |n: i64| Column::I64((0..rows).map(|row| row * row * 7 % 1009 % n).collect());
+        let strings = |n: i64| {
+            let names = (0..rows).map(|row| format!("{:03}", (row / 5 + row % 3) % n));
+            Column::Dict(DictColumn::from_strs(names))
+        };
+        let floats = (0..rows).map(|row| if row % 50 == 7 { f64::NAN } else { row as f64 / 8.0 });
+        let table = Table::new(vec![
+            ("filter", scattered(100)),
+            ("x", scattered(1000)),
+            ("y", Column::F64(floats.collect())),
+            // Overflows in some groups, in the second of two rows that pass.
+            ("large", Column::I64((0..rows).map(|row| i64::MAX / 2 + row).collect())),
+            ("integer", scattered(700)),
+            ("other", scattered(3)),
+            ("string", strings(40)),
+            ("many", strings(900)),
+        ])
+        .unwrap();
+        let keys: [&[&str]; 6] = [
+            &[],
+            &["string"],
+            &["string", "many"],
+            &["integer"],
+            &["integer", "other"],
+            &["many", "other", "string"],
+        ];
+        let filters = [None, Some(0), Some(3), Some(50), Some(100)];
+        let aggregates: [&[Aggregate]; 4] = [
+            &[],
+            &[Aggregate::Sum("x".into())],
+            &[
+                Aggregate::Count,
+                Aggregate::Min("x".into()),
+                Aggregate::Max("y".into()),
+                Aggregate::Avg("x".into()),
+                Aggregate::Min("y".into()),
+            ],
+            &[Aggregate::Sum("x".into()), Aggregate::Sum("large".into())],
+        ];
+        let mut codes = Codes::default();
+        for key in keys {
+            for filter in filters {
+                for aggregates in aggregates {
+                    let mut query = Query::new();
+                    if let Some(limit) = filter {
+                        query = query.filter(Pred::cmp("filter", CmpOp::Lt, Literal::I64(limit)));
+                    }
+                    query = key.iter().fold(query, |query, name| query.group_by(name));
+                    query = aggregates.iter().cloned().fold(query, Query::aggregate);
+                    let plan = bind(&table, &query).unwrap();
+                    let expected = Reference.execute(&table, &plan);
+                    for (skips, keeps_current) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        // Without a filter there is nothing to skip.
+                        let skips = skips && filter.is_some();
+                        let found =
+                            codes.execute_with(&table, &plan, Some(Loop { skips, keeps_current }));
+                        let agrees = match (&found, &expected) {
+                            (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
+                            (found, expected) => found == expected,
+                        };
+                        assert!(agrees, "skips {skips}, keeps {keeps_current}: {query:?}");
+                    }
+                }
+            }
+        }
+    }
 }

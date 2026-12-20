@@ -100,7 +100,7 @@ impl<'k> HashGroups<'k> {
     #[inline(always)]
     fn probe(&self, key: &[i64], group_words: usize) -> usize {
         let slot_words = group_words + key.len();
-        let mut at = hash(key) as usize;
+        let mut at = hash(key.iter().copied()) as usize;
         loop {
             let start = (at & self.mask) * slot_words;
             let slot = &self.words[start..][..slot_words];

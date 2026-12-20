@@ -14,6 +14,20 @@ fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Table, Plan) {
         ("x", Column::I64((0..rows).map(|row| row * 37 % 100).collect())),
         ("few", Column::I64((0..rows).map(|row| row % 7).collect())),
         ("many", Column::I64((0..rows).map(|row| row / 8).collect())),
+        ("ordered", Column::I64((0..rows).map(|row| row / 200).collect())),
+        (
+            "long tail",
+            Column::I64((0..rows).map(|row| if row % 4 == 3 { row } else { row % 10 }).collect()),
+        ),
+        // The key with rank n is as frequent as 1 / n, for a million ranks.
+        (
+            "1/rank",
+            Column::I64(
+                (0..rows)
+                    .map(|row| 1e6_f64.powf((row as f64 * 0.618_033_988_75).fract()) as i64)
+                    .collect(),
+            ),
+        ),
         ("string", Column::Dict(DictColumn::from_strs((0..rows).map(|row| (row % 7).to_string())))),
     ])
     .unwrap();
@@ -43,25 +57,40 @@ fn auto_compiles_once_enough_rows_were_scanned() {
 
 #[test]
 fn auto_interprets_where_the_loop_is_slower() {
-    // Few rows pass. How many is too few depends on how the groups are found.
-    assert_eq!(chosen(3, sum(200_000, 2, None)), ["vectorised"; 3]);
-    assert_eq!(chosen(3, sum(200_000, 8, Some("string"))), ["vectorised"; 3]);
-    assert_eq!(chosen(3, sum(200_000, 20, Some("few"))), ["vectorised"; 3]);
     // Few rows in each group.
     assert_eq!(chosen(3, sum(200_000, 50, Some("many"))), ["vectorised"; 3]);
+    // Few rows pass, so a hash table is not worth setting up.
+    assert_eq!(chosen(3, sum(200_000, 2, Some("few"))), ["vectorised"; 3]);
+    assert_eq!(chosen(3, sum(200_000, 2, Some("string"))), ["compiled"; 3]);
+    // A small table, however often it is scanned.
+    assert_eq!(chosen(40, sum(4_000, 50, None)), ["vectorised"; 40]);
 }
 
 #[test]
-fn auto_learns_the_number_of_groups_from_its_first_run() {
-    assert_eq!(chosen(2, sum(200_000, 50, Some("few"))), ["vectorised", "compiled"]);
-    // The possible groups of strings are known without a run.
-    assert_eq!(chosen(2, sum(200_000, 50, Some("string"))), ["compiled"; 2]);
+fn auto_compiles_a_first_run_with_few_groups() {
+    assert_eq!(chosen(1, sum(200_000, 50, Some("few"))), ["compiled"]);
+    assert_eq!(chosen(1, sum(200_000, 50, Some("string"))), ["compiled"]);
+    // A thousand groups, each in one place, so that no sampled key is found twice.
+    assert_eq!(chosen(1, sum(200_000, 50, Some("ordered"))), ["compiled"]);
+}
+
+/// Most rows have one of ten keys, and the others one each: the table must hold far more
+/// groups than a look at which keys repeat suggests.
+#[test]
+fn auto_is_not_misled_by_rare_keys() {
+    assert_eq!(chosen(1, sum(200_000, 50, Some("long tail"))), ["vectorised"]);
+    assert_eq!(chosen(1, sum(200_000, 50, Some("1/rank"))), ["vectorised"]);
 }
 
 #[test]
 fn only_auto_runs_a_plan_that_cannot_be_compiled() {
-    let (table, _) = sum(200_000, 50, None);
-    let plan = bind(&table, &Query::new().aggregate(Aggregate::Avg("x".into()))).unwrap();
+    // More different aggregates than generated code has room for.
+    let columns: Vec<_> = (0..65).map(|i| (format!("x{i}"), Column::I64(vec![1]))).collect();
+    let query = columns
+        .iter()
+        .fold(Query::new(), |query, (name, _)| query.aggregate(Aggregate::Sum(name.clone())));
+    let table = Table::new(columns).unwrap();
+    let plan = bind(&table, &query).unwrap();
     let engine = Engine::new().unwrap();
     assert_eq!(engine.execute(&table, &plan, Mode::Auto).unwrap().backend, "vectorised");
     let compiled = engine.execute(&table, &plan, Mode::Compile);

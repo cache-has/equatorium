@@ -113,6 +113,9 @@ impl ProbingLoop {
 /// overflow: return which sum it was
 /// ```
 ///
+/// If the loop skips rows that fail, `body` begins with a branch that takes them to `head`,
+/// and `passes` is true in the rest.
+///
 /// `update` is what a row does to the count and states of its group: see `aggregates`.
 /// A new group is added by returning and not by a call, so that no register has to
 /// survive one. The loop is then entered again at the same row.
@@ -146,6 +149,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     b.switch_to_block(entry);
     // A slot is a group, its count and states, and then the key.
     let group_words = row.group_words();
+    let group_types = row.group_types();
     let code = RowCode::new(&mut b, row, columns, literals);
     let key_columns = layout.emit_columns(&mut b, key_columns);
     // Made here, as they would otherwise be rebuilt on every row.
@@ -162,7 +166,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     b.ins().brif(more, body, &[], done, &[]);
 
     b.switch_to_block(body);
-    let row = code.filter(&mut b, at);
+    let row = code.filter(&mut b, at, head, &[at.into()]);
     let words = layout.emit(&mut b, &key_columns, at);
     // The same function as `hash::hash`, whose factor for the first word is 1.
     let mut hash = words[0];
@@ -194,7 +198,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     b.ins().brif(differs.expect("a key has at least one word"), other, &[], add, &[]);
 
     b.switch_to_block(add);
-    let group = emit_load_words(&mut b, slot, group_words);
+    let group = emit_load_words(&mut b, slot, &group_types);
     let (group, overflowed) = code.update(&mut b, &row, &group);
     emit_store_words(&mut b, slot, &group);
     emit_next_or_overflow(&mut b, overflowed, head, &[at.into()]);
@@ -207,7 +211,10 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     b.ins().brif(taken, probe, &[next.into()], absent, &[]);
 
     b.switch_to_block(absent);
-    b.ins().brif(row.passes, new, &[], head, &[at.into()]);
+    match row.passes {
+        Some(passes) => b.ins().brif(passes, new, &[], head, &[at.into()]),
+        None => b.ins().jump(new, &[]),
+    };
 
     b.switch_to_block(new);
     b.ins().return_(&[at]);

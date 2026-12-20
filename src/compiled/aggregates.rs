@@ -1,11 +1,11 @@
 //! The aggregates of a plan, as numbers that generated code keeps for each group: how
-//! many rows passed, then one state per sum, minimum and maximum.
+//! many rows passed, then one state per sum, minimum and maximum. An average is a sum of
+//! floats, divided by the count in the end.
 //!
 //! Every state starts as 0, and a row that fails adds 0 to a sum. For a minimum or
-//! maximum to have a neutral 0 too, its state is not the value but a form of it: for a
-//! maximum the value with its sign bit flipped, so that `i64::MIN` is 0 and forms
-//! compare as unsigned numbers; for a minimum the inverse of that, so that `i64::MAX` is
-//! 0 and the smallest value has the largest form.
+//! maximum to have a neutral 0 too, its state is not the value but a form of it: an
+//! unsigned number that is larger the larger the value is for a maximum, or the smaller it
+//! is for a minimum, and 0 for the value that loses against all others.
 
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
@@ -26,38 +26,53 @@ enum Kind {
     Sum,
     Min,
     Max,
+    /// The sum of the values as floats, of either type of column.
+    FloatSum(columns::Kind),
+    FloatMin,
+    FloatMax,
 }
 
 /// Where the result of an aggregate comes from.
 pub enum Output {
     Count,
     State(usize),
+    /// A sum, to be divided by the count.
+    Average(usize),
 }
 
 /// The states that the aggregates of a plan need, each once, and an output for each
-/// aggregate. `None` if one is not a count or a sum, minimum or maximum of an `i64`, or
-/// if there are more states than the bits that tell which overflowed.
+/// aggregate. `None` if there are more states than the bits that tell which overflowed.
 pub fn states(plan: &Plan, columns: &mut Columns) -> Option<(Vec<State>, Vec<Output>)> {
     let mut states = vec![];
-    let mut outputs = vec![];
-    for agg in &plan.aggs {
-        let (kind, col) = match *agg {
-            BoundAgg::Count => {
-                outputs.push(Output::Count);
-                continue;
-            }
-            BoundAgg::Sum(col, NumType::I64) => (Kind::Sum, col),
-            BoundAgg::Min(col, NumType::I64) => (Kind::Min, col),
-            BoundAgg::Max(col, NumType::I64) => (Kind::Max, col),
-            _ => return None,
+    let mut state_of = |kind, col, ty| {
+        let ty = match ty {
+            NumType::I64 => columns::Kind::I64,
+            NumType::F64 => columns::Kind::F64,
         };
-        let state = State { kind, column: columns.index_of(col, columns::Kind::I64) };
-        let known = states.iter().position(|known| *known == state);
-        outputs.push(Output::State(known.unwrap_or(states.len())));
-        if known.is_none() {
+        let state = State { kind, column: columns.index_of(col, ty) };
+        states.iter().position(|known| *known == state).unwrap_or_else(|| {
             states.push(state);
+            states.len() - 1
+        })
+    };
+    let outputs = plan.aggs.iter().map(|agg| match *agg {
+        BoundAgg::Count => Output::Count,
+        BoundAgg::Sum(col, ty @ NumType::I64) => Output::State(state_of(Kind::Sum, col, ty)),
+        BoundAgg::Min(col, ty @ NumType::I64) => Output::State(state_of(Kind::Min, col, ty)),
+        BoundAgg::Max(col, ty @ NumType::I64) => Output::State(state_of(Kind::Max, col, ty)),
+        BoundAgg::Sum(col, ty @ NumType::F64) => {
+            Output::State(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
         }
-    }
+        BoundAgg::Min(col, ty @ NumType::F64) => Output::State(state_of(Kind::FloatMin, col, ty)),
+        BoundAgg::Max(col, ty @ NumType::F64) => Output::State(state_of(Kind::FloatMax, col, ty)),
+        BoundAgg::Avg(col, ty @ NumType::I64) => {
+            Output::Average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
+        }
+        BoundAgg::Avg(col, ty @ NumType::F64) => {
+            Output::Average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+        }
+    });
+    let outputs = outputs.collect();
     (states.len() <= 64).then_some((states, outputs))
 }
 
@@ -67,43 +82,101 @@ pub fn results(
     states: &[State],
     group: &[i64],
 ) -> impl Iterator<Item = ResultValue> {
-    outputs.iter().map(|output| {
-        ResultValue::I64(match *output {
-            Output::Count => group[0],
-            Output::State(i) => group[1 + i] ^ states[i].kind.flip(),
-        })
+    let count = group[0];
+    outputs.iter().map(move |output| match *output {
+        Output::Count => ResultValue::I64(count),
+        Output::State(i) => states[i].kind.value(group[1 + i]),
+        Output::Average(i) => ResultValue::F64(f64::from_bits(group[1 + i] as u64) / count as f64),
     })
 }
 
-impl Kind {
-    /// The bits to flip between a value and its state, either way.
-    fn flip(self) -> i64 {
-        match self {
-            Kind::Sum => 0,
-            Kind::Min => i64::MAX,
-            Kind::Max => i64::MIN,
+impl State {
+    /// The type of the state in generated code. A float sum is one, so that it need not
+    /// move to another kind of register and back for every row.
+    pub fn ty(&self) -> Type {
+        match self.kind {
+            Kind::FloatSum(_) => types::F64,
+            _ => types::I64,
         }
     }
+}
+
+impl Kind {
+    /// For a minimum or maximum, the number that its form is made with.
+    fn constant(self) -> Option<i64> {
+        match self {
+            Kind::Sum | Kind::FloatSum(_) => None,
+            // The bits that differ between a value and its form.
+            Kind::Min => Some(i64::MAX),
+            Kind::Max => Some(i64::MIN),
+            // The value with the form 0.
+            Kind::FloatMin => Some(order(f64::INFINITY)),
+            Kind::FloatMax => Some(order(f64::NEG_INFINITY)),
+        }
+    }
+
+    /// The value that a state stands for.
+    fn value(self, state: i64) -> ResultValue {
+        let constant = self.constant().unwrap_or(0);
+        match self {
+            Kind::Sum => ResultValue::I64(state),
+            Kind::Min | Kind::Max => ResultValue::I64(state ^ constant),
+            Kind::FloatSum(_) => ResultValue::F64(f64::from_bits(state as u64)),
+            Kind::FloatMin => ResultValue::F64(from_order(constant.wrapping_sub(state))),
+            Kind::FloatMax => ResultValue::F64(from_order(constant.wrapping_add(state))),
+        }
+    }
+}
+
+/// The bits of a float, changed so that they compare as signed numbers in the order of
+/// the floats: the further from 0 a negative one is, the larger its other 63 bits are.
+fn order(value: f64) -> i64 {
+    flip_if_negative(value.to_bits() as i64)
+}
+
+fn from_order(order: i64) -> f64 {
+    f64::from_bits(flip_if_negative(order) as u64)
+}
+
+/// Leaves the sign, so it undoes itself.
+fn flip_if_negative(bits: i64) -> i64 {
+    bits ^ ((bits >> 63) as u64 >> 1) as i64
 }
 
 /// The part of a loop that concerns the states.
 pub struct StateCode<'a> {
     states: &'a [State],
-    /// `Kind::flip` of each state but for sums. Made before the loop, as they would
-    /// otherwise be rebuilt on every row.
-    flips: Vec<Option<ir::Value>>,
+    /// `Kind::constant` of each state. Made before the loop, as they would otherwise be
+    /// rebuilt on every row.
+    constants: Vec<Option<ir::Value>>,
     zero: ir::Value,
+    /// If there is a float sum.
+    float_zero: Option<ir::Value>,
 }
 
 impl<'a> StateCode<'a> {
     /// Before the loop.
     pub fn new(b: &mut FunctionBuilder, states: &'a [State]) -> Self {
-        let flips = states.iter().map(|state| match state.kind {
-            Kind::Sum => None,
-            Kind::Min | Kind::Max => Some(b.ins().iconst(types::I64, state.kind.flip())),
-        });
-        let flips = flips.collect();
-        Self { states, flips, zero: b.ins().iconst(types::I64, 0) }
+        let constants = states
+            .iter()
+            .map(|state| state.kind.constant().map(|n| b.ins().iconst(types::I64, n)))
+            .collect();
+        let has_float_sum = states.iter().any(|state| state.ty() == types::F64);
+        Self {
+            states,
+            constants,
+            zero: b.ins().iconst(types::I64, 0),
+            float_zero: has_float_sum.then(|| b.ins().f64const(0.0)),
+        }
+    }
+
+    /// The count and states of a group with no rows yet.
+    pub fn zeros(&self) -> Vec<ir::Value> {
+        let zero_of = |state: &State| match self.float_zero {
+            Some(zero) if state.ty() == types::F64 => zero,
+            _ => self.zero,
+        };
+        [self.zero].into_iter().chain(self.states.iter().map(zero_of)).collect()
     }
 
     /// The count and states after a row, which changes nothing if it fails. `passes` is
@@ -122,16 +195,17 @@ impl<'a> StateCode<'a> {
         };
         let mut new = vec![b.ins().iadd(old[0], one)];
         let mut overflowed = None;
-        let states = self.states.iter().zip(&self.flips).zip(&old[1..]);
-        for (i, ((state, &flip), &old)) in states.enumerate() {
+        let states = self.states.iter().zip(&self.constants).zip(&old[1..]);
+        for (i, ((state, &constant), &old)) in states.enumerate() {
             let value = value_of(b, state.column);
-            let change = flip.map_or(value, |flip| b.ins().bxor(value, flip));
-            let change = match passes {
-                Some(passes) => b.ins().select(passes, change, self.zero),
+            let select = |b: &mut FunctionBuilder, change, zero| match passes {
+                Some(passes) => b.ins().select(passes, change, zero),
                 None => change,
             };
+            let constant = || constant.expect("a minimum or maximum has one");
             new.push(match state.kind {
                 Kind::Sum => {
+                    let change = select(b, value, self.zero);
                     let (sum, overflow) = b.ins().sadd_overflow(old, change);
                     // A single state needs no bit of its own, and its loop is the shortest.
                     let bit = if self.states.len() == 1 {
@@ -143,7 +217,37 @@ impl<'a> StateCode<'a> {
                     overflowed = Some(overflowed.map_or(bit, |others| b.ins().bor(others, bit)));
                     sum
                 }
-                Kind::Min | Kind::Max => b.ins().umax(old, change),
+                Kind::Min | Kind::Max => {
+                    let form = b.ins().bxor(value, constant());
+                    let change = select(b, form, self.zero);
+                    b.ins().umax(old, change)
+                }
+                Kind::FloatSum(of) => {
+                    let value = match of {
+                        columns::Kind::I64 => b.ins().fcvt_from_sint(types::F64, value),
+                        _ => value,
+                    };
+                    let zero = self.float_zero.expect("made if there is a float sum");
+                    let change = select(b, value, zero);
+                    b.ins().fadd(old, change)
+                }
+                Kind::FloatMin | Kind::FloatMax => {
+                    // As `order` does.
+                    let bits = b.ins().bitcast(types::I64, MemFlagsData::new(), value);
+                    let sign = b.ins().sshr_imm_u(bits, 63);
+                    let others = b.ins().ushr_imm_u(sign, 1);
+                    let order = b.ins().bxor(bits, others);
+                    let form = if state.kind == Kind::FloatMax {
+                        b.ins().isub(order, constant())
+                    } else {
+                        b.ins().isub(constant(), order)
+                    };
+                    // A NaN loses against every value, as with `f64::min`.
+                    let is_number = b.ins().fcmp(FloatCC::Equal, value, value);
+                    let form = b.ins().select(is_number, form, self.zero);
+                    let change = select(b, form, self.zero);
+                    b.ins().umax(old, change)
+                }
             });
         }
         (new, overflowed)
@@ -202,12 +306,11 @@ pub fn emit_word_offset(b: &mut FunctionBuilder, number: ir::Value, words: usize
 pub fn emit_load_words(
     b: &mut FunctionBuilder,
     address: ir::Value,
-    words: usize,
+    types: &[Type],
 ) -> Vec<ir::Value> {
-    let offsets = (0..words).map(|i| (i * size_of::<i64>()) as i32);
-    offsets
-        .map(|offset| b.ins().load(types::I64, MemFlagsData::trusted(), address, offset))
-        .collect()
+    let offsets = (0..).map(|i: i32| i * size_of::<i64>() as i32);
+    let load = |(&ty, offset)| b.ins().load(ty, MemFlagsData::trusted(), address, offset);
+    types.iter().zip(offsets).map(load).collect()
 }
 
 pub fn emit_store_words(b: &mut FunctionBuilder, address: ir::Value, words: &[ir::Value]) {

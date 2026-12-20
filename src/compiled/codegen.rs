@@ -152,7 +152,10 @@ fn block_args(values: impl IntoIterator<Item = Value>) -> Vec<BlockArg> {
 }
 
 /// `group` stands for the count and all states of a group, and `update` for what a row
-/// does to them: see `aggregates`. A row that fails changes nothing, without a branch.
+/// does to them: see `aggregates`. A row that fails changes nothing. If the loop skips such
+/// rows, `body` begins with a branch that takes them to `head` with all else as it was,
+/// and `passes` is true in the rest. If not, the filter is no branch, so that there is
+/// none to mispredict (the predicated select of Boncz et al.: "MonetDB/X100", CIDR 2005).
 /// Without a group-by the group stays in registers:
 ///
 /// ```text
@@ -204,10 +207,8 @@ fn block_args(values: impl IntoIterator<Item = Value>) -> Vec<BlockArg> {
 /// A row that fails never looks up its group: updating the current one instead
 /// changes nothing. The store must come before the call, which may move the groups.
 ///
-/// The filter alone is not a branch, so there is none to mispredict (the predicated
-/// select of Boncz et al.: "MonetDB/X100", CIDR 2005). `at` starts one row early so
-/// that `head` can step it: each row then takes one jump, back to `head`, plus two
-/// where the group in registers changes.
+/// `at` starts one row early so that `head` can step it: each row then takes one jump,
+/// back to `head`, plus two where the group in registers changes.
 fn emit(
     ctx: &mut Context,
     target: TargetFrontendConfig,
@@ -234,6 +235,7 @@ fn emit(
     b.switch_to_block(entry);
     let start = b.ins().iconst(pointer, -row_bytes);
     let zero = b.ins().iconst(types::I64, 0);
+    let group_types = row.group_types();
     let group_words = row.group_words();
     let code = RowCode::new(&mut b, row, columns, literals);
     let key = layout.map(|layout| (layout, layout.emit_columns(&mut b, key_columns)));
@@ -244,7 +246,7 @@ fn emit(
     };
     let mut first = vec![start];
     if grouping != Grouping::InMemory {
-        first.resize(1 + group_words, zero);
+        first.extend(code.zeros());
     }
     if matches!(grouping, Grouping::CurrentInRegisters | Grouping::HashTable) {
         first.push(groups);
@@ -254,25 +256,36 @@ fn emit(
     }
     b.ins().jump(head, &block_args(first));
 
-    let words = |b: &mut FunctionBuilder, block, count| -> Vec<Value> {
-        (0..count).map(|_| b.append_block_param(block, types::I64)).collect()
+    let parameters = |b: &mut FunctionBuilder, block, types: &[Type]| -> Vec<Value> {
+        types.iter().map(|&ty| b.append_block_param(block, ty)).collect()
     };
+    let key_types = vec![types::I64; key_words];
     b.switch_to_block(head);
     let before = b.append_block_param(head, pointer);
-    let group =
-        if grouping == Grouping::InMemory { vec![] } else { words(&mut b, head, group_words) };
+    let group = if grouping == Grouping::InMemory {
+        vec![]
+    } else {
+        parameters(&mut b, head, &group_types)
+    };
     let current = match grouping {
         Grouping::CurrentInRegisters | Grouping::HashTable => b.append_block_param(head, pointer),
         _ => groups,
     };
     let current_key =
-        if grouping == Grouping::HashTable { words(&mut b, head, key_words) } else { vec![] };
+        if grouping == Grouping::HashTable { parameters(&mut b, head, &key_types) } else { vec![] };
     let at = b.ins().iadd_imm_s(before, row_bytes);
     let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
     b.ins().brif(more, body, &[], done, &[]);
 
     b.switch_to_block(body);
-    let row = code.filter(&mut b, at);
+    // What `head` takes if the row changes nothing.
+    let mut unchanged = vec![at];
+    unchanged.extend(&group);
+    if matches!(grouping, Grouping::CurrentInRegisters | Grouping::HashTable) {
+        unchanged.push(current);
+    }
+    unchanged.extend(&current_key);
+    let row = code.filter(&mut b, at, head, &block_args(unchanged));
     let entry_of_key = |b: &mut FunctionBuilder| {
         // A key that indexes an array is one word.
         let number = emit_key(b, at)[0];
@@ -284,7 +297,7 @@ fn emit(
         Grouping::None => (group.clone(), vec![]),
         Grouping::InMemory => {
             let entry = entry_of_key(&mut b);
-            let old = emit_load_words(&mut b, entry, group_words);
+            let old = emit_load_words(&mut b, entry, &group_types);
             let (new, overflowed) = code.update(&mut b, &row, &old);
             emit_store_words(&mut b, entry, &new);
             emit_next_or_overflow(&mut b, overflowed, head, &[at.into()]);
@@ -299,11 +312,11 @@ fn emit(
 
             b.switch_to_block(switch);
             emit_store_words(&mut b, current, &group);
-            let stored = emit_load_words(&mut b, next, group_words);
+            let stored = emit_load_words(&mut b, next, &group_types);
             b.ins().jump(add, &block_args(stored));
 
             b.switch_to_block(add);
-            (words(&mut b, add, group_words), vec![next])
+            (parameters(&mut b, add, &group_types), vec![next])
         }
         Grouping::HashTable => {
             let [switch, add] = [(); 2].map(|()| b.create_block());
@@ -313,7 +326,8 @@ fn emit(
             let differs: Vec<_> =
                 differs.map(|(&new, &old)| b.ins().icmp(IntCC::NotEqual, new, old)).collect();
             let differs = differs.into_iter().reduce(|any, word| b.ins().bor(any, word));
-            let leave = b.ins().band(row.passes, differs.expect("a key has at least one word"));
+            let differs = differs.expect("a key has at least one word");
+            let leave = row.passes.map_or(differs, |passes| b.ins().band(passes, differs));
             let stay = group.iter().copied().chain([current]).chain(current_key);
             b.ins().brif(leave, switch, &[], add, &block_args(stay));
 
@@ -335,14 +349,14 @@ fn emit(
             let function = b.ins().iconst(pointer, function as i64);
             let call = b.ins().call_indirect(signature, function, &[table, argument]);
             let next = b.inst_results(call)[0];
-            let stored = emit_load_words(&mut b, next, group_words);
+            let stored = emit_load_words(&mut b, next, &group_types);
             let switched = stored.into_iter().chain([next]).chain(key);
             b.ins().jump(add, &block_args(switched));
 
             b.switch_to_block(add);
-            let old = words(&mut b, add, group_words);
+            let old = parameters(&mut b, add, &group_types);
             let next = b.append_block_param(add, pointer);
-            let key = words(&mut b, add, key_words);
+            let key = parameters(&mut b, add, &key_types);
             (old, [next].into_iter().chain(key).collect())
         }
     };

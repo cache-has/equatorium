@@ -24,16 +24,19 @@ pub struct RowShape {
     pub kinds: Vec<Kind>,
     condition: Condition,
     states: Vec<State>,
+    /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
+    /// guess, and saves finding the group and updating it.
+    pub skips: bool,
 }
 
 impl Row {
-    /// `None` if an aggregate is not a count or a sum, minimum or maximum of an `i64`.
+    /// `None` if there are too many different aggregates.
     pub fn of(plan: &Plan) -> Option<Self> {
         let mut columns = Columns::default();
         let (condition, literals) = Condition::new(plan, &mut columns);
         let (states, outputs) = states(plan, &mut columns)?;
         let Columns { in_table, kinds } = columns;
-        let shape = RowShape { kinds, condition, states };
+        let shape = RowShape { kinds, condition, states, skips: false };
         Some(Self { shape, columns: in_table, literals, outputs })
     }
 
@@ -53,6 +56,11 @@ impl RowShape {
     pub fn group_words(&self) -> usize {
         1 + self.states.len()
     }
+
+    /// The types of the count and states in generated code. All are 8 bytes wide.
+    pub fn group_types(&self) -> Vec<Type> {
+        [types::I64].into_iter().chain(self.states.iter().map(State::ty)).collect()
+    }
 }
 
 /// The part of a loop that reads a row and updates its group.
@@ -61,13 +69,14 @@ pub struct RowCode<'a> {
     columns: LoadedColumns<'a>,
     literals: Vec<ir::Value>,
     states: StateCode<'a>,
+    skips: bool,
 }
 
 /// A row whose filter has been evaluated.
 pub struct FilteredRow {
     at: ir::Value,
-    /// As an `i8`.
-    pub passes: ir::Value,
+    /// As an `i8`. None if this code only runs for rows that pass.
+    pub passes: Option<ir::Value>,
     /// Of the columns that the filter read.
     values: Vec<Option<ir::Value>>,
 }
@@ -86,19 +95,40 @@ impl<'a> RowCode<'a> {
             columns: LoadedColumns::new(b, &shape.kinds, columns),
             literals: shape.condition.emit_literals(b, literals),
             states: StateCode::new(b, &shape.states),
+            skips: shape.skips,
         }
     }
 
+    /// The count and states of a group with no rows yet.
+    pub fn zeros(&self) -> Vec<ir::Value> {
+        self.states.zeros()
+    }
+
     /// Evaluates the filter for the row whose 8-byte values are `at` bytes into their
-    /// columns.
-    pub fn filter(&self, b: &mut FunctionBuilder, at: ir::Value) -> FilteredRow {
+    /// columns. If the loop skips rows that fail, one that does goes to `head`.
+    pub fn filter(
+        &self,
+        b: &mut FunctionBuilder,
+        at: ir::Value,
+        head: Block,
+        arguments: &[ir::BlockArg],
+    ) -> FilteredRow {
+        if *self.condition == Condition::Always {
+            return FilteredRow { at, passes: None, values: vec![None; self.columns.len()] };
+        }
         let mut values = vec![None; self.columns.len()];
         let mut value_of = |b: &mut FunctionBuilder, column: usize| {
             *values[column].get_or_insert_with(|| self.columns.emit_value(b, column, at))
         };
         let mut literals = self.literals.iter().copied();
         let passes = self.condition.emit(b, &mut value_of, &mut literals);
-        FilteredRow { at, passes, values }
+        if !self.skips {
+            return FilteredRow { at, passes: Some(passes), values };
+        }
+        let passed = b.create_block();
+        b.ins().brif(passes, passed, &[], head, arguments);
+        b.switch_to_block(passed);
+        FilteredRow { at, passes: None, values }
     }
 
     /// The count and states of a group after the row, and which sums overflowed, if there
@@ -111,10 +141,9 @@ impl<'a> RowCode<'a> {
         row: &FilteredRow,
         old: &[ir::Value],
     ) -> (Vec<ir::Value>, Option<ir::Value>) {
-        let passes = (*self.condition != Condition::Always).then_some(row.passes);
         let value_of = |b: &mut FunctionBuilder, column: usize| {
             row.values[column].unwrap_or_else(|| self.columns.emit_value(b, column, row.at))
         };
-        self.states.update(b, passes, value_of, old)
+        self.states.update(b, row.passes, value_of, old)
     }
 }

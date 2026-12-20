@@ -19,9 +19,11 @@ over the selected values. Group numbers come from an array when the group-by
 columns are dictionary-encoded and have few possible combinations, and from a
 hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparisons and the aggregates built into
-the instructions. The loop does not branch on the filter: it evaluates every comparison
-on every row and joins the results, and a row that fails changes nothing. It covers any
-filter and group-by, with counts and the sums, minima and maxima of `i64` columns.
+the instructions. It covers every plan with at most 64 different sums, minima, maxima
+and averages. There are two ways to filter. One evaluates the filter without a branch
+and then does the same for every row, where one that fails changes nothing. The other
+branches, and skips the rest for a row that fails. It is used when a sample shows few
+rows passing, or long runs of rows that pass or fail.
 Without a group-by the results stay in registers. With one, the dictionary codes of all
 string columns are read as the digits of one number, whose bases are the dictionary
 sizes, and each `i64` column adds a number of its own to the key.
@@ -35,7 +37,8 @@ sizes, and each `i64` column adds a number of its own to the key.
   and updates it in the table; it returns to Rust only to add a new group. The other
   keeps the current group in registers, and calls a lookup written in Rust only for a
   row that passes the filter and has another key than the last one that did. It is
-  used when a sample shows at most 12% of such rows.
+  used when a sample shows at most 12% of such rows, or if rows that fail are skipped,
+  at most a fifth among those that pass.
 
 Anything else returns `Error::Unsupported`.
 
@@ -44,9 +47,10 @@ Anything else returns `Error::Unsupported`.
 backend that ran. The engine keeps generated code, which depends on the shape of the
 filter, the aggregates, the kinds of the group-by columns and the loop, but not on the
 table, the literals or the strings. `Auto` interprets until the runs of a query have scanned 100,000 rows.
-Then it compiles if enough of the sampled rows pass the filter: 5% without a group-by,
-12% with groups in an array and over 25% with a hash table, where the table must also
-be large for its number of groups. These limits were fitted to timings of both backends.
+Then it compiles if the table has at least 5,000 rows, 20,000 with a group-by, and if
+enough rows pass for the groups that a hash table must hold: 16 for each and 10,000
+more. The number of groups is that of the last run, or before one an estimate from a
+sample. These limits were fitted to timings of both backends.
 If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it
 decides the mode of every query; leave it unset for the tests.
 
