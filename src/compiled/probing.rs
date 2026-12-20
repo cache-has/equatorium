@@ -1,92 +1,95 @@
-//! Generates and calls a second loop for a sum grouped through a hash table. Every row
-//! looks up its group in the hash table, in generated code, and adds to it there.
-//! Rust only adds new groups. Slow when neighbouring rows share a group, as each then
-//! waits for the one before.
+//! Generates and calls the other loop for groups in a hash table. Every row looks up its
+//! group in generated code and updates it in the table. Rust only adds new groups. Slow
+//! when neighbouring rows share a group, as each then waits for the one before.
 
-use std::mem::{offset_of, transmute};
+use std::mem::transmute;
 
 use cranelift::codegen::Context;
 use cranelift::codegen::isa::TargetFrontendConfig;
 use cranelift::prelude::*;
 
-use super::codegen::Group;
-use super::groups::{HashGroups, KEY};
+use super::aggregates::{
+    emit_load_words, emit_next_or_overflow, emit_store_words, emit_word_offset, overflowed_state,
+};
+use super::columns::addresses;
+use super::groups::{COUNT, HashGroups};
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
+use super::row::{Row, RowCode, RowShape};
 use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
-use crate::{CmpOp, Error};
+use crate::{Error, Table};
 
-/// Filter column, sum column, length of each in bytes, literal of the filter, group-by
-/// columns, slots, number of slots less one, byte offset of the row to start at. Returns the length once every row
-/// is done, `OVERFLOW`, or the offset of a row whose group must be added first.
+/// The columns to read; length in bytes of those with 8-byte values; literals of the
+/// filter; group-by columns; slots; number of slots less one; byte offset of the row to
+/// start at. Returns the length once every row is done, or the offset of a row whose
+/// group must be added first, or that a sum overflowed, as
+/// `emit_next_or_overflow` has it.
 type Entry = unsafe extern "C" fn(
-    *const i64,
-    *const i64,
+    *const *const u8,
     usize,
-    i64,
+    *const i64,
     *const ColumnArgument,
     *mut i64,
     usize,
     usize,
-) -> usize;
-
-const OVERFLOW: usize = usize::MAX;
+) -> i64;
 
 /// The code depends on no table and no literal, so it can run again with others.
-pub struct ProbingSum {
+pub struct ProbingLoop {
     entry: Entry,
     layout: Layout,
+    row: RowShape,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
     _code: CodeMemory,
 }
 
-impl ProbingSum {
-    pub fn compile(op: CmpOp, layout: Layout) -> Result<Self, Error> {
-        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, &layout))?;
+impl ProbingLoop {
+    pub fn compile(layout: Layout, row: RowShape) -> Result<Self, Error> {
+        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, &layout, &row))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
-        // sets, which is `Entry`: the literal is an i64, the seven others and the
-        // result are pointer-sized, and the calling convention is the target's
-        // default, which is the C one.
+        // sets, which is `Entry`: seven pointer-sized parameters, an i64 as the result,
+        // and the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, layout, _code: code })
+        Ok(Self { entry, layout, row, _code: code })
     }
 
-    /// `None` if a sum overflowed.
+    /// `Err` is the state that overflowed.
     pub fn run<'k>(
         &self,
-        filter: &[i64],
-        literal: i64,
-        sum: &[i64],
+        table: &Table,
+        row: &Row,
         key: &'k Key<'k>,
-    ) -> Option<HashGroups<'k>> {
-        assert_eq!(filter.len(), sum.len());
-        assert_eq!(filter.len(), key.rows());
+    ) -> Result<HashGroups<'k>, usize> {
+        assert_eq!(row.shape, self.row);
         assert_eq!(key.layout(), self.layout);
-        let columns = key.column_arguments();
-        let mut groups = HashGroups::new(key);
-        let bytes = size_of_val(filter);
+        assert_eq!(key.rows(), table.rows());
+        let bytes = table.rows() * size_of::<i64>();
+        let columns = addresses(table, &row.columns, &row.shape.kinds);
+        let key_columns = key.column_arguments();
+        let mut groups = HashGroups::new(key, self.row.group_words());
         let mut at = 0;
         let mut added = None;
         loop {
             let mask = groups.mask();
-            let slots = groups.words_mut();
+            let slots = groups.words_mut().as_mut_ptr();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
-            // from each i64 column, which is its length, and half as many from each
-            // column of u32 codes, which has as many rows. `columns` describes
-            // each column of a key with the layout that the code was generated for. It starts at
-            // `at`, which is 0 or a row it returned. Every slot index is masked with the
-            // number of slots less one, a power of two less one, so it stays inside.
-            at = unsafe {
-                let (filter, sum, columns) = (filter.as_ptr(), sum.as_ptr(), columns.as_ptr());
-                (self.entry)(filter, sum, bytes, literal, columns, slots.as_mut_ptr(), mask, at)
+            // from each column of 8-byte values, and half as many from each column of
+            // u32 codes. `addresses` and the assertions above checked that all have
+            // that many rows, and are of the kinds that the code was generated for.
+            // There is a literal for each comparison of the shape, and `key_columns`
+            // describes each column of a key with the layout of the code. The loop
+            // starts at `at`, which is 0 or a row it returned. Slots are as wide as
+            // the code has them, and every index is masked with their number less
+            // one, a power of two less one, so it stays inside.
+            let status = unsafe {
+                let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
+                (self.entry)(columns, bytes, literals, key_columns.as_ptr(), slots, mask, at)
             };
+            at = usize::try_from(status).map_err(|_| overflowed_state(status))?;
             if at == bytes {
-                return Some(groups);
+                return Ok(groups);
             }
-            if at == OVERFLOW {
-                return None;
-            }
-            // The loop then finds the key in its slot, and sets the flag. Returning for
+            // The loop then finds the key in its slot, and counts the row. Returning for
             // the same row again would mean that it looked elsewhere than `groups` did.
             debug_assert_ne!(added, Some(at), "the group just added was not found");
             added = Some(at);
@@ -99,56 +102,52 @@ impl ProbingSum {
 /// entry:    jump head(start - 8)
 /// head(before):
 ///           at = before + 8; if at < bytes: body else: done
-/// body:     passes = filter[at] op literal
-///           value = passes ? sum[at] : 0
-///           jump probe(hash(key(at)) & mask)
+/// body:     jump probe(hash(key(at)) & mask)
 /// probe(index):
 ///           if slots[index].key == key(at): add else: other
-/// add:      slot.sum += value; slot.passed |= passes
+/// add:      slot.group = update(slot.group, at)
 ///           if overflow: overflow else: head(at)
-/// other:    if slot.passed == 0: absent else: probe((index + 1) & mask)
+/// other:    if slot.group.count == 0: absent else: probe((index + 1) & mask)
 /// absent:   if passes: return at else: head(at)
 /// done:     return bytes
-/// overflow: return OVERFLOW
+/// overflow: return which sum it was
 /// ```
 ///
+/// `update` is what a row does to the count and states of its group: see `aggregates`.
 /// A new group is added by returning and not by a call, so that no register has to
 /// survive one. The loop is then entered again at the same row.
 ///
 /// `key(at)` is what `Layout::emit` makes of the group-by columns: one word or more, compared
 /// without a branch between them, as they are in one slot.
 ///
-/// The key is compared before the flag, because a group just added has its key but
-/// not yet its flag. A key of zeros therefore also matches a free slot, which is where its
+/// The key is compared before the count, because a group just added has its key but
+/// not yet a count. A key of zeros therefore also matches a free slot, which is where its
 /// group belongs.
-fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, layout: &Layout) {
+fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &RowShape) {
     let pointer = target.pointer_type();
-    let [address, word] = [pointer, types::I64].map(AbiParam::new);
-    let parameters = [address, address, address, word, address, address, address, address];
-    ctx.func.signature.params.extend(parameters);
-    ctx.func.signature.returns.push(AbiParam::new(pointer));
+    ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
     let row_bytes = size_of::<i64>() as i64;
-    // A slot starts with its group.
-    let sum_offset = offset_of!(Group, sum) as i32;
-    let passed_offset = offset_of!(Group, passed) as i32;
     let memory = MemFlagsData::trusted();
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
     let [entry, head, body, probe, add] = [(); 5].map(|()| b.create_block());
-    let cold @ [other, absent, done, overflow, new] = [(); 5].map(|()| b.create_block());
+    let cold @ [other, absent, done, new] = [(); 4].map(|()| b.create_block());
     for block in cold {
         b.set_cold_block(block);
     }
 
     b.append_block_params_for_function_params(entry);
-    let [filter, sum, bytes, literal, columns, slots, mask, start] = b.block_params(entry)[..]
+    let [columns, bytes, literals, key_columns, slots, mask, start] = b.block_params(entry)[..]
     else {
-        unreachable!("the signature has eight parameters")
+        unreachable!("the signature has seven parameters")
     };
 
     b.switch_to_block(entry);
-    let zero = b.ins().iconst(types::I64, 0);
-    let columns = layout.emit_columns(&mut b, columns);
+    // A slot is a group, its count and states, and then the key.
+    let group_words = row.group_words();
+    let code = RowCode::new(&mut b, row, columns, literals);
+    let key_columns = layout.emit_columns(&mut b, key_columns);
     // Made here, as they would otherwise be rebuilt on every row.
     let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);
     let mix_factors = MIX.map(|(shift, factor)| (shift, constant(factor)));
@@ -163,14 +162,8 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, layout: &Lay
     b.ins().brif(more, body, &[], done, &[]);
 
     b.switch_to_block(body);
-    let [value, summand] = [filter, sum].map(|column| {
-        let address = b.ins().iadd(column, at);
-        b.ins().load(types::I64, memory, address, 0)
-    });
-    let words = layout.emit(&mut b, &columns, at);
-    let passes = b.ins().icmp(jit::condition(op), value, literal);
-    let value = b.ins().select(passes, summand, zero);
-    let passes_i64 = b.ins().uextend(types::I64, passes);
+    let row = code.filter(&mut b, at);
+    let words = layout.emit(&mut b, &key_columns, at);
     // The same function as `hash::hash`, whose factor for the first word is 1.
     let mut hash = words[0];
     for (&word, &factor) in words[1..].iter().zip(&word_factors) {
@@ -189,17 +182,9 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, layout: &Lay
 
     b.switch_to_block(probe);
     let index = b.append_block_param(probe, pointer);
-    let first_word = match KEY + layout.width() {
-        3 => {
-            let twice = b.ins().ishl_imm_u(index, 1);
-            b.ins().iadd(index, twice)
-        }
-        words if words.is_power_of_two() => b.ins().ishl_imm_u(index, i64::from(words.ilog2())),
-        words => b.ins().imul_imm_s(index, words as i64),
-    };
-    let slot_at = b.ins().ishl_imm_u(first_word, 3);
-    let slot = b.ins().iadd(slots, slot_at);
-    let differences = (KEY..).zip(&words).map(|(offset, &word)| {
+    let offset = emit_word_offset(&mut b, index, group_words + layout.width());
+    let slot = b.ins().iadd(slots, offset);
+    let differences = (group_words..).zip(&words).map(|(offset, &word)| {
         let offset = (offset * size_of::<i64>()) as i32;
         let slot_word = b.ins().load(types::I64, memory, slot, offset);
         b.ins().bxor(slot_word, word)
@@ -209,32 +194,26 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, layout: &Lay
     b.ins().brif(differs.expect("a key has at least one word"), other, &[], add, &[]);
 
     b.switch_to_block(add);
-    let total = b.ins().load(types::I64, memory, slot, sum_offset);
-    let (total, overflowed) = b.ins().sadd_overflow(total, value);
-    b.ins().store(memory, total, slot, sum_offset);
-    let passed = b.ins().load(types::I64, memory, slot, passed_offset);
-    let passed = b.ins().bor(passed, passes_i64);
-    b.ins().store(memory, passed, slot, passed_offset);
-    b.ins().brif(overflowed, overflow, &[], head, &[at.into()]);
+    let group = emit_load_words(&mut b, slot, group_words);
+    let (group, overflowed) = code.update(&mut b, &row, &group);
+    emit_store_words(&mut b, slot, &group);
+    emit_next_or_overflow(&mut b, overflowed, head, &[at.into()]);
 
     b.switch_to_block(other);
-    let taken = b.ins().load(types::I64, memory, slot, passed_offset);
+    let count_at = (COUNT * size_of::<i64>()) as i32;
+    let taken = b.ins().load(types::I64, memory, slot, count_at);
     let next = b.ins().iadd_imm_s(index, 1);
     let next = b.ins().band(next, mask);
     b.ins().brif(taken, probe, &[next.into()], absent, &[]);
 
     b.switch_to_block(absent);
-    b.ins().brif(passes, new, &[], head, &[at.into()]);
+    b.ins().brif(row.passes, new, &[], head, &[at.into()]);
 
     b.switch_to_block(new);
     b.ins().return_(&[at]);
 
     b.switch_to_block(done);
     b.ins().return_(&[bytes]);
-
-    b.switch_to_block(overflow);
-    let status = b.ins().iconst(pointer, OVERFLOW as i64);
-    b.ins().return_(&[status]);
 
     b.seal_all_blocks();
     b.finalize(target);

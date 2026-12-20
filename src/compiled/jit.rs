@@ -6,9 +6,8 @@ use cranelift::codegen::Context;
 use cranelift::codegen::isa::TargetFrontendConfig;
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{Module, ModuleError, default_libcall_names};
-use cranelift::prelude::IntCC;
 
-use crate::{CmpOp, Error};
+use crate::Error;
 
 /// The machine code of one function. `emit` sets the signature and the body.
 pub fn compile(
@@ -20,7 +19,12 @@ pub fn compile(
 fn generate(
     emit: impl FnOnce(&mut Context, TargetFrontendConfig),
 ) -> Result<(*const u8, CodeMemory), Box<ModuleError>> {
-    let module = JITModule::new(JITBuilder::new(default_libcall_names())?);
+    // Cranelift's check of the intermediate code finds mistakes in the generators, and
+    // takes about a quarter of the time to compile. So only debug builds, and with them the
+    // tests, have it.
+    let verify = if cfg!(debug_assertions) { "true" } else { "false" };
+    let builder = JITBuilder::with_flags(&[("enable_verifier", verify)], default_libcall_names())?;
+    let module = JITModule::new(builder);
     let mut code = CodeMemory(ManuallyDrop::new(module));
     let module = &mut *code.0;
 
@@ -43,16 +47,5 @@ impl Drop for CodeMemory {
         // function pointer is in the struct that owns this and is being dropped.
         // Running the code borrows that struct, so the code is not executing.
         unsafe { ManuallyDrop::take(&mut self.0).free_memory() }
-    }
-}
-
-pub fn condition(op: CmpOp) -> IntCC {
-    match op {
-        CmpOp::Eq => IntCC::Equal,
-        CmpOp::Ne => IntCC::NotEqual,
-        CmpOp::Lt => IntCC::SignedLessThan,
-        CmpOp::Le => IntCC::SignedLessThanOrEqual,
-        CmpOp::Gt => IntCC::SignedGreaterThan,
-        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
     }
 }

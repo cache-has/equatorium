@@ -40,32 +40,66 @@ impl Case {
 
     /// The same, grouped by two to four string columns, sometimes one of them twice.
     pub fn sum_by_strings(seed: u64) -> Self {
-        Self::sum(seed, |rng, rows| {
-            let mut columns: Vec<_> =
-                (0..2 + rng.below(3)).map(|_| str_column(rng, rows)).collect();
-            // Unless all are in order, the group changes often.
-            if rng.below(4) == 0 {
-                columns.iter_mut().for_each(sort);
-            }
-            columns
-        })
+        Self::sum(seed, string_keys)
     }
 
     /// The same, grouped by one to three `i64` columns and up to two string columns, in
     /// any order, and sometimes by one of them twice.
     pub fn sum_by_mixed(seed: u64) -> Self {
-        Self::sum(seed, |rng, rows| {
-            let mut columns: Vec<_> =
-                (0..1 + rng.below(3)).map(|_| i64_column(rng, rows)).collect();
-            for _ in 0..rng.below(3) {
-                columns.insert(rng.below(columns.len() + 1), str_column(rng, rows));
-            }
-            // Unless all are in order, the group changes often.
-            if rng.below(4) == 0 {
-                columns.iter_mut().for_each(sort);
-            }
-            columns
-        })
+        Self::sum(seed, mixed_keys)
+    }
+
+    /// One `i64` comparison and one to five counts, sums, minima and maxima of `i64`
+    /// columns, with any of the group-bys above or none.
+    pub fn several_aggregates(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let rows = row_count(&mut rng);
+        let mut columns: Vec<_> = (0..2 + rng.below(3))
+            .map(|i| (format!("value{i}"), i64_column(&mut rng, rows)))
+            .collect();
+        let mut query = Query::new().filter(comparison(&mut rng, &columns[..1]));
+        for _ in 0..1 + rng.below(5) {
+            let (name, column) = &columns[rng.below(columns.len())];
+            let aggregate = integer_aggregate(&mut rng, name, column);
+            query = query.aggregate(aggregate);
+        }
+        let keys = match rng.below(4) {
+            0 => vec![],
+            1 => vec![str_column(&mut rng, rows)],
+            2 => string_keys(&mut rng, rows),
+            _ => mixed_keys(&mut rng, rows),
+        };
+        for (i, key) in keys.into_iter().enumerate() {
+            let name = format!("key{i}");
+            query = query.group_by(&name);
+            columns.push((name, key));
+        }
+        let table = Table::new(columns).expect("columns have one length and distinct names");
+        Self { table, query }
+    }
+
+    /// Any filter over columns of all types or none, with any group-by, and one to five
+    /// counts, sums, minima and maxima of `i64` columns.
+    pub fn any_filter(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let columns = columns(&mut rng);
+        let mut query = Query::new();
+        if rng.below(8) > 0 {
+            let depth = rng.below(4);
+            query = query.filter(pred(&mut rng, &columns, depth));
+        }
+        let keys: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::F64(_))).collect();
+        for _ in 0..rng.below(4) {
+            query = query.group_by(&rng.pick(&keys).0);
+        }
+        let integers: Vec<_> =
+            columns.iter().filter(|(_, c)| matches!(c, Column::I64(_))).collect();
+        for _ in 0..1 + rng.below(5) {
+            let (name, column) = *rng.pick(&integers);
+            query = query.aggregate(integer_aggregate(&mut rng, name, column));
+        }
+        let table = Table::new(columns).expect("columns have one length and distinct names");
+        Self { table, query }
     }
 
     fn sum(seed: u64, keys: fn(&mut Rng, usize) -> Vec<Column>) -> Self {
@@ -100,6 +134,36 @@ impl Case {
         let table = Table::new(columns).expect("columns have one length and distinct names");
         Self { table, query }
     }
+}
+
+fn integer_aggregate(rng: &mut Rng, name: &str, column: &Column) -> Aggregate {
+    match rng.below(4) {
+        0 => Aggregate::Count,
+        1 if is_summable(column) => Aggregate::Sum(name.to_owned()),
+        2 => Aggregate::Min(name.to_owned()),
+        _ => Aggregate::Max(name.to_owned()),
+    }
+}
+
+fn string_keys(rng: &mut Rng, rows: usize) -> Vec<Column> {
+    let columns = (0..2 + rng.below(3)).map(|_| str_column(rng, rows)).collect();
+    sometimes_sorted(rng, columns)
+}
+
+fn mixed_keys(rng: &mut Rng, rows: usize) -> Vec<Column> {
+    let mut columns: Vec<_> = (0..1 + rng.below(3)).map(|_| i64_column(rng, rows)).collect();
+    for _ in 0..rng.below(3) {
+        columns.insert(rng.below(columns.len() + 1), str_column(rng, rows));
+    }
+    sometimes_sorted(rng, columns)
+}
+
+/// Unless all key columns are in order, the group changes often.
+fn sometimes_sorted(rng: &mut Rng, mut columns: Vec<Column>) -> Vec<Column> {
+    if rng.below(4) == 0 {
+        columns.iter_mut().for_each(sort);
+    }
+    columns
 }
 
 /// SplitMix64 (Steele, Lea, Flood: "Fast Splittable Pseudorandom Number

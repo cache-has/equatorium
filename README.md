@@ -18,16 +18,17 @@ row positions, each selected row gets a group number, then each aggregate loops
 over the selected values. Group numbers come from an array when the group-by
 columns are dictionary-encoded and have few possible combinations, and from a
 hash table otherwise. `Compiled` generates machine code for each query with
-Cranelift: one loop over the rows, with the comparison and its literal built into
-the instructions. The loop does not branch on the filter: a row that fails adds 0.
-So far it covers a single `i64` comparison as the filter and one `i64` sum, either
-ungrouped or grouped by any number of string and `i64` columns. The dictionary codes
-of all string columns are read as the digits of one number, whose bases are the
-dictionary sizes. Each `i64` column adds a number of its own to the key.
+Cranelift: one loop over the rows, with the comparisons and the aggregates built into
+the instructions. The loop does not branch on the filter: it evaluates every comparison
+on every row and joins the results, and a row that fails changes nothing. It covers any
+filter and group-by, with counts and the sums, minima and maxima of `i64` columns.
+Without a group-by the results stay in registers. With one, the dictionary codes of all
+string columns are read as the digits of one number, whose bases are the dictionary
+sizes, and each `i64` column adds a number of its own to the key.
 
-- Strings with at most 4096 possible combinations index an array of sums. There are
-  two loops. One updates the array on every row. The other keeps the current group's
-  sum in registers until the group changes, and is used when a sample of the rows
+- Strings with at most 4096 possible combinations index an array of groups. There are
+  two loops. One updates the array on every row. The other keeps the current group
+  in registers until it changes, and is used when a sample of the rows
   shows at most a fifth of neighbours in different groups, as in a sorted column.
 - Any other key has its groups in a hash table.
   There are again two loops. One looks up every row's group in generated code
@@ -40,9 +41,9 @@ Anything else returns `Error::Unsupported`.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
-backend that ran. The engine keeps generated code, which depends on the comparison,
-the kinds of the group-by columns and the loop, but not on the table, the literal or
-the strings. `Auto` interprets until the runs of a query have scanned 100,000 rows.
+backend that ran. The engine keeps generated code, which depends on the shape of the
+filter, the aggregates, the kinds of the group-by columns and the loop, but not on the
+table, the literals or the strings. `Auto` interprets until the runs of a query have scanned 100,000 rows.
 Then it compiles if enough of the sampled rows pass the filter: 5% without a group-by,
 12% with groups in an array and over 25% with a hash table, where the table must also
 be large for its number of groups. These limits were fitted to timings of both backends.

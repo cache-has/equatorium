@@ -61,7 +61,7 @@ fn auto_learns_the_number_of_groups_from_its_first_run() {
 #[test]
 fn only_auto_runs_a_plan_that_cannot_be_compiled() {
     let (table, _) = sum(200_000, 50, None);
-    let plan = bind(&table, &Query::new().aggregate(Aggregate::Count)).unwrap();
+    let plan = bind(&table, &Query::new().aggregate(Aggregate::Avg("x".into()))).unwrap();
     let engine = Engine::new().unwrap();
     assert_eq!(engine.execute(&table, &plan, Mode::Auto).unwrap().backend, "vectorised");
     let compiled = engine.execute(&table, &plan, Mode::Compile);

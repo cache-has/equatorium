@@ -1,30 +1,36 @@
 //! The compiled backend: each query becomes one machine-code loop, with the
-//! comparison and the columns of the key fixed in the instructions (Neumann: "Efficiently
-//! Compiling Efficient Query Plans for Modern Hardware", VLDB 2011). An ungrouped
-//! sum stays in a register from row to row; grouped sums are in an array that the
-//! dictionary codes index, or in a hash table if the key has an integer or there are too
-//! many possible combinations of strings. Where neighbouring rows mostly share a group,
-//! another loop keeps the current group's sum in a register too.
+//! comparison, the aggregates and the columns of the key fixed in the instructions
+//! (Neumann: "Efficiently Compiling Efficient Query Plans for Modern Hardware", VLDB
+//! 2011). Without a group-by the results stay in registers from row to row. The groups
+//! are in an array that the dictionary codes index, or in a hash table if the key has an
+//! integer or there are too many possible combinations of strings. Where neighbouring
+//! rows mostly share a group, another loop keeps the current group in registers too.
 //!
-//! It covers one shape so far: a single `i64` comparison as the filter, one
-//! `i64` sum, and any number of string and `i64` columns as group-by.
+//! It covers any filter and group-by, with counts and the sums, minima and maxima of
+//! `i64` columns.
 
+mod aggregates;
 mod codegen;
+mod columns;
+mod filter;
 mod groups;
 mod jit;
 mod key;
 mod probing;
+mod row;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
-use crate::{
-    Backend, BoundAgg, BoundPred, CmpOp, Column, Error, NumType, Plan, ResultSet, Table, Value,
-};
-use codegen::{FilteredSum, Grouping};
+use crate::{Backend, Error, Plan, ResultSet, Table};
+use codegen::{Grouping, RegisterLoop};
+use filter::passes;
+use groups::COUNT;
 use key::{Key, Layout};
-use probing::ProbingSum;
+use probing::ProbingLoop;
+use row::Row;
+pub use row::RowShape;
 
 /// The most array entries a query may use, as each query fills them all. A starting
 /// point, not tuned: the number up to which `Vectorised` uses an array.
@@ -48,49 +54,33 @@ impl Backend for Compiled {
     }
 }
 
-/// Generated code, kept for later plans that need the same. It is never dropped: there
-/// are only as many entries as operators, loops and key layouts in use.
+/// Generated code, kept for later plans that need the same.
 #[derive(Default)]
 pub struct Codes {
-    filtered: HashMap<(CmpOp, Grouping, Option<Layout>), FilteredSum>,
-    probing: HashMap<(CmpOp, Layout), ProbingSum>,
+    in_registers: HashMap<(Grouping, Option<Layout>, RowShape), RegisterLoop>,
+    probing: HashMap<(Layout, RowShape), ProbingLoop>,
 }
 
-/// The plans this backend covers: one `i64` sum over the rows that pass one comparison.
-struct Sum {
-    filter: usize,
-    op: CmpOp,
-    literal: i64,
-    summed: usize,
-}
-
-impl Sum {
-    fn of(plan: &Plan) -> Result<Self, Error> {
-        let Some(BoundPred::CmpI64 { col: filter, op, value: literal }) = plan.filter else {
-            return Err(unsupported("the filter must be a single i64 comparison"));
-        };
-        let [BoundAgg::Sum(summed, NumType::I64)] = plan.aggs[..] else {
-            return Err(unsupported("the only aggregate must be one i64 sum"));
-        };
-        Ok(Self { filter, op, literal, summed })
-    }
-}
+/// When there is code for this many shapes, all of it is dropped. Few programs have so
+/// many kinds of query, and one that has should not collect code for ever.
+const MAX_CODES: usize = 256;
 
 impl Codes {
     /// Compiles only what is not there yet.
     pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        let Sum { filter, op, literal, summed } = Sum::of(plan)?;
+        let row = supported(plan)?;
+        let group_words = row.shape.group_words();
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
-        let layout = key.as_ref().map(Key::layout);
-        let (filter, sum) = (i64s(table, filter), i64s(table, summed));
-        // The key and the sum of each group with a row that passed, or `None` if a sum
-        // overflowed.
-        let (mut numbers, mut sums) = (vec![], vec![]);
+        // The key columns, and the count and states, of each group with a row that
+        // passed.
+        let (mut keys, mut groups) = (vec![], vec![]);
         let finished = match &key {
             None => {
-                let code = self.filtered(op, Grouping::None, layout)?;
-                code.run(filter, literal, sum, None).map(|groups| {
-                    sums.extend(groups.iter().filter(|g| g.passed != 0).map(|g| g.sum));
+                let code = self.in_registers(Grouping::None, None, &row.shape)?;
+                code.run(table, &row, None).map(|group| {
+                    if group[COUNT] != 0 {
+                        groups = group;
+                    }
                 })
             }
             Some(key) if indexes_array(key) => {
@@ -99,59 +89,89 @@ impl Codes {
                 } else {
                     Grouping::InMemory
                 };
-                let code = self.filtered(op, grouping, layout)?;
-                code.run(filter, literal, sum, Some(key)).map(|groups| {
-                    for (number, group) in (0..).zip(&groups).filter(|(_, g)| g.passed != 0) {
-                        key.push_columns(&[number], &mut numbers);
-                        sums.push(group.sum);
+                let code = self.in_registers(grouping, Some(key.layout()), &row.shape)?;
+                code.run(table, &row, Some(key)).map(|entries| {
+                    keys.reserve(entries.len() / group_words * plan.keys.len());
+                    groups.reserve(entries.len());
+                    let entries = (0..).zip(entries.chunks_exact(group_words));
+                    for (number, group) in entries.filter(|(_, group)| group[COUNT] != 0) {
+                        key.push_columns(&[number], &mut keys);
+                        groups.extend_from_slice(group);
                     }
                 })
             }
             Some(key) => {
-                let groups = if seldom_switches(filter, op, literal, key) {
-                    let code = self.filtered(op, Grouping::HashTable, layout)?;
-                    code.run_hashed(filter, literal, sum, key)
+                let found = if seldom_switches(table, plan, key) {
+                    let layout = Some(key.layout());
+                    let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
+                    code.run_hashed(table, &row, key)
                 } else {
-                    self.probing(op, key.layout())?.run(filter, literal, sum, key)
+                    self.probing(key.layout(), &row.shape)?.run(table, &row, key)
                 };
-                groups.map(|groups| {
-                    for (words, sum) in groups.passed() {
-                        key.push_columns(words, &mut numbers);
-                        sums.push(sum);
+                found.map(|found| {
+                    for (group, words) in found.passed() {
+                        key.push_columns(words, &mut keys);
+                        groups.extend_from_slice(group);
                     }
                 })
             }
         };
-        finished.ok_or_else(|| Error::Overflow(format!("sum({})", table.name(summed))))?;
-        Ok(ResultSet::from_groups(table, plan, sums.len(), &numbers, |group, row| {
-            row.push(Value::I64(sums[group]));
+        finished.map_err(|state| {
+            Error::Overflow(format!("sum({})", table.name(row.column_of(state))))
+        })?;
+        let count = groups.len() / group_words;
+        Ok(ResultSet::from_groups(table, plan, count, &keys, |group, result| {
+            result.extend(row.results(&groups[group * group_words..][..group_words]));
         }))
     }
 
-    fn filtered(
+    fn in_registers(
         &mut self,
-        op: CmpOp,
         grouping: Grouping,
         layout: Option<Layout>,
-    ) -> Result<&FilteredSum, Error> {
-        Ok(match self.filtered.entry((op, grouping, layout)) {
+        row: &RowShape,
+    ) -> Result<&RegisterLoop, Error> {
+        let shape = (grouping, layout, row.clone());
+        if !self.in_registers.contains_key(&shape) {
+            self.make_room();
+        }
+        Ok(match self.in_registers.entry(shape) {
             Entry::Occupied(code) => code.into_mut(),
             Entry::Vacant(place) => {
-                let code = FilteredSum::compile(op, grouping, place.key().2.clone())?;
-                place.insert(code)
+                let layout = place.key().1.clone();
+                place.insert(RegisterLoop::compile(grouping, layout, row.clone())?)
             }
         })
     }
 
-    fn probing(&mut self, op: CmpOp, layout: Layout) -> Result<&ProbingSum, Error> {
-        Ok(match self.probing.entry((op, layout)) {
+    fn probing(&mut self, layout: Layout, row: &RowShape) -> Result<&ProbingLoop, Error> {
+        let shape = (layout, row.clone());
+        if !self.probing.contains_key(&shape) {
+            self.make_room();
+        }
+        Ok(match self.probing.entry(shape) {
             Entry::Occupied(code) => code.into_mut(),
             Entry::Vacant(place) => {
-                let code = ProbingSum::compile(op, place.key().1.clone())?;
-                place.insert(code)
+                let layout = place.key().0.clone();
+                place.insert(ProbingLoop::compile(layout, row.clone())?)
             }
         })
     }
+
+    /// For one more.
+    fn make_room(&mut self) {
+        if self.in_registers.len() + self.probing.len() >= MAX_CODES {
+            *self = Self::default();
+        }
+    }
+}
+
+/// This backend covers any filter and group-by, with counts and the sums, minima and
+/// maxima of `i64` columns, at most 64 of the last three.
+pub fn supported(plan: &Plan) -> Result<Row, Error> {
+    Row::of(plan).ok_or_else(|| {
+        unsupported("an aggregate is an average or of a float column, or there are over 64")
+    })
 }
 
 /// Whether at most a fifth of neighbouring rows differ in group, judged from a
@@ -170,33 +190,24 @@ fn mostly_stays_in_group(key: &Key) -> bool {
     changes * 5 <= pairs
 }
 
-/// Whether `FilteredSum` would call the hash table for at most 12% of rows, judged from
+/// Whether `RegisterLoop` would call the hash table for at most 12% of rows, judged from
 /// a sample of 4160: those that pass with another key than the last one that passed.
 /// The two loops take equally long at 5 to 10% with 16 groups and at 11 to 17% with
-/// 4096. With a million `FilteredSum` is as fast or faster whatever the share, which
+/// 4096. With a million `RegisterLoop` is as fast or faster whatever the share, which
 /// this does not see.
-fn seldom_switches(filter: &[i64], op: CmpOp, literal: i64, key: &Key) -> bool {
+fn seldom_switches(table: &Table, plan: &Plan, key: &Key) -> bool {
     let (mut rows, mut switches) = (0, 0);
-    for mut stretch in stretches(filter.len()) {
+    for mut stretch in stretches(table.rows()) {
         rows += stretch.len();
         let Some(mut current) = stretch.next() else { continue };
-        for row in stretch.filter(|&row| passes(op, filter[row], literal)) {
-            switches += usize::from(key.at(row).ne(key.at(current)));
-            current = row;
+        for row in stretch {
+            if key.at(row).ne(key.at(current)) && passes(table, plan.filter.as_ref(), row) {
+                switches += 1;
+                current = row;
+            }
         }
     }
     switches * 100 <= rows * 12
-}
-
-fn passes(op: CmpOp, value: i64, literal: i64) -> bool {
-    match op {
-        CmpOp::Eq => value == literal,
-        CmpOp::Ne => value != literal,
-        CmpOp::Lt => value < literal,
-        CmpOp::Le => value <= literal,
-        CmpOp::Gt => value > literal,
-        CmpOp::Ge => value >= literal,
-    }
 }
 
 /// Whether the generated loop is likely to beat `Vectorised` once it has been compiled.
@@ -206,9 +217,11 @@ fn passes(op: CmpOp, value: i64, literal: i64) -> bool {
 /// so a certain share must pass. The numbers were fitted to timings of both backends on
 /// about a thousand queries, `benches/grid.rs` among them.
 pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> bool {
-    let Ok(Sum { filter, op, literal, .. }) = Sum::of(plan) else { return false };
+    if supported(plan).is_err() {
+        return false;
+    }
     let rows = table.rows();
-    let passing = || passing_share(i64s(table, filter), op, literal);
+    let passing = || passing_share(table, plan);
     if plan.keys.is_empty() {
         passing() >= 0.05
     } else if indexes_array(&Key::new(table, &plan.keys)) {
@@ -224,11 +237,11 @@ pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> 
 }
 
 /// Of a sample of the rows.
-fn passing_share(filter: &[i64], op: CmpOp, literal: i64) -> f64 {
+fn passing_share(table: &Table, plan: &Plan) -> f64 {
     let (mut rows, mut passing) = (0, 0);
-    for stretch in stretches(filter.len()) {
+    for stretch in stretches(table.rows()) {
         rows += stretch.len();
-        passing += stretch.filter(|&row| passes(op, filter[row], literal)).count();
+        passing += stretch.filter(|&row| passes(table, plan.filter.as_ref(), row)).count();
     }
     passing as f64 / rows as f64
 }
@@ -249,11 +262,4 @@ fn stretches(rows: usize) -> impl Iterator<Item = Range<usize>> {
 
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("compiled backend: {what}"))
-}
-
-fn i64s(table: &Table, col: usize) -> &[i64] {
-    match table.column(col) {
-        Column::I64(v) => v,
-        _ => unreachable!("bind checked this column is I64"),
-    }
 }

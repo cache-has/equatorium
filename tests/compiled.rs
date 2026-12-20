@@ -292,6 +292,173 @@ fn a_key_of_zeros_is_a_key() {
     assert_eq!(sum_by_integers(&rows), Err(Error::Overflow("sum(x)".into())));
 }
 
+/// Aggregates over rows of a key and two values, `x` and `y`, where `x` is not 5. The key
+/// is taken as an integer and as a string, for the hash table and the array. Both run
+/// once as they are and once with many rows that fail the filter after them. If the rows
+/// as they are change key at least every few rows, that takes all four loops.
+fn aggregates(
+    rows: &[(i64, i64, i64)],
+    aggregates: &[Aggregate],
+) -> Result<Vec<Vec<Value>>, Error> {
+    let run = |rows: &[(i64, i64, i64)], key: &str| {
+        let keys = rows.iter().map(|row| row.0);
+        let table = Table::new(vec![
+            ("integer", Column::I64(keys.clone().collect())),
+            ("string", Column::Dict(DictColumn::from_strs(keys.map(|k| format!("{k:04}"))))),
+            ("x", Column::I64(rows.iter().map(|row| row.1).collect())),
+            ("y", Column::I64(rows.iter().map(|row| row.2).collect())),
+        ])
+        .unwrap();
+        let filter = Pred::cmp("x", CmpOp::Ne, Literal::I64(5));
+        let query = aggregates
+            .iter()
+            .cloned()
+            .fold(Query::new().filter(filter).group_by(key), Query::aggregate);
+        let mut result = Compiled.execute(&table, &bind(&table, &query).unwrap())?.rows;
+        for row in &mut result {
+            if let Value::Str(key) = &row[0] {
+                row[0] = Value::I64(key.parse().unwrap());
+            }
+        }
+        Ok(result)
+    };
+    let failing = vec![(rows[rows.len() - 1].0, 5, 0); 20 * rows.len()];
+    let result = run(rows, "integer");
+    for key in ["integer", "string"] {
+        assert_eq!(run(rows, key), result);
+        assert_eq!(run(&[rows, &failing].concat(), key), result);
+    }
+    result
+}
+
+fn sum(column: &str) -> Aggregate {
+    Aggregate::Sum(column.into())
+}
+
+fn integers(rows: &[&[i64]]) -> Result<Vec<Vec<Value>>, Error> {
+    Ok(rows.iter().map(|row| row.iter().copied().map(Value::I64).collect()).collect())
+}
+
+#[test]
+fn a_group_that_comes_back_continues_its_count_and_states() {
+    let rows = [(1, 7, 3), (2, 8, 4), (1, 2, 9), (2, 5, 99), (1, 4, 1), (2, 6, 4)];
+    let found = aggregates(
+        &rows,
+        &[
+            Aggregate::Count,
+            sum("x"),
+            Aggregate::Min("x".into()),
+            Aggregate::Max("y".into()),
+            Aggregate::Count,
+        ],
+    );
+    assert_eq!(found, integers(&[&[1, 3, 13, 2, 9, 3], &[2, 2, 14, 6, 4, 2]]));
+}
+
+#[test]
+fn extreme_values_are_not_taken_for_missing_ones() {
+    for x in [i64::MIN, i64::MAX, 0, -1] {
+        let rows = [(1, x, 0), (2, 7, 0), (1, x, 0), (2, 7, 0)];
+        let both = [Aggregate::Min("x".into()), Aggregate::Max("x".into())];
+        assert_eq!(aggregates(&rows, &both), integers(&[&[1, x, x], &[2, 7, 7]]));
+    }
+}
+
+#[test]
+fn an_overflow_names_the_first_sum_that_overflowed() {
+    let overflow = |column: &str| Err(Error::Overflow(format!("sum({column})")));
+    let max = i64::MAX;
+    let sums = [sum("x"), Aggregate::Count, sum("y")];
+    // Between rows of another group.
+    let of = |rows: &[(i64, i64)]| {
+        let rows: Vec<_> = rows.iter().flat_map(|&(x, y)| [(1, x, y), (2, 1, 1)]).collect();
+        aggregates(&rows, &sums)
+    };
+    assert_eq!(of(&[(max, 1), (1, 1)]), overflow("x"));
+    assert_eq!(of(&[(1, max), (1, 1)]), overflow("y"));
+    // In one row, the first of the query; in two, that of the earlier row.
+    assert_eq!(of(&[(max, max), (1, 1)]), overflow("x"));
+    assert_eq!(of(&[(max - 1, max), (1, 1), (1, 1)]), overflow("y"));
+    assert_eq!(of(&[(max, max)]), integers(&[&[1, max, 1, max], &[2, 1, 1, 1]]));
+}
+
+/// As many as there are bits to tell which overflowed.
+#[test]
+fn there_may_be_64_different_sums_minima_and_maxima() {
+    let sum_of = |count: usize| {
+        let name = |i: usize| format!("x{i:02}");
+        // Only the last column overflows, and only in the second group.
+        let column =
+            |i| Column::I64(if i + 1 == count { vec![1, i64::MAX, 1, 1] } else { vec![1; 4] });
+        let mut columns: Vec<_> = (0..count).map(|i| (name(i), column(i))).collect();
+        columns.push(("key".into(), Column::I64(vec![1, 2, 1, 2])));
+        let table = Table::new(columns).unwrap();
+        let query =
+            (0..count).fold(Query::new().group_by("key"), |q, i| q.aggregate(sum(&name(i))));
+        Compiled.execute(&table, &bind(&table, &query).unwrap())
+    };
+    assert_eq!(sum_of(2), Err(Error::Overflow("sum(x01)".into())));
+    assert_eq!(sum_of(64), Err(Error::Overflow("sum(x63)".into())));
+    assert!(matches!(sum_of(65), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn a_query_without_aggregates_lists_its_groups() {
+    let rows = [(3, 1, 0), (2, 5, 0), (1, 0, 0), (3, 2, 0)];
+    assert_eq!(aggregates(&rows, &[]), integers(&[&[1], &[3]]));
+}
+
+/// Which of the rows 0, 1, 2 and so on pass, as the sum of their powers of two.
+fn passing(column: Column, filter: Pred) -> i64 {
+    let powers = (0..column.len()).map(|row| 1 << row).collect();
+    let table = Table::new(vec![("c", column), ("power", Column::I64(powers))]).unwrap();
+    let query = Query::new().filter(filter).aggregate(Aggregate::Sum("power".into()));
+    let result = Compiled.execute(&table, &bind(&table, &query).unwrap()).unwrap();
+    match result.rows.first().map(|row| &row[..]) {
+        None => 0,
+        Some([Value::I64(sum)]) => *sum,
+        Some(row) => panic!("not one i64 sum: {row:?}"),
+    }
+}
+
+#[test]
+fn only_not_equal_holds_for_a_nan() {
+    let nan = f64::NAN;
+    let column = || Column::F64(vec![1.0, nan, f64::INFINITY, -0.0, f64::NEG_INFINITY]);
+    let compare = |op, literal| Pred::cmp("c", op, Literal::F64(literal));
+    // Row 0 is the last digit.
+    assert_eq!(passing(column(), compare(CmpOp::Eq, 1.0)), 0b00001);
+    assert_eq!(passing(column(), compare(CmpOp::Ne, 1.0)), 0b11110);
+    assert_eq!(passing(column(), compare(CmpOp::Lt, 1.0)), 0b11000);
+    assert_eq!(passing(column(), compare(CmpOp::Ge, 1.0)), 0b00101);
+    assert_eq!(passing(column(), compare(CmpOp::Eq, 0.0)), 0b01000);
+    assert_eq!(passing(column(), compare(CmpOp::Ne, nan)), 0b11111);
+    assert_eq!(passing(column(), compare(CmpOp::Le, nan)), 0);
+    // So `not` is more than the opposite operator.
+    assert_eq!(passing(column(), Pred::Not(Box::new(compare(CmpOp::Lt, 1.0)))), 0b00111);
+}
+
+#[test]
+fn a_string_outside_the_dictionary_equals_none() {
+    let column = || Column::Dict(DictColumn::from_strs(["b", "a", "c"]));
+    let compare = |op, literal: &str| Pred::cmp("c", op, Literal::Str(literal.into()));
+    assert_eq!(passing(column(), compare(CmpOp::Eq, "a")), 0b010);
+    assert_eq!(passing(column(), compare(CmpOp::Ne, "a")), 0b101);
+    assert_eq!(passing(column(), compare(CmpOp::Eq, "d")), 0);
+    assert_eq!(passing(column(), compare(CmpOp::Ne, "d")), 0b111);
+    assert_eq!(passing(column(), Pred::Not(Box::new(compare(CmpOp::Eq, "d")))), 0b111);
+}
+
+/// More literals than there are registers.
+#[test]
+fn a_filter_may_have_many_comparisons() {
+    let is = |value| Pred::cmp("c", CmpOp::Eq, Literal::I64(value));
+    let either = |a, b| Pred::Or(Box::new(a), Box::new(b));
+    let multiple_of_3 = (1..20).map(|i| is(3 * i)).fold(is(0), either);
+    let expected = (0..60).step_by(3).map(|row| 1 << row).sum();
+    assert_eq!(passing(Column::I64((0..60).collect()), multiple_of_3), expected);
+}
+
 #[test]
 fn a_plan_outside_the_shape_is_unsupported() {
     let table = Table::new(vec![
@@ -300,23 +467,12 @@ fn a_plan_outside_the_shape_is_unsupported() {
         ("s", Column::Dict(DictColumn::from_strs(["a"]))),
     ])
     .unwrap();
-    let sum = || Aggregate::Sum("i".into());
-    let i_is_1 = || Pred::cmp("i", CmpOp::Eq, Literal::I64(1));
-    let filtered = || Query::new().filter(i_is_1());
+    let sum = Aggregate::Sum("i".into());
     let queries = [
-        Query::new().aggregate(sum()),
-        Query::new().filter(Pred::cmp("f", CmpOp::Eq, Literal::F64(1.0))).aggregate(sum()),
-        Query::new().filter(Pred::cmp("s", CmpOp::Eq, Literal::Str("a".into()))).aggregate(sum()),
-        Query::new().filter(Pred::Not(Box::new(i_is_1()))).aggregate(sum()),
-        filtered().filter(i_is_1()).aggregate(sum()),
-        filtered().group_by("s"),
-        filtered().group_by("s").aggregate(sum()).aggregate(sum()),
-        Query::new().group_by("s").aggregate(sum()),
-        filtered(),
-        filtered().aggregate(sum()).aggregate(sum()),
-        filtered().aggregate(Aggregate::Count),
-        filtered().aggregate(Aggregate::Min("i".into())),
-        filtered().aggregate(Aggregate::Sum("f".into())),
+        Query::new().aggregate(Aggregate::Sum("f".into())),
+        Query::new().aggregate(Aggregate::Min("f".into())),
+        Query::new().aggregate(Aggregate::Avg("i".into())),
+        Query::new().group_by("s").aggregate(sum).aggregate(Aggregate::Max("f".into())),
     ];
     for query in queries {
         let plan = bind(&table, &query).unwrap();

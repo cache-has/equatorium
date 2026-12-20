@@ -3,12 +3,16 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::compiled::{Codes, beats_interpreting};
-use crate::{Backend, BoundPred, Compiled, Error, Plan, ResultSet, Table, Vectorised};
+use crate::compiled::{Codes, RowShape, beats_interpreting, supported};
+use crate::{Backend, Compiled, Error, Plan, ResultSet, Table, Vectorised};
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
 /// about what it takes to earn back the compiling, by the grid in `benches/grid.rs`.
 const HOT_ROWS: usize = 100_000;
+
+/// When there are this many histories, all are dropped, so that they do not collect for
+/// ever. A query then starts again as if it were new.
+const MAX_HISTORIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -50,10 +54,13 @@ pub struct Engine {
     /// From the environment. Wins over the mode of every query.
     mode: Option<Mode>,
     codes: RefCell<Codes>,
-    /// By filter column and group-by columns. Queries that share these but not the
-    /// table share the entry too. That can only make a choice worse, not a result.
-    history: RefCell<HashMap<(usize, Vec<usize>), History>>,
+    /// Queries that differ in the table share the entry too. That can only make a choice
+    /// worse, not a result.
+    history: RefCell<HashMap<Query, History>>,
 }
+
+/// The filter and aggregates, the columns they read, and the group-by columns.
+type Query = (RowShape, Vec<usize>, Vec<usize>);
 
 /// Of the runs in which the engine chose.
 #[derive(Default)]
@@ -93,11 +100,12 @@ impl Engine {
     }
 
     fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        let Some(BoundPred::CmpI64 { col: filter, .. }) = plan.filter else {
-            return interpret(table, plan);
-        };
+        let Ok(row) = supported(plan) else { return interpret(table, plan) };
         let mut history = self.history.borrow_mut();
-        let history = history.entry((filter, plan.keys.clone())).or_default();
+        if history.len() >= MAX_HISTORIES {
+            history.clear();
+        }
+        let history = history.entry((row.shape, row.columns, plan.keys.clone())).or_default();
         history.scanned = history.scanned.saturating_add(table.rows());
         let hot = history.scanned >= HOT_ROWS;
         let execution = if hot && beats_interpreting(table, plan, history.groups) {

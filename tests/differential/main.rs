@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
     Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine, Error, Literal,
-    Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Vectorised, bind,
+    Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 use generate::Case;
 use harness::{Generator, assert_agrees, check};
@@ -86,6 +86,16 @@ fn compiled_agrees_with_reference_on_sums_by_mixed_columns() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_several_aggregates() {
+    assert_agrees(&Compiled, Case::several_aggregates, SEEDS);
+}
+
+#[test]
+fn compiled_agrees_with_reference_on_any_filter() {
+    assert_agrees(&Compiled, Case::any_filter, SEEDS);
+}
+
+#[test]
 fn compiled_agrees_with_reference_on_sums_by_integer() {
     assert_agrees(&Compiled, Case::sum_by_integer, SEEDS);
 }
@@ -95,9 +105,9 @@ fn compiled_agrees_with_reference_on_sums_by_integer() {
 #[test]
 fn an_engine_agrees_with_reference_in_every_mode() {
     let engine = Engine::new().unwrap();
-    let shapes: [Generator; 4] =
-        [Case::filtered_sum, Case::sum_by_integer, Case::sum_by_strings, Case::sum_by_mixed];
     let mut chosen = BTreeSet::new();
+    let shapes: [Generator; 4] =
+        [Case::any_filter, Case::sum_by_strings, Case::sum_by_mixed, Case::several_aggregates];
     for seed in SEEDS {
         for (shape, generate) in shapes.into_iter().enumerate() {
             // Each shape takes every fourth seed, to keep the test short.
@@ -107,7 +117,11 @@ fn an_engine_agrees_with_reference_in_every_mode() {
             let Case { table, query } = generate(seed);
             let plan = bind(&table, &query).unwrap();
             let expected = Reference.execute(&table, &plan).unwrap();
-            for mode in [Mode::Interpret, Mode::Compile, Mode::Auto] {
+            // Often enough for `Auto` to learn the number of groups and to find a query of
+            // a large table worth compiling. Of the others it would take too many runs.
+            let runs = if table.rows() >= 20_000 { 5 } else { 1 };
+            let auto = std::iter::repeat_n(Mode::Auto, runs);
+            for mode in [Mode::Interpret, Mode::Compile].into_iter().chain(auto) {
                 let found = engine.execute(&table, &plan, mode).unwrap();
                 assert!(
                     expected.approx_eq(&found.result, 1e-9),
@@ -579,4 +593,106 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
         }
     }
     assert_eq!(seen.len(), 44, "only generated: {seen:#?}");
+}
+
+#[test]
+fn generated_aggregates_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::several_aggregates(seed);
+        let plan = bind(&table, &query).unwrap();
+        let Some(BoundPred::CmpI64 { col: filter, .. }) = plan.filter else {
+            panic!("seed {seed}: not a single i64 comparison: {plan:?}")
+        };
+        let found = Reference.execute(&table, &plan).unwrap().rows;
+        let is_string = |col: &usize| matches!(table.column(*col), Column::Dict(_));
+        let possible: f64 = plan.keys.iter().fold(1.0, |n, &col| match table.column(col) {
+            Column::Dict(d) => n * d.values().len() as f64,
+            _ => n,
+        });
+        let groups = match &plan.keys[..] {
+            [] => "no group-by",
+            // `Compiled` has at most 4096 array entries.
+            keys if keys.iter().all(is_string) && possible <= 4096.0 => "array",
+            _ => "hash table",
+        };
+        let column = |agg: &BoundAgg| match *agg {
+            BoundAgg::Sum(col, _) | BoundAgg::Min(col, _) | BoundAgg::Max(col, _) => Some(col),
+            _ => None,
+        };
+        let columns: Vec<usize> = plan.aggs.iter().filter_map(column).collect();
+        let is_result = |extreme: i64, is_kind: fn(&BoundAgg) -> bool| {
+            let mut kinds = plan.aggs.iter().enumerate().filter(|(_, agg)| is_kind(agg));
+            kinds.any(|(i, _)| {
+                found.iter().any(|row| row[plan.keys.len() + i] == Value::I64(extreme))
+            })
+        };
+        let edges = [
+            ("count", plan.aggs.contains(&BoundAgg::Count)),
+            ("count alone", plan.aggs.iter().all(|agg| *agg == BoundAgg::Count)),
+            ("sum", plan.aggs.iter().any(|agg| matches!(agg, BoundAgg::Sum(..)))),
+            ("two sums", plan.aggs.iter().filter(|a| matches!(a, BoundAgg::Sum(..))).count() > 1),
+            ("five aggregates", plan.aggs.len() == 5),
+            ("one column twice", (1..columns.len()).any(|i| columns[..i].contains(&columns[i]))),
+            ("the filtered column", columns.contains(&filter)),
+            ("nothing passes", table.rows() > 0 && found.is_empty()),
+            // The neutral value, which must not look like a missing one.
+            ("minimum of MAX", is_result(i64::MAX, |agg| matches!(agg, BoundAgg::Min(..)))),
+            ("maximum of MIN", is_result(i64::MIN, |agg| matches!(agg, BoundAgg::Max(..)))),
+            ("minimum of MIN", is_result(i64::MIN, |agg| matches!(agg, BoundAgg::Min(..)))),
+            ("maximum of MAX", is_result(i64::MAX, |agg| matches!(agg, BoundAgg::Max(..)))),
+            ("over 1000 groups", found.len() > 1000),
+        ];
+        let hit = edges.iter().filter(|(_, hit)| *hit);
+        seen.extend(hit.map(|(name, _)| format!("{name}, {groups}")));
+    }
+    // Thirteen edges for each way to find a group, but without a group-by there is one.
+    assert_eq!(seen.len(), 38, "only generated: {seen:#?}");
+}
+
+#[test]
+fn generated_filters_cover_the_edges() {
+    fn leaves(pred: &BoundPred, depth: usize, seen: &mut BTreeSet<String>) {
+        let name = match pred {
+            BoundPred::CmpI64 { op, .. } => format!("i64 {op:?}"),
+            BoundPred::CmpF64 { op, .. } => format!("f64 {op:?}"),
+            BoundPred::CodeEq { code, negated, .. } => {
+                let presence = if code.is_some() { "present" } else { "absent" };
+                format!("{presence} string, negated: {negated}")
+            }
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                leaves(a, depth + 1, seen);
+                leaves(b, depth + 1, seen);
+                let join = if matches!(pred, BoundPred::And(..)) { "and" } else { "or" };
+                format!("{join} at depth {depth}")
+            }
+            BoundPred::Not(a) => {
+                leaves(a, depth + 1, seen);
+                format!("not at depth {depth}")
+            }
+        };
+        seen.insert(name);
+    }
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::any_filter(seed);
+        let plan = bind(&table, &query).unwrap();
+        match &plan.filter {
+            Some(filter) => leaves(filter, 0, &mut seen),
+            None => {
+                seen.insert("no filter".to_owned());
+                if plan.aggs.iter().all(|agg| *agg == BoundAgg::Count) {
+                    seen.insert("no column read".to_owned());
+                }
+            }
+        }
+        if let Some(BoundPred::CodeEq { col, .. }) = plan.filter
+            && plan.keys.contains(&col)
+        {
+            seen.insert("grouped by the filtered string".to_owned());
+        }
+    }
+    // Six operators of two types, four kinds of string comparison, three joins at three
+    // depths, and three more.
+    assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
 }
