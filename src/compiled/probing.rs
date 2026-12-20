@@ -1,5 +1,5 @@
 //! Generates and calls the other loop for groups in a hash table. Every row looks up its
-//! group in generated code and updates it in the table. Rust only adds new groups. Slow
+//! group in generated code and updates it in the table. Rust only makes the table larger. Slow
 //! when neighbouring rows share a group, as each then waits for the one before.
 
 use std::mem::transmute;
@@ -20,9 +20,10 @@ use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
 use crate::{Error, Table};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
-/// filter; group-by columns; slots; number of slots less one; byte offset of the row to
-/// start at. Returns the length once every row is done, or the offset of a row whose
-/// group must be added first, or that a sum overflowed, as
+/// filter; group-by columns; slots; number of slots less one; how many groups may still
+/// be added, which the loop counts down; byte offset of the row to start at. Returns the
+/// length once every row is done, or the offset of a row for whose group there is no room,
+/// or that a sum overflowed, as
 /// `emit_next_or_overflow` has it.
 type Entry = unsafe extern "C" fn(
     *const *const u8,
@@ -31,6 +32,7 @@ type Entry = unsafe extern "C" fn(
     *const ColumnArgument,
     *mut i64,
     usize,
+    *mut usize,
     usize,
 ) -> i64;
 
@@ -47,7 +49,7 @@ impl ProbingLoop {
     pub fn compile(layout: Layout, row: RowShape) -> Result<Self, Error> {
         let (address, code) = jit::compile(|ctx, target| emit(ctx, target, &layout, &row))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
-        // sets, which is `Entry`: seven pointer-sized parameters, an i64 as the result,
+        // sets, which is `Entry`: eight pointer-sized parameters, an i64 as the result,
         // and the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
         Ok(Self { entry, layout, row, _code: code })
@@ -68,9 +70,10 @@ impl ProbingLoop {
         let key_columns = key.column_arguments();
         let mut groups = HashGroups::new(key, self.row.group_words());
         let mut at = 0;
-        let mut added = None;
+        let mut returned = None;
         loop {
             let mask = groups.mask();
+            let mut room = groups.room();
             let slots = groups.words_mut().as_mut_ptr();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
             // from each column of 8-byte values, and half as many from each column of
@@ -80,20 +83,22 @@ impl ProbingLoop {
             // describes each column of a key with the layout of the code. The loop
             // starts at `at`, which is 0 or a row it returned. Slots are as wide as
             // the code has them, and every index is masked with their number less
-            // one, a power of two less one, so it stays inside.
+            // one, a power of two less one, so it stays inside. It writes only to slots and
+            // to `room`.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
-                (self.entry)(columns, bytes, literals, key_columns.as_ptr(), slots, mask, at)
+                let key_columns = key_columns.as_ptr();
+                (self.entry)(columns, bytes, literals, key_columns, slots, mask, &mut room, at)
             };
             at = usize::try_from(status).map_err(|_| overflowed_state(status))?;
+            debug_assert!(groups.is_consistent(), "the loop and `groups` look in other places");
             if at == bytes {
+                // `groups` has not counted what the loop added last, but grows no more.
                 return Ok(groups);
             }
-            // The loop then finds the key in its slot, and counts the row. Returning for
-            // the same row again would mean that it looked elsewhere than `groups` did.
-            debug_assert_ne!(added, Some(at), "the group just added was not found");
-            added = Some(at);
-            groups.find_or_add(at / size_of::<i64>());
+            debug_assert_ne!(returned, Some(at), "no room though the table just grew");
+            returned = Some(at);
+            groups.make_room();
         }
     }
 }
@@ -108,7 +113,9 @@ impl ProbingLoop {
 /// add:      slot.group = update(slot.group, at)
 ///           if overflow: overflow else: head(at)
 /// other:    if slot.group.count == 0: absent else: probe((index + 1) & mask)
-/// absent:   if passes: return at else: head(at)
+/// absent:   if passes: new else: head(at)
+/// new:      if *room == 0: return at
+///           *room -= 1; slots[index].key = key(at); jump add
 /// done:     return bytes
 /// overflow: return which sum it was
 /// ```
@@ -117,33 +124,33 @@ impl ProbingLoop {
 /// and `passes` is true in the rest.
 ///
 /// `update` is what a row does to the count and states of its group: see `aggregates`.
-/// A new group is added by returning and not by a call, so that no register has to
-/// survive one. The loop is then entered again at the same row.
+/// If there is no room for a new group the loop returns, and is entered again at the same
+/// row once the table has grown. With a call instead, registers would have to survive it.
 ///
 /// `key(at)` is what `Layout::emit` makes of the group-by columns: one word or more, compared
 /// without a branch between them, as they are in one slot.
 ///
-/// The key is compared before the count, because a group just added has its key but
-/// not yet a count. A key of zeros therefore also matches a free slot, which is where its
-/// group belongs.
+/// The key is compared before the count, as it nearly always matches. A key of zeros also
+/// matches a free slot, which is where its group belongs.
 fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &RowShape) {
     let pointer = target.pointer_type();
-    ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
+    ctx.func.signature.params.extend([AbiParam::new(pointer); 8]);
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
     let row_bytes = size_of::<i64>() as i64;
     let memory = MemFlagsData::trusted();
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
     let [entry, head, body, probe, add] = [(); 5].map(|()| b.create_block());
-    let cold @ [other, absent, done, new] = [(); 4].map(|()| b.create_block());
+    let cold @ [other, absent, done, new, claim, full] = [(); 6].map(|()| b.create_block());
     for block in cold {
         b.set_cold_block(block);
     }
 
     b.append_block_params_for_function_params(entry);
-    let [columns, bytes, literals, key_columns, slots, mask, start] = b.block_params(entry)[..]
+    let [columns, bytes, literals, key_columns, slots, mask, room, start] =
+        b.block_params(entry)[..]
     else {
-        unreachable!("the signature has seven parameters")
+        unreachable!("the signature has eight parameters")
     };
 
     b.switch_to_block(entry);
@@ -217,6 +224,18 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     };
 
     b.switch_to_block(new);
+    let left = b.ins().load(pointer, memory, room, 0);
+    b.ins().brif(left, claim, &[], full, &[]);
+
+    b.switch_to_block(claim);
+    let left = b.ins().iadd_imm_s(left, -1);
+    b.ins().store(memory, left, room, 0);
+    for (offset, &word) in (group_words..).zip(&words) {
+        b.ins().store(memory, word, slot, (offset * size_of::<i64>()) as i32);
+    }
+    b.ins().jump(add, &[]);
+
+    b.switch_to_block(full);
     b.ins().return_(&[at]);
 
     b.switch_to_block(done);

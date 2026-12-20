@@ -34,7 +34,7 @@ sizes, and each `i64` column adds a number of its own to the key.
   shows at most a fifth of neighbours in different groups, as in a sorted column.
 - Any other key has its groups in a hash table.
   There are again two loops. One looks up every row's group in generated code
-  and updates it in the table; it returns to Rust only to add a new group. The other
+  and updates it in the table; it returns to Rust only when the table must grow. The other
   keeps the current group in registers, and calls a lookup written in Rust only for a
   row that passes the filter and has another key than the last one that did. It is
   used when a sample shows at most 12% of such rows, or if rows that fail are skipped,

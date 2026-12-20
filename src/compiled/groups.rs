@@ -49,6 +49,27 @@ impl<'k> HashGroups<'k> {
         self.mask
     }
 
+    /// How many groups may still be added before the table must grow.
+    pub fn room(&self) -> usize {
+        let slots_for_each = if self.words.len() < ROOMY_WORDS { 8 } else { 2 };
+        (self.mask + 1) / slots_for_each - self.added
+    }
+
+    /// Makes the table larger. Also counts the groups, as the probing loop adds them itself.
+    pub fn make_room(&mut self) {
+        self.grow(self.key.width(), self.group_words);
+    }
+
+    /// Whether every group is where a lookup finds it. Not so if generated code hashes a
+    /// key to another number than `hash`, or added a group twice.
+    pub fn is_consistent(&self) -> bool {
+        let slot_words = self.group_words + self.key.width();
+        self.words.chunks_exact(slot_words).enumerate().all(|(i, slot)| {
+            let key = &slot[self.group_words..];
+            slot[COUNT] == 0 || self.probe(key, self.group_words) == i * slot_words
+        })
+    }
+
     /// The group of the key at `row`, all zeros if it is new. The address holds until
     /// the next call. By then the caller must have stored the group: if its count is
     /// still 0, its slot is free again.
@@ -77,8 +98,7 @@ impl<'k> HashGroups<'k> {
     fn find(&mut self, key: &[i64], group_words: usize) -> *mut i64 {
         let mut slot = self.probe(key, group_words);
         if self.words[slot + COUNT] == 0 {
-            let room = if self.words.len() < ROOMY_WORDS { 8 } else { 2 };
-            if room * (self.added + 1) > self.mask + 1 {
+            if self.room() == 0 {
                 self.grow(key.len(), group_words);
                 slot = self.probe(key, group_words);
             }

@@ -265,13 +265,14 @@ mod tests {
             ("many", strings(900)),
         ])
         .unwrap();
-        let keys: [&[&str]; 6] = [
+        let keys: [&[&str]; 7] = [
             &[],
             &["string"],
             &["string", "many"],
             &["integer"],
             &["integer", "other"],
             &["many", "other", "string"],
+            &["integer", "other", "filter"],
         ];
         let filters = [None, Some(0), Some(3), Some(50), Some(100)];
         let aggregates: [&[Aggregate]; 5] = [
