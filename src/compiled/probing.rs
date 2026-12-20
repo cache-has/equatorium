@@ -1,4 +1,4 @@
-//! Generates and calls a second loop for a sum grouped by an `i64` key. Every row
+//! Generates and calls a second loop for a sum grouped through a hash table. Every row
 //! looks up its group in the hash table, in generated code, and adds to it there.
 //! Rust only adds new groups. Slow when neighbouring rows share a group, as each then
 //! waits for the one before.
@@ -12,16 +12,17 @@ use cranelift::prelude::*;
 use super::codegen::Group;
 use super::groups::{HashGroups, Slot};
 use super::jit::{self, CodeMemory};
+use super::key::Key;
 use crate::{CmpOp, Error};
 
-/// Filter column, sum column, length of each in bytes, keys, slots, number of slots
-/// less one, byte offset of the row to start at. Returns the length once every row
+/// Filter column, sum column, length of each in bytes, addresses of the group-by
+/// columns, slots, number of slots less one, byte offset of the row to start at. Returns the length once every row
 /// is done, `OVERFLOW`, or the offset of a row whose group must be added first.
 type Entry = unsafe extern "C" fn(
     *const i64,
     *const i64,
     usize,
-    *const i64,
+    *const *const u8,
     *mut Slot,
     usize,
     usize,
@@ -29,26 +30,28 @@ type Entry = unsafe extern "C" fn(
 
 const OVERFLOW: usize = usize::MAX;
 
-pub struct ProbingSum {
+pub struct ProbingSum<'k> {
     entry: Entry,
+    key: &'k Key<'k>,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
     _code: CodeMemory,
 }
 
-impl ProbingSum {
-    pub fn compile(op: CmpOp, literal: i64) -> Result<Self, Error> {
-        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal))?;
+impl<'k> ProbingSum<'k> {
+    pub fn compile(op: CmpOp, literal: i64, key: &'k Key<'k>) -> Result<Self, Error> {
+        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal, key))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
         // sets, which is `Entry`: seven pointer-sized parameters, one such result, and
         // the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, _code: code })
+        Ok(Self { entry, key, _code: code })
     }
 
     /// `None` if a sum overflowed.
-    pub fn run(&self, filter: &[i64], sum: &[i64], keys: &[i64]) -> Option<HashGroups> {
+    pub fn run(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups> {
         assert_eq!(filter.len(), sum.len());
-        assert_eq!(filter.len(), keys.len());
+        assert_eq!(filter.len(), self.key.rows());
+        let columns = self.key.addresses();
         let mut groups = HashGroups::new();
         let bytes = size_of_val(filter);
         let mut at = 0;
@@ -57,12 +60,14 @@ impl ProbingSum {
             let slots = groups.slots_mut();
             let mask = slots.len() - 1;
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
-            // from each of three i64 columns of that length, starting at `at`,
-            // which is 0 or a row it returned. Every slot index is masked with the
+            // from each i64 column, which is its length, and half as many from each
+            // column of u32 codes, which has as many rows. `columns` has the address
+            // of each column of the key that the code was generated for. It starts at
+            // `at`, which is 0 or a row it returned. Every slot index is masked with the
             // number of slots less one, a power of two less one, so it stays inside.
             at = unsafe {
-                let (filter, sum, keys) = (filter.as_ptr(), sum.as_ptr(), keys.as_ptr());
-                (self.entry)(filter, sum, bytes, keys, slots.as_mut_ptr(), mask, at)
+                let (filter, sum, columns) = (filter.as_ptr(), sum.as_ptr(), columns.as_ptr());
+                (self.entry)(filter, sum, bytes, columns, slots.as_mut_ptr(), mask, at)
             };
             if at == bytes {
                 return Some(groups);
@@ -74,7 +79,7 @@ impl ProbingSum {
             // the same row again would mean that it looked elsewhere than `groups` did.
             debug_assert_ne!(added, Some(at), "the group just added was not found");
             added = Some(at);
-            groups.find_or_add(keys[at / size_of::<i64>()]);
+            groups.find_or_add(self.key.at(at / size_of::<i64>()));
         }
     }
 }
@@ -85,9 +90,9 @@ impl ProbingSum {
 ///           at = before + 8; if at < bytes: body else: done
 /// body:     passes = filter[at] op literal
 ///           value = passes ? sum[at] : 0
-///           jump probe(mix(keys[at]) & mask)
+///           jump probe(mix(key(at)) & mask)
 /// probe(index):
-///           if slots[index].key == keys[at]: add else: other
+///           if slots[index].key == key(at): add else: other
 /// add:      slot.sum += value; slot.passed |= passes
 ///           if overflow: overflow else: head(at)
 /// other:    if slot.passed == 0: absent else: probe((index + 1) & mask)
@@ -99,10 +104,12 @@ impl ProbingSum {
 /// A new group is added by returning and not by a call, so that no register has to
 /// survive one. The loop is then entered again at the same row.
 ///
+/// `key(at)` is the number that the group-by columns give, from `Key::emit`.
+///
 /// The key is compared before the flag, because a group just added has its key but
 /// not yet its flag. Key 0 therefore also matches a free slot, which is where its
 /// group belongs.
-fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64) {
+fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64, key: &Key) {
     let pointer = target.pointer_type();
     ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
     ctx.func.signature.returns.push(AbiParam::new(pointer));
@@ -121,13 +128,14 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     }
 
     b.append_block_params_for_function_params(entry);
-    let [filter, sum, bytes, keys, slots, mask, start] = b.block_params(entry)[..] else {
+    let [filter, sum, bytes, columns, slots, mask, start] = b.block_params(entry)[..] else {
         unreachable!("the signature has seven parameters")
     };
 
     b.switch_to_block(entry);
     let zero = b.ins().iconst(types::I64, 0);
     let literal = b.ins().iconst(types::I64, literal);
+    let columns = key.emit_columns(&mut b, columns);
     let before = b.ins().iadd_imm_s(start, -row_bytes);
     b.ins().jump(head, &[before.into()]);
 
@@ -138,10 +146,11 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     b.ins().brif(more, body, &[], done, &[]);
 
     b.switch_to_block(body);
-    let [value, summand, key] = [filter, sum, keys].map(|column| {
+    let [value, summand] = [filter, sum].map(|column| {
         let address = b.ins().iadd(column, at);
         b.ins().load(types::I64, memory, address, 0)
     });
+    let key = key.emit(&mut b, &columns, at);
     let passes = b.ins().icmp(jit::condition(op), value, literal);
     let value = b.ins().select(passes, summand, zero);
     let passes_i64 = b.ins().uextend(types::I64, passes);

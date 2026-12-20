@@ -1,4 +1,4 @@
-//! The groups of an integer key, for the generated loops.
+//! The groups of a key that cannot index an array, for the generated loops.
 //! A hash table with open addressing and linear probing. The groups are in the
 //! slots, so a lookup without collisions touches one slot; `Vectorised` goes
 //! through a group number instead, and overlaps the lookups of a batch.

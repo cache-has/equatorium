@@ -103,16 +103,75 @@ fn a_group_that_comes_back_continues_its_sum() {
     assert_eq!(returning(1), Err(Error::Overflow("sum(x)".into())));
 }
 
-#[test]
-fn the_group_by_column_has_a_size_limit() {
-    let sum_over = |distinct: i64| {
-        let keys: Vec<String> = (0..distinct).map(|i| format!("{i:04}")).collect();
-        let rows: Vec<(&str, i64)> = keys.iter().map(String::as_str).zip(10..).collect();
-        grouped_sum(&rows)
+/// `sum(x)` grouped by string columns `k0`, `k1` and so on, over the rows where `x` is
+/// not 5. Runs the rows as they are, and again with many rows that fail the filter after
+/// them. That changes no result, but `Compiled` then uses its other loop.
+fn sum_by_strings(rows: &[(Vec<String>, i64)]) -> Result<Vec<Vec<Value>>, Error> {
+    let run = |rows: &[(Vec<String>, i64)]| {
+        let mut columns = vec![("x".to_owned(), Column::I64(rows.iter().map(|r| r.1).collect()))];
+        let mut query = Query::new()
+            .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
+            .aggregate(Aggregate::Sum("x".into()));
+        for i in 0..rows[0].0.len() {
+            let key = DictColumn::from_strs(rows.iter().map(|(keys, _)| &keys[i]));
+            columns.push((format!("k{i}"), Column::Dict(key)));
+            query = query.group_by(&format!("k{i}"));
+        }
+        let table = Table::new(columns).unwrap();
+        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
     };
-    let expected: Vec<_> = (0..4096).map(|i| group(&format!("{i:04}"), 10 + i)).collect();
-    assert_eq!(sum_over(4096), Ok(expected));
-    assert!(matches!(sum_over(4097), Err(Error::Unsupported(_))));
+    let failing = vec![(rows[rows.len() - 1].0.clone(), 5); 20 * rows.len()];
+    let result = run(rows);
+    assert_eq!(run(&[rows, &failing].concat()), result);
+    result
+}
+
+/// Row `i` has `i` as its value in every one of `columns` columns, so there are
+/// `rows` to the power of `columns` possible combinations.
+fn diagonal(rows: i64, columns: usize) -> Vec<(Vec<String>, i64)> {
+    (0..rows).map(|i| (vec![format!("{i:05}"); columns], 10 + i)).collect()
+}
+
+fn expected(rows: &[(Vec<String>, i64)]) -> Vec<Vec<Value>> {
+    let row = |(keys, x): &(Vec<String>, i64)| {
+        keys.iter().map(|k| Value::Str(k.clone())).chain([Value::I64(*x)]).collect()
+    };
+    rows.iter().map(row).collect()
+}
+
+#[test]
+fn strings_group_on_both_sides_of_the_array_limit() {
+    // 4096 and 4225 possible combinations, then the same with one column.
+    for (rows, columns) in [(64, 2), (65, 2), (4096, 1), (4097, 1)] {
+        let rows = diagonal(rows, columns);
+        assert_eq!(sum_by_strings(&rows), Ok(expected(&rows)));
+    }
+}
+
+#[test]
+fn string_columns_may_have_2_to_the_64_combinations() {
+    // 16 values in each of 16 columns: the last number is the largest u64.
+    let rows = diagonal(16, 16);
+    assert_eq!(sum_by_strings(&rows), Ok(expected(&rows)));
+    assert!(matches!(sum_by_strings(&diagonal(16, 17)), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn a_sum_that_overflows_in_one_combination_is_an_error() {
+    for size in [2, 100] {
+        let mut rows = diagonal(size, 2);
+        let mut cross = rows[0].clone();
+        cross.0[1] = rows[1].0[1].clone();
+        // Shares one value with each of two groups, and is neither of them.
+        cross.1 = i64::MAX;
+        rows.push(cross.clone());
+        let mut sorted = rows.clone();
+        sorted.sort();
+        assert_eq!(sum_by_strings(&rows), Ok(expected(&sorted)));
+        cross.1 = 1;
+        rows.push(cross);
+        assert_eq!(sum_by_strings(&rows), Err(Error::Overflow("sum(x)".into())));
+    }
 }
 
 /// `sum(x)` grouped by an integer `k`, over the rows where `x` is not 5. Runs the rows
@@ -188,7 +247,6 @@ fn a_plan_outside_the_shape_is_unsupported() {
         Query::new().filter(Pred::Not(Box::new(i_is_1()))).aggregate(sum()),
         filtered().filter(i_is_1()).aggregate(sum()),
         filtered().group_by("i").group_by("s").aggregate(sum()),
-        filtered().group_by("s").group_by("s").aggregate(sum()),
         filtered().group_by("s"),
         filtered().group_by("s").aggregate(sum()).aggregate(sum()),
         Query::new().group_by("s").aggregate(sum()),

@@ -7,8 +7,8 @@ mod harness;
 use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
-    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, Error, Literal, NumType, Plan, Pred,
-    Reference, ResultSet, Table, Vectorised, bind,
+    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, DictColumn, Error, Literal, NumType,
+    Plan, Pred, Reference, ResultSet, Table, Vectorised, bind,
 };
 use generate::Case;
 use harness::{assert_agrees, check};
@@ -73,6 +73,11 @@ fn compiled_agrees_with_reference_on_filtered_sums() {
 #[test]
 fn compiled_agrees_with_reference_on_grouped_sums() {
     assert_agrees(&Compiled, Case::grouped_sum, SEEDS);
+}
+
+#[test]
+fn compiled_agrees_with_reference_on_sums_by_strings() {
+    assert_agrees(&Compiled, Case::sum_by_strings, SEEDS);
 }
 
 #[test]
@@ -361,12 +366,14 @@ fn generated_grouped_sums_cover_the_edges() {
             ("a single possible group", possible == 1),
             // Codes that do not fit one byte.
             ("over 1000 groups found", found > 1000),
+            // More than `Compiled` has array entries.
+            ("over 4096 possible groups", possible > 4096),
             ("large table", rows > 8000),
             ("neighbouring rows in one group", key.codes().windows(2).any(|w| w[0] == w[1])),
         ];
         seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
     }
-    assert_eq!(seen.len(), 10, "only generated: {seen:?}");
+    assert_eq!(seen.len(), 11, "only generated: {seen:?}");
 }
 
 #[test]
@@ -442,4 +449,45 @@ fn generated_sums_by_integer_cover_the_edges() {
         }
     }
     assert_eq!(seen.len(), 23, "only generated: {seen:#?}");
+}
+
+#[test]
+fn generated_sums_by_strings_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::sum_by_strings(seed);
+        let plan = bind(&table, &query).unwrap();
+        let keys: Vec<&DictColumn> = plan
+            .keys
+            .iter()
+            .map(|&col| match table.column(col) {
+                Column::Dict(d) => d,
+                _ => panic!("seed {seed}: a key is not a string column"),
+            })
+            .collect();
+        let rows = table.rows();
+        let sizes: Vec<usize> = keys.iter().map(|d| d.values().len()).collect();
+        let possible: f64 = sizes.iter().map(|&n| n as f64).product();
+        let found = Reference.execute(&table, &plan).unwrap().rows.len();
+        let changes =
+            (1..rows).filter(|&r| keys.iter().any(|d| d.codes()[r] != d.codes()[r - 1])).count();
+        let edges = [
+            ("no rows", rows == 0),
+            ("rows, none passing", rows > 0 && found == 0),
+            ("many rows, group seldom changes", rows > 100 && changes > 1 && changes * 20 < rows),
+            ("many rows, group mostly changes", rows > 100 && changes * 2 > rows),
+            ("combinations never found", found > 0 && possible > found as f64),
+            ("sizes that differ", sizes.iter().any(|&n| n > 1 && n != sizes[0])),
+            ("a column with one value", sizes.contains(&1) && possible > 1.0),
+            ("one column twice", (1..keys.len()).any(|i| plan.keys[..i].contains(&plan.keys[i]))),
+            ("over 1000 groups found", found > 1000),
+            ("a number over 32 bits", possible > 2_f64.powi(33)),
+        ];
+        // `Compiled` has at most 4096 array entries.
+        let lookup = if possible <= 4096.0 { "array" } else { "hash table" };
+        let hit = edges.iter().filter(|(_, hit)| *hit);
+        seen.extend(hit.map(|(name, _)| format!("{name}, {lookup}")));
+        seen.insert(format!("{} columns, {lookup}", keys.len()));
+    }
+    assert_eq!(seen.len(), 26, "only generated: {seen:#?}");
 }

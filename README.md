@@ -21,15 +21,17 @@ hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparison and its literal built into
 the instructions. The loop does not branch on the filter: a row that fails adds 0.
 So far it covers a single `i64` comparison as the filter and one `i64` sum, either
-ungrouped or grouped by one column.
+ungrouped, or grouped by one `i64` column or any number of string columns. The
+dictionary codes of several string columns are read as the digits of one number,
+whose bases are the dictionary sizes, so there must be at most 2^64 possible
+combinations.
 
-- A string column may have at most 4096 distinct values, whose dictionary codes
-  index an array of sums. There are two loops. One updates the array on every row.
-  The other keeps the current group's sum in registers until the group changes, and
-  is used when a sample of the column shows at most a fifth of neighbouring rows in
-  different groups, as in a sorted column.
-- An `i64` column may have any number of distinct values, whose groups are in a hash
-  table. There are again two loops. One looks up every row's group in generated code
+- Strings with at most 4096 possible combinations index an array of sums. There are
+  two loops. One updates the array on every row. The other keeps the current group's
+  sum in registers until the group changes, and is used when a sample of the rows
+  shows at most a fifth of neighbours in different groups, as in a sorted column.
+- Strings with more combinations, and integers, have their groups in a hash table.
+  There are again two loops. One looks up every row's group in generated code
   and updates it in the table; it returns to Rust only to add a new group. The other
   keeps the current group in registers, and calls a lookup written in Rust only for a
   row that passes the filter and has another key than the last one that did. It is

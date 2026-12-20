@@ -8,9 +8,6 @@ use equatorium::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Tab
 /// in `f64`.
 const MAX_SUMMABLE: u64 = 1 << 36;
 
-/// `Compiled` does not group by a column with more distinct strings than this.
-const MAX_COMPILED_GROUPS: usize = 4096;
-
 pub struct Case {
     pub table: Table,
     pub query: Query,
@@ -28,31 +25,33 @@ impl Case {
     /// One `i64` comparison and one `i64` sum, with no group-by: a shape that
     /// `from_seed` seldom produces.
     pub fn filtered_sum(seed: u64) -> Self {
-        Self::sum(seed, None)
+        Self::sum(seed, |_, _| vec![])
     }
 
     /// The same, grouped by one string column.
     pub fn grouped_sum(seed: u64) -> Self {
-        Self::sum(
-            seed,
-            Some(|rng, rows| {
-                loop {
-                    let column = str_column(rng, rows);
-                    if matches!(&column, Column::Dict(d) if d.values().len() <= MAX_COMPILED_GROUPS)
-                    {
-                        break column;
-                    }
-                }
-            }),
-        )
+        Self::sum(seed, |rng, rows| vec![str_column(rng, rows)])
     }
 
     /// The same, grouped by one `i64` column.
     pub fn sum_by_integer(seed: u64) -> Self {
-        Self::sum(seed, Some(i64_column))
+        Self::sum(seed, |rng, rows| vec![i64_column(rng, rows)])
     }
 
-    fn sum(seed: u64, key: Option<fn(&mut Rng, usize) -> Column>) -> Self {
+    /// The same, grouped by two to four string columns, sometimes one of them twice.
+    pub fn sum_by_strings(seed: u64) -> Self {
+        Self::sum(seed, |rng, rows| {
+            let mut columns: Vec<_> =
+                (0..2 + rng.below(3)).map(|_| str_column(rng, rows)).collect();
+            // Unless all are in order, the group changes often.
+            if rng.below(4) == 0 {
+                columns.iter_mut().for_each(sort_strings);
+            }
+            columns
+        })
+    }
+
+    fn sum(seed: u64, keys: fn(&mut Rng, usize) -> Vec<Column>) -> Self {
         let mut rng = Rng(seed);
         let rows = row_count(&mut rng);
         let mut columns = vec![("filter".to_owned(), i64_column(&mut rng, rows))];
@@ -69,9 +68,15 @@ impl Case {
         let summed = usize::from(!is_summable(&columns[0].1) || rng.below(4) > 0);
         let mut query =
             Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone()));
-        if let Some(key) = key {
-            columns.push(("key".to_owned(), key(&mut rng, rows)));
-            query = query.group_by("key");
+        let keys = keys(&mut rng, rows);
+        let repeats_one = keys.len() > 1 && rng.below(8) == 0;
+        for (i, key) in keys.into_iter().enumerate() {
+            let name = format!("key{i}");
+            query = query.group_by(&name);
+            columns.push((name, key));
+        }
+        if repeats_one {
+            query = query.group_by("key0");
         }
         let first = rng.below(columns.len());
         columns.rotate_left(first);
@@ -192,6 +197,13 @@ fn str_column(rng: &mut Rng, rows: usize) -> Column {
         0 => String::new(),
         k => format!("v{k}"),
     })))
+}
+
+fn sort_strings(column: &mut Column) {
+    let Column::Dict(d) = column else { unreachable!("only called with string columns") };
+    let mut strings: Vec<&str> = d.codes().iter().map(|&c| &*d.values()[c as usize]).collect();
+    strings.sort_unstable();
+    *column = Column::Dict(DictColumn::from_strs(strings));
 }
 
 fn is_summable(column: &Column) -> bool {

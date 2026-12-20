@@ -1,5 +1,4 @@
-//! Generates, owns and calls the machine code for one filtered sum, grouped by one
-//! column or not at all.
+//! Generates, owns and calls the machine code for one filtered sum, grouped or not.
 
 use std::mem::{offset_of, transmute};
 use std::ptr;
@@ -11,18 +10,18 @@ use cranelift::prelude::*;
 
 use super::groups::HashGroups;
 use super::jit::{self, CodeMemory};
-use crate::{CmpOp, DictColumn, Error};
+use super::key::Key;
+use crate::{CmpOp, Error};
 
-/// Filter column, sum column, length of each in bytes, group-by column, groups,
-/// hash table. The group-by column holds `u32` codes, or `i64` keys with
-/// `Grouping::HashTable`, and is not read without a group-by. The groups are an
+/// Filter column, sum column, length of each in bytes, addresses of the group-by
+/// columns, groups, hash table. The addresses are not read without a group-by. The groups are an
 /// array, or with `HashTable` the one group of the first key. Only `HashTable` uses
 /// the last parameter. Returns one of the statuses below.
 type Entry = unsafe extern "C" fn(
     *const i64,
     *const i64,
     usize,
-    *const u8,
+    *const *const u8,
     *mut Group,
     *mut HashGroups,
 ) -> i64;
@@ -50,49 +49,63 @@ pub enum Grouping {
     /// The current group's sum is in registers, and goes back to its entry when the
     /// group changes. Slow when that is hard to predict.
     CurrentInRegisters,
-    /// The same for an `i64` key, whose entry a call to [`HashGroups`] finds.
+    /// The same for a key that cannot index an array, whose entry a call to [`HashGroups`] finds.
     HashTable,
 }
 
-pub struct FilteredSum {
+pub struct FilteredSum<'k> {
     entry: Entry,
     grouping: Grouping,
+    key: Option<&'k Key<'k>>,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
     _code: CodeMemory,
 }
 
-impl FilteredSum {
-    pub fn compile(op: CmpOp, literal: i64, grouping: Grouping) -> Result<Self, Error> {
-        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal, grouping))?;
+impl<'k> FilteredSum<'k> {
+    /// There is a key unless `grouping` is `None`.
+    pub fn compile(
+        op: CmpOp,
+        literal: i64,
+        grouping: Grouping,
+        key: Option<&'k Key<'k>>,
+    ) -> Result<Self, Error> {
+        assert_eq!(grouping != Grouping::None, key.is_some());
+        let (address, code) =
+            jit::compile(|ctx, target| emit(ctx, target, op, literal, grouping, key))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
         // sets, which is `Entry`: six pointer-sized parameters, one i64 result, and
         // the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, grouping, _code: code })
+        Ok(Self { entry, grouping, key, _code: code })
     }
 
-    /// One group per dictionary value, indexed by code, or a single one without a
+    /// One group per number the key can be, indexed by it, or a single one without a
     /// group-by or values. `None` if a sum overflowed.
-    pub fn run(&self, filter: &[i64], sum: &[i64], key: Option<&DictColumn>) -> Option<Vec<Group>> {
+    pub fn run(&self, filter: &[i64], sum: &[i64]) -> Option<Vec<Group>> {
         assert_eq!(filter.len(), sum.len());
         assert!(self.grouping != Grouping::HashTable);
-        assert_eq!(self.grouping != Grouping::None, key.is_some());
-        assert!(key.is_none_or(|key| key.codes().len() == filter.len()));
+        assert!(self.key.is_none_or(|key| key.rows() == filter.len()));
+        let combinations = self.key.map_or(1, |key| {
+            let combinations = key.combinations().and_then(|n| usize::try_from(n).ok());
+            combinations.expect("such a key goes through the hash table")
+        });
         // At least one: the loop may write entry 0 even if there are no rows.
-        let mut groups = vec![Group::default(); key.map_or(1, |key| key.values().len().max(1))];
-        let codes = key.map_or(ptr::null(), |key| key.codes().as_ptr());
+        let mut groups = vec![Group::default(); combinations.max(1)];
+        let columns = self.key.map_or(vec![], Key::addresses);
         // SAFETY: `_code` keeps the code mapped. The loop reads `size_of_val`
         // bytes from each i64 column, which is exactly its length, and half as
-        // many from the u32 codes, which have as many rows. It writes only to
-        // `groups`: entry 0, which always exists, and the entry of each code read.
-        // `DictColumn` gives out no code without storing its value, so every code
-        // is below `values().len()`, which `groups` is never shorter than.
+        // many from each column of u32 codes, which has as many rows. `columns` has
+        // the address of each column of the key that the code was generated for.
+        // It writes only to `groups`: entry 0, which always exists, and the entry
+        // of each number it computes. `DictColumn` gives out no code without storing
+        // its value, so every code is below the size of its dictionary, and every
+        // number below `combinations`.
         let status = unsafe {
             (self.entry)(
                 filter.as_ptr(),
                 sum.as_ptr(),
                 size_of_val(filter),
-                codes.cast(),
+                columns.as_ptr(),
                 groups.as_mut_ptr(),
                 ptr::null_mut(),
             )
@@ -100,24 +113,30 @@ impl FilteredSum {
         finished(status).then_some(groups)
     }
 
-    /// `run` for an `i64` group-by column.
-    pub fn run_hashed(&self, filter: &[i64], sum: &[i64], keys: &[i64]) -> Option<HashGroups> {
+    /// `run` with a hash table.
+    pub fn run_hashed(&self, filter: &[i64], sum: &[i64]) -> Option<HashGroups> {
         assert!(self.grouping == Grouping::HashTable);
+        let key = self.key.expect("checked in `compile`");
         assert_eq!(filter.len(), sum.len());
-        assert_eq!(filter.len(), keys.len());
+        assert_eq!(filter.len(), key.rows());
         let mut groups = HashGroups::new();
-        let Some(&first) = keys.first() else { return Some(groups) };
-        let current = groups.find_or_add(first);
+        if filter.is_empty() {
+            return Some(groups);
+        }
+        let current = groups.find_or_add(key.at(0));
+        let columns = key.addresses();
         // SAFETY: `_code` keeps the code mapped. The loop reads `size_of_val`
-        // bytes from each of three i64 columns of one length, which is at least
-        // one row. It writes only to the group `find_or_add` last returned, and
-        // only before it calls that again, so the address is still good.
+        // bytes from each i64 column, and half as many from each column of u32
+        // codes. All have one length, which is at least one row. `columns` has the
+        // address of each column of the key that the code was generated for. It
+        // writes only to the group `find_or_add` last returned, and only before it
+        // calls that again, so the address is still good.
         let status = unsafe {
             (self.entry)(
                 filter.as_ptr(),
                 sum.as_ptr(),
                 size_of_val(filter),
-                keys.as_ptr().cast(),
+                columns.as_ptr(),
                 current,
                 &mut groups,
             )
@@ -148,11 +167,12 @@ fn finished(status: i64) -> bool {
 /// overflow: return OVERFLOW
 /// ```
 ///
-/// With `InMemory`, `head` takes only `before`, `done` stores nothing, and `body` is:
+/// `key(at)` is the number that the group-by columns give, from `Key::emit`. With
+/// `InMemory`, `head` takes only `before`, `done` stores nothing, and `body` is:
 ///
 /// ```text
 /// body:     passes = filter[at] op literal
-///           group = groups[codes[at / 2]]
+///           group = groups[key(at)]
 ///           group.sum += passes ? sum[at] : 0
 ///           group.passed |= passes
 ///           if overflow: overflow else: head(at)
@@ -164,7 +184,7 @@ fn finished(status: i64) -> bool {
 ///
 /// ```text
 /// body:     passes = filter[at] op literal
-///           group = &groups[codes[at / 2]]
+///           group = &groups[key(at)]
 ///           if group == current: add(total, passed) else: switch
 /// switch:   *current = { total, passed }; jump add(group.sum, group.passed)
 /// add(total, passed):
@@ -172,16 +192,16 @@ fn finished(status: i64) -> bool {
 ///           if overflow: overflow else: head(at, new, passed | passes, group)
 /// ```
 ///
-/// With `HashTable`, `head` takes `current_key` as well. It starts as `keys[0]`, and
+/// With `HashTable`, `head` takes `current_key` as well. It starts as `key(0)`, and
 /// `current` as that key's group. `body` is:
 ///
 /// ```text
 /// body:     passes = filter[at] op literal
-///           if passes & (keys[at] != current_key): switch
+///           if passes & (key(at) != current_key): switch
 ///           else: add(total, passed, current, current_key)
 /// switch:   *current = { total, passed }
-///           group = find_or_add(table, keys[at])
-///           jump add(group.sum, 0, group, keys[at])
+///           group = find_or_add(table, key(at))
+///           jump add(group.sum, 0, group, key(at))
 /// add(total, passed, current, current_key):
 ///           new = total + (passes ? sum[at] : 0)
 ///           if overflow: overflow else: head(at, new, passed | passes, current, current_key)
@@ -201,6 +221,7 @@ fn emit(
     op: CmpOp,
     literal: i64,
     grouping: Grouping,
+    key: Option<&Key>,
 ) {
     let pointer = target.pointer_type();
     ctx.func.signature.params.extend([AbiParam::new(pointer); 6]);
@@ -217,7 +238,7 @@ fn emit(
     b.set_cold_block(overflow);
 
     b.append_block_params_for_function_params(entry);
-    let [filter, sum, bytes, keys, groups, table] = b.block_params(entry)[..] else {
+    let [filter, sum, bytes, columns, groups, table] = b.block_params(entry)[..] else {
         unreachable!("the signature has six parameters")
     };
 
@@ -225,12 +246,17 @@ fn emit(
     let start = b.ins().iconst(pointer, -row_bytes);
     let zero = b.ins().iconst(types::I64, 0);
     let literal = b.ins().iconst(types::I64, literal);
+    let key = key.map(|key| (key, key.emit_columns(&mut b, columns)));
+    let emit_key = |b: &mut FunctionBuilder, at| {
+        let (key, columns) = key.as_ref().expect("checked in `compile`");
+        key.emit(b, columns, at)
+    };
     let first: &[BlockArg] = match grouping {
         Grouping::None => &[start.into(), zero.into(), zero.into()],
         Grouping::InMemory => &[start.into()],
         Grouping::CurrentInRegisters => &[start.into(), zero.into(), zero.into(), groups.into()],
         Grouping::HashTable => {
-            let key = b.ins().load(types::I64, memory, keys, 0);
+            let key = emit_key(&mut b, zero);
             &[start.into(), zero.into(), zero.into(), groups.into(), key.into()]
         }
     };
@@ -261,20 +287,16 @@ fn emit(
     let group = if matches!(grouping, Grouping::None | Grouping::HashTable) {
         current
     } else {
-        // A code is half as wide as a value of the other columns.
-        let code_at = b.ins().ushr_imm_u(at, 1);
-        let address = b.ins().iadd(keys, code_at);
-        let code = b.ins().uload32(memory, address, 0);
+        let number = emit_key(&mut b, at);
         // A `Group` is 16 bytes, so its offset is a shift and not a multiplication.
-        let group_at = b.ins().ishl_imm_u(code, i64::from(size_of::<Group>().ilog2()));
+        let group_at = b.ins().ishl_imm_u(number, i64::from(size_of::<Group>().ilog2()));
         b.ins().iadd(groups, group_at)
     };
     if let Some([total, passed]) = in_registers {
         let (old_total, old_passed, now_current) = if let Some(current_key) = current_key {
             let [switch, add] = [(); 2].map(|()| b.create_block());
             b.set_cold_block(switch);
-            let address = b.ins().iadd(keys, at);
-            let key = b.ins().load(types::I64, memory, address, 0);
+            let key = emit_key(&mut b, at);
             let differs = b.ins().icmp(IntCC::NotEqual, key, current_key);
             let leave = b.ins().band(passes, differs);
             let stay = [total, passed, current, current_key].map(BlockArg::from);
