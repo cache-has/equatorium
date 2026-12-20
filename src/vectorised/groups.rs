@@ -1,7 +1,7 @@
 //! Numbers groups, a batch at a time. A small key domain indexes an array;
 //! any other goes through a hash table with open addressing and linear probing.
 
-use crate::hash::mix;
+use crate::hash::{factor, mix};
 use crate::{Column, Table};
 
 /// Marks an array entry or slot with no group yet.
@@ -116,12 +116,16 @@ impl HashTable {
     fn assign(&mut self, keys: &mut Keys, parts: &[Vec<i64>], rows: usize) -> Vec<usize> {
         // Hashing first leaves lookups that do not wait for each other, so the
         // processor can overlap their cache misses (Kersten et al., VLDB 2018).
-        let mut hashes = vec![0; rows];
-        for part in parts {
+        // The same function as `hash::hash`, whose factor for the first word is 1.
+        let (first, others) = parts.split_first().expect("no group-by columns use the array");
+        let mut hashes: Vec<u64> = first.iter().map(|&word| word as u64).collect();
+        for (i, part) in (1..).zip(others) {
+            let factor = factor(i);
             for (hash, &word) in hashes.iter_mut().zip(part) {
-                *hash = mix(*hash ^ word as u64);
+                *hash = hash.wrapping_add((word as u64).wrapping_mul(factor));
             }
         }
+        hashes.iter_mut().for_each(|hash| *hash = mix(*hash));
         self.reserve(rows);
         let group_of = hashes.iter().enumerate();
         group_of.map(|(row, &hash)| self.find_or_add(keys, parts, row, hash)).collect()

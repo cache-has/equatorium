@@ -13,6 +13,7 @@ use super::codegen::Group;
 use super::groups::{HashGroups, KEY, slot_words};
 use super::jit::{self, CodeMemory};
 use super::key::Key;
+use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
 use crate::{CmpOp, Error};
 
 /// Filter column, sum column, length of each in bytes, addresses of the group-by
@@ -90,7 +91,7 @@ impl<'k> ProbingSum<'k> {
 ///           at = before + 8; if at < bytes: body else: done
 /// body:     passes = filter[at] op literal
 ///           value = passes ? sum[at] : 0
-///           jump probe(mix(key(at)) & mask)
+///           jump probe(hash(key(at)) & mask)
 /// probe(index):
 ///           if slots[index].key == key(at): add else: other
 /// add:      slot.sum += value; slot.passed |= passes
@@ -136,6 +137,10 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     let zero = b.ins().iconst(types::I64, 0);
     let literal = b.ins().iconst(types::I64, literal);
     let columns = key.emit_columns(&mut b, columns);
+    // Made here, as they would otherwise be rebuilt on every row.
+    let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);
+    let mix_factors = MIX.map(|(shift, factor)| (shift, constant(factor)));
+    let word_factors: Vec<_> = (1..key.width()).map(|word| constant(factor(word))).collect();
     let before = b.ins().iadd_imm_s(start, -row_bytes);
     b.ins().jump(head, &[before.into()]);
 
@@ -154,22 +159,19 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     let passes = b.ins().icmp(jit::condition(op), value, literal);
     let value = b.ins().select(passes, summand, zero);
     let passes_i64 = b.ins().uextend(types::I64, passes);
-    // The same function as `hash::mix`.
-    let mix = |b: &mut FunctionBuilder, mut hash| {
-        for (shift, factor) in [(30, 0xbf58_476d_1ce4_e5b9_u64), (27, 0x94d0_49bb_1331_11eb)] {
-            let high = b.ins().ushr_imm_u(hash, shift);
-            let folded = b.ins().bxor(hash, high);
-            let factor = b.ins().iconst(types::I64, factor as i64);
-            hash = b.ins().imul(folded, factor);
-        }
-        let high = b.ins().ushr_imm_u(hash, 31);
-        b.ins().bxor(hash, high)
-    };
-    let mut hash = mix(&mut b, words[0]);
-    for &word in &words[1..] {
-        let chained = b.ins().bxor(hash, word);
-        hash = mix(&mut b, chained);
+    // The same function as `hash::hash`, whose factor for the first word is 1.
+    let mut hash = words[0];
+    for (&word, &factor) in words[1..].iter().zip(&word_factors) {
+        let product = b.ins().imul(word, factor);
+        hash = b.ins().iadd(hash, product);
     }
+    for (shift, factor) in mix_factors {
+        let high = b.ins().ushr_imm_u(hash, shift);
+        let folded = b.ins().bxor(hash, high);
+        hash = b.ins().imul(folded, factor);
+    }
+    let high = b.ins().ushr_imm_u(hash, MIX_LAST_SHIFT);
+    let hash = b.ins().bxor(hash, high);
     let home = b.ins().band(hash, mask);
     b.ins().jump(probe, &[home.into()]);
 
@@ -185,15 +187,14 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64
     };
     let slot_at = b.ins().ishl_imm_u(first_word, 3);
     let slot = b.ins().iadd(slots, slot_at);
-    let mut same = None;
-    for (offset, &word) in (KEY..).zip(&words) {
+    let differences = (KEY..).zip(&words).map(|(offset, &word)| {
         let offset = (offset * size_of::<i64>()) as i32;
         let slot_word = b.ins().load(types::I64, memory, slot, offset);
-        let equal = b.ins().icmp(IntCC::Equal, slot_word, word);
-        same = Some(same.map_or(equal, |same| b.ins().band(same, equal)));
-    }
-    let same = same.expect("a key has at least one word");
-    b.ins().brif(same, add, &[], other, &[]);
+        b.ins().bxor(slot_word, word)
+    });
+    let differences: Vec<_> = differences.collect();
+    let differs = differences.into_iter().reduce(|any, word| b.ins().bor(any, word));
+    b.ins().brif(differs.expect("a key has at least one word"), other, &[], add, &[]);
 
     b.switch_to_block(add);
     let total = b.ins().load(types::I64, memory, slot, sum_offset);

@@ -5,7 +5,7 @@
 
 use super::codegen::Group;
 use super::key::Key;
-use crate::hash::mix;
+use crate::hash::hash;
 
 /// A power of two. A starting point, not tuned.
 const FIRST_SLOTS: usize = 2048;
@@ -101,7 +101,7 @@ impl<'k> HashGroups<'k> {
     #[inline(always)]
     fn probe(&self, key: &[i64]) -> usize {
         let stride = KEY + key.len();
-        let mut at = key.iter().fold(0, |hash, &word| mix(hash ^ word as u64)) as usize;
+        let mut at = hash(key) as usize;
         loop {
             let start = (at & self.mask) * stride;
             let slot = &self.words[start..][..stride];
