@@ -13,3 +13,7 @@ harness = false
 [[bench]]
 name = "crossover"
 harness = false
+
+[[bench]]
+name = "grid"
+harness = false

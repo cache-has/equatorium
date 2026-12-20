@@ -47,10 +47,13 @@ table for every run, and checks that they agree on each. `benches/crossover.rs`
 times `Compiled` against `Vectorised` on a filtered sum, ungrouped and grouped by
 a string or an integer column, over a range of table sizes, to find the row count at which
 compiling pays. Compile time is also measured alone, as is the cost of setting up
-the groups and building the result.
+the groups and building the result. `benches/grid.rs` compares the two over a grid of table sizes, group-by
+columns, possible groups, shares of rows passing and row orders, and prints one line
+of comma-separated values per cell.
 
 ```sh
 cargo test
 cargo bench --bench backends
 cargo bench --bench crossover
+cargo bench --bench grid
 ```
