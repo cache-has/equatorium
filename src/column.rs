@@ -43,6 +43,8 @@ impl DictColumn {
             };
             codes.push(code);
         }
+        // Order-preserving codes (Binnig, Hildenbrand, Faerber, SIGMOD 2009). The cost:
+        // appending a string would renumber every code.
         let mut by_value: Vec<usize> = (0..values.len()).collect();
         by_value.sort_unstable_by_key(|&code| &values[code]);
         let mut sorted_code = vec![0; values.len()];
