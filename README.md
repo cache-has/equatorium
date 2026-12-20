@@ -28,9 +28,12 @@ ungrouped or grouped by one column.
   The other keeps the current group's sum in registers until the group changes, and
   is used when a sample of the column shows at most a fifth of neighbouring rows in
   different groups, as in a sorted column.
-- An `i64` column may have any number of distinct values. The loop keeps the current
-  group in registers, and calls a hash table written in Rust only for a row that
-  passes the filter and has another key.
+- An `i64` column may have any number of distinct values, whose groups are in a hash
+  table. There are again two loops. One looks up every row's group in generated code
+  and updates it in the table; it returns to Rust only to add a new group. The other
+  keeps the current group in registers, and calls a lookup written in Rust only for a
+  row that passes the filter and has another key than the last one that did. It is
+  used when a sample shows at most 12% of such rows.
 
 Anything else returns `Error::Unsupported`.
 

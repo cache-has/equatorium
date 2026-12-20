@@ -1,17 +1,16 @@
 //! Generates, owns and calls the machine code for one filtered sum, grouped by one
 //! column or not at all.
 
-use std::mem::{ManuallyDrop, offset_of, transmute};
+use std::mem::{offset_of, transmute};
 use std::ptr;
 
 use cranelift::codegen::Context;
 use cranelift::codegen::ir::BlockArg;
 use cranelift::codegen::isa::TargetFrontendConfig;
-use cranelift::jit::{JITBuilder, JITModule};
-use cranelift::module::{Module, ModuleError, default_libcall_names};
 use cranelift::prelude::*;
 
 use super::groups::HashGroups;
+use super::jit::{self, CodeMemory};
 use crate::{CmpOp, DictColumn, Error};
 
 /// Filter column, sum column, length of each in bytes, group-by column, groups,
@@ -64,27 +63,10 @@ pub struct FilteredSum {
 
 impl FilteredSum {
     pub fn compile(op: CmpOp, literal: i64, grouping: Grouping) -> Result<Self, Error> {
-        Self::generate(op, literal, grouping).map_err(|e| Error::Codegen(e.to_string()))
-    }
-
-    fn generate(op: CmpOp, literal: i64, grouping: Grouping) -> Result<Self, Box<ModuleError>> {
-        let module = JITModule::new(JITBuilder::new(default_libcall_names())?);
-        let mut code = CodeMemory(ManuallyDrop::new(module));
-        let module = &mut *code.0;
-
-        let mut ctx = module.make_context();
-        let target = module.target_config();
-        ctx.func.signature.params.extend([AbiParam::new(target.pointer_type()); 6]);
-        ctx.func.signature.returns.push(AbiParam::new(types::I64));
-        emit(&mut ctx, target, op, literal, grouping);
-
-        let id = module.declare_anonymous_function(&ctx.func.signature)?;
-        module.define_function(id, &mut ctx)?;
-        module.finalize_definitions()?;
-        let address = module.get_finalized_function(id);
-        // SAFETY: the function was just finalised, and the signature built above
-        // is `Entry`: six pointer-sized parameters, one i64 result, and the
-        // target's default calling convention, which is the C one.
+        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal, grouping))?;
+        // SAFETY: `address` is a finished function with the signature that `emit`
+        // sets, which is `Entry`: six pointer-sized parameters, one i64 result, and
+        // the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
         Ok(Self { entry, grouping, _code: code })
     }
@@ -150,18 +132,6 @@ fn finished(status: i64) -> bool {
         DONE => true,
         OVERFLOW => false,
         _ => unreachable!("the generated code returns only these two"),
-    }
-}
-
-/// Dropping a `JITModule` does not release its code; `free_memory` does.
-struct CodeMemory(ManuallyDrop<JITModule>);
-
-impl Drop for CodeMemory {
-    fn drop(&mut self) {
-        // SAFETY: the module is taken once, here, and not used again. Its only
-        // function pointer is in the `FilteredSum` being dropped, and `run`
-        // borrows that, so the code is not executing.
-        unsafe { ManuallyDrop::take(&mut self.0).free_memory() }
     }
 }
 
@@ -232,15 +202,9 @@ fn emit(
     literal: i64,
     grouping: Grouping,
 ) {
-    let condition = match op {
-        CmpOp::Eq => IntCC::Equal,
-        CmpOp::Ne => IntCC::NotEqual,
-        CmpOp::Lt => IntCC::SignedLessThan,
-        CmpOp::Le => IntCC::SignedLessThanOrEqual,
-        CmpOp::Gt => IntCC::SignedGreaterThan,
-        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
-    };
     let pointer = target.pointer_type();
+    ctx.func.signature.params.extend([AbiParam::new(pointer); 6]);
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
     let row_bytes = size_of::<i64>() as i64;
     let sum_offset = offset_of!(Group, sum) as i32;
     let passed_offset = offset_of!(Group, passed) as i32;
@@ -289,7 +253,7 @@ fn emit(
     b.switch_to_block(body);
     let address = b.ins().iadd(filter, at);
     let value = b.ins().load(types::I64, memory, address, 0);
-    let passes = b.ins().icmp(condition, value, literal);
+    let passes = b.ins().icmp(jit::condition(op), value, literal);
     let address = b.ins().iadd(sum, at);
     let value = b.ins().load(types::I64, memory, address, 0);
     let value = b.ins().select(passes, value, zero);

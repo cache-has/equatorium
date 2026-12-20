@@ -372,7 +372,7 @@ fn generated_grouped_sums_cover_the_edges() {
 #[test]
 fn generated_sums_by_integer_cover_the_edges() {
     /// `Compiled`'s hash table first grows when it adds one group more than this.
-    const BEFORE_GROWTH: usize = 128;
+    const BEFORE_GROWTH: usize = 256;
 
     let mut seen = BTreeSet::new();
     for seed in SEEDS {
@@ -418,7 +418,7 @@ fn generated_sums_by_integer_cover_the_edges() {
             ("some groups with no passing row", !found.is_empty() && found.len() < possible),
             ("every group with a passing row", possible > 1 && found.len() == possible),
             ("the table grows", found.len() > BEFORE_GROWTH),
-            ("the table grows five times", found.len() > BEFORE_GROWTH << 4),
+            ("the table grows four times", found.len() > BEFORE_GROWTH << 3),
             ("a group returns after growth", returns_after_growth),
             ("key MIN", found.contains_key(&i64::MIN)),
             ("key MAX", found.contains_key(&i64::MAX)),
@@ -429,7 +429,17 @@ fn generated_sums_by_integer_cover_the_edges() {
             ("the first key never passes", !found.is_empty() && !first_found),
             ("the first key passes later", first_fails && first_found),
         ];
-        seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| *name));
+        // Far to either side of the share at which `Compiled` changes loop.
+        let switches = passing.windows(2).filter(|w| w[0] != w[1]).count();
+        let (in_registers, in_table) = (switches * 20 <= rows, switches * 5 > rows);
+        for (name, _) in edges.iter().filter(|(_, hit)| *hit) {
+            if in_registers {
+                seen.insert(format!("{name}, sum in registers"));
+            }
+            if in_table {
+                seen.insert(format!("{name}, sums in the table"));
+            }
+        }
     }
-    assert_eq!(seen.len(), 14, "only generated: {seen:?}");
+    assert_eq!(seen.len(), 23, "only generated: {seen:#?}");
 }

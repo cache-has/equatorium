@@ -1,4 +1,4 @@
-//! Finds the group of an integer key for the generated loop, one row at a time.
+//! The groups of an integer key, for the generated loops.
 //! A hash table with open addressing and linear probing. The groups are in the
 //! slots, so a lookup without collisions touches one slot; `Vectorised` goes
 //! through a group number instead, and overlaps the lookups of a batch.
@@ -7,13 +7,19 @@ use super::codegen::Group;
 use crate::hash::mix;
 
 /// A power of two. A starting point, not tuned.
-const FIRST_SLOTS: usize = 256;
+const FIRST_SLOTS: usize = 2048;
 
-/// Free while `group.passed` is 0, whatever its key. Its sum is then 0 too.
+/// Below this many slots, 1.5 MB, at most an eighth are taken, so that few keys are
+/// out of their first slot. From there on memory matters more and the limit is a half.
+const ROOMY_SLOTS: usize = 1 << 16;
+
+/// Free while `group.passed` is 0, whatever its key. Its sum is then 0 too. The probing
+/// loop reads and writes this, so its layout is fixed.
+#[repr(C)]
 #[derive(Clone, Default)]
-struct Slot {
-    group: Group,
-    key: i64,
+pub struct Slot {
+    pub group: Group,
+    pub key: i64,
 }
 
 pub struct HashGroups {
@@ -29,13 +35,18 @@ impl HashGroups {
         Self { slots: vec![Slot::default(); FIRST_SLOTS], added: 0 }
     }
 
+    pub fn slots_mut(&mut self) -> &mut [Slot] {
+        &mut self.slots
+    }
+
     /// The group of `key`, all zeros if it is new. The address holds until the next
     /// call. By then the caller must have stored the group: if its flag is still 0,
     /// its slot is free again.
     pub extern "C" fn find_or_add(&mut self, key: i64) -> *mut Group {
         let mut slot = self.probe(key);
         if self.slots[slot].group.passed == 0 {
-            if 2 * (self.added + 1) > self.slots.len() {
+            let room = if self.slots.len() < ROOMY_SLOTS { 8 } else { 2 };
+            if room * (self.added + 1) > self.slots.len() {
                 self.grow();
                 slot = self.probe(key);
             }

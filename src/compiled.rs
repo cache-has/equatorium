@@ -2,18 +2,25 @@
 //! comparison and the literal fixed in the instructions (Neumann: "Efficiently
 //! Compiling Efficient Query Plans for Modern Hardware", VLDB 2011). An ungrouped
 //! sum stays in a register from row to row; grouped sums are in an array that the
-//! dictionary codes index. Where neighbouring rows mostly share a group, the sum of
-//! the current group stays in a register too. It always does with an integer key,
-//! since reaching another group then takes a call to a hash table.
+//! dictionary codes index, or for an integer key in a hash table. Where neighbouring
+//! rows mostly share a group, another loop keeps the current group's sum in a
+//! register too.
 //!
 //! It covers one shape so far: a single `i64` comparison as the filter, at most
 //! one group-by column, and one `i64` sum.
 
 mod codegen;
 mod groups;
+mod jit;
+mod probing;
 
-use crate::{Backend, BoundAgg, BoundPred, Column, Error, NumType, Plan, ResultSet, Table, Value};
+use std::ops::Range;
+
+use crate::{
+    Backend, BoundAgg, BoundPred, CmpOp, Column, Error, NumType, Plan, ResultSet, Table, Value,
+};
 use codegen::{FilteredSum, Grouping};
+use probing::ProbingSum;
 
 /// The most dictionary values a string group-by column may have, since each query fills
 /// an array with one entry per value. A starting point, not tuned: the number of
@@ -70,7 +77,12 @@ impl Backend for Compiled {
                 })
             }
             Some(Column::I64(keys)) => {
-                compile(Grouping::HashTable)?.run_hashed(filter, summed, keys).map(|groups| {
+                let groups = if seldom_switches(filter, *op, *value, keys) {
+                    compile(Grouping::HashTable)?.run_hashed(filter, summed, keys)
+                } else {
+                    ProbingSum::compile(*op, *value)?.run(filter, summed, keys)
+                };
+                groups.map(|groups| {
                     groups.passed().map(|(k, sum)| vec![Value::I64(k), Value::I64(sum)]).collect()
                 })
             }
@@ -85,15 +97,48 @@ impl Backend for Compiled {
 /// sample of 4096 pairs. The two loops take equally long at about that share; where
 /// exactly depends on how predictable the changes are.
 fn mostly_stays_in_group(codes: &[u32]) -> bool {
-    let last = codes.len().saturating_sub(STRETCH_ROWS);
     let (mut pairs, mut changes) = (0, 0);
-    for i in 0..STRETCHES {
-        let start = i * last / (STRETCHES - 1);
-        let neighbours = codes[start..codes.len().min(start + STRETCH_ROWS)].windows(2);
+    for stretch in stretches(codes.len()) {
+        let neighbours = codes[stretch].windows(2);
         pairs += neighbours.len();
         changes += neighbours.filter(|pair| pair[0] != pair[1]).count();
     }
     changes * 5 <= pairs
+}
+
+/// Whether `FilteredSum` would call the hash table for at most 12% of rows, judged from
+/// a sample of 4160: those that pass with another key than the last one that passed.
+/// The two loops take equally long at 5 to 10% with 16 groups and at 11 to 17% with
+/// 4096. With a million `FilteredSum` is as fast or faster whatever the share, which
+/// this does not see.
+fn seldom_switches(filter: &[i64], op: CmpOp, literal: i64, keys: &[i64]) -> bool {
+    let passes = |value: i64| match op {
+        CmpOp::Eq => value == literal,
+        CmpOp::Ne => value != literal,
+        CmpOp::Lt => value < literal,
+        CmpOp::Le => value <= literal,
+        CmpOp::Gt => value > literal,
+        CmpOp::Ge => value >= literal,
+    };
+    let (mut rows, mut switches) = (0, 0);
+    for mut stretch in stretches(keys.len()) {
+        rows += stretch.len();
+        let Some(mut current) = stretch.next().map(|row| keys[row]) else { continue };
+        for row in stretch.filter(|&row| passes(filter[row])) {
+            switches += usize::from(keys[row] != current);
+            current = keys[row];
+        }
+    }
+    switches * 100 <= rows * 12
+}
+
+/// The rows to sample. In a small table the stretches overlap.
+fn stretches(rows: usize) -> impl Iterator<Item = Range<usize>> {
+    let last = rows.saturating_sub(STRETCH_ROWS);
+    (0..STRETCHES).map(move |i| {
+        let start = i * last / (STRETCHES - 1);
+        start..rows.min(start + STRETCH_ROWS)
+    })
 }
 
 fn unsupported(what: &str) -> Error {

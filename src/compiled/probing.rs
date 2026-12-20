@@ -1,0 +1,203 @@
+//! Generates and calls a second loop for a sum grouped by an `i64` key. Every row
+//! looks up its group in the hash table, in generated code, and adds to it there.
+//! Rust only adds new groups. Slow when neighbouring rows share a group, as each then
+//! waits for the one before.
+
+use std::mem::{offset_of, transmute};
+
+use cranelift::codegen::Context;
+use cranelift::codegen::isa::TargetFrontendConfig;
+use cranelift::prelude::*;
+
+use super::codegen::Group;
+use super::groups::{HashGroups, Slot};
+use super::jit::{self, CodeMemory};
+use crate::{CmpOp, Error};
+
+/// Filter column, sum column, length of each in bytes, keys, slots, number of slots
+/// less one, byte offset of the row to start at. Returns the length once every row
+/// is done, `OVERFLOW`, or the offset of a row whose group must be added first.
+type Entry = unsafe extern "C" fn(
+    *const i64,
+    *const i64,
+    usize,
+    *const i64,
+    *mut Slot,
+    usize,
+    usize,
+) -> usize;
+
+const OVERFLOW: usize = usize::MAX;
+
+pub struct ProbingSum {
+    entry: Entry,
+    /// Holds the code `entry` points to, so it must live as long as `entry`.
+    _code: CodeMemory,
+}
+
+impl ProbingSum {
+    pub fn compile(op: CmpOp, literal: i64) -> Result<Self, Error> {
+        let (address, code) = jit::compile(|ctx, target| emit(ctx, target, op, literal))?;
+        // SAFETY: `address` is a finished function with the signature that `emit`
+        // sets, which is `Entry`: seven pointer-sized parameters, one such result, and
+        // the target's default calling convention, which is the C one.
+        let entry = unsafe { transmute::<*const u8, Entry>(address) };
+        Ok(Self { entry, _code: code })
+    }
+
+    /// `None` if a sum overflowed.
+    pub fn run(&self, filter: &[i64], sum: &[i64], keys: &[i64]) -> Option<HashGroups> {
+        assert_eq!(filter.len(), sum.len());
+        assert_eq!(filter.len(), keys.len());
+        let mut groups = HashGroups::new();
+        let bytes = size_of_val(filter);
+        let mut at = 0;
+        let mut added = None;
+        loop {
+            let slots = groups.slots_mut();
+            let mask = slots.len() - 1;
+            // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
+            // from each of three i64 columns of that length, starting at `at`,
+            // which is 0 or a row it returned. Every slot index is masked with the
+            // number of slots less one, a power of two less one, so it stays inside.
+            at = unsafe {
+                let (filter, sum, keys) = (filter.as_ptr(), sum.as_ptr(), keys.as_ptr());
+                (self.entry)(filter, sum, bytes, keys, slots.as_mut_ptr(), mask, at)
+            };
+            if at == bytes {
+                return Some(groups);
+            }
+            if at == OVERFLOW {
+                return None;
+            }
+            // The loop then finds the key in its slot, and sets the flag. Returning for
+            // the same row again would mean that it looked elsewhere than `groups` did.
+            debug_assert_ne!(added, Some(at), "the group just added was not found");
+            added = Some(at);
+            groups.find_or_add(keys[at / size_of::<i64>()]);
+        }
+    }
+}
+
+/// ```text
+/// entry:    jump head(start - 8)
+/// head(before):
+///           at = before + 8; if at < bytes: body else: done
+/// body:     passes = filter[at] op literal
+///           value = passes ? sum[at] : 0
+///           jump probe(mix(keys[at]) & mask)
+/// probe(index):
+///           if slots[index].key == keys[at]: add else: other
+/// add:      slot.sum += value; slot.passed |= passes
+///           if overflow: overflow else: head(at)
+/// other:    if slot.passed == 0: absent else: probe((index + 1) & mask)
+/// absent:   if passes: return at else: head(at)
+/// done:     return bytes
+/// overflow: return OVERFLOW
+/// ```
+///
+/// A new group is added by returning and not by a call, so that no register has to
+/// survive one. The loop is then entered again at the same row.
+///
+/// The key is compared before the flag, because a group just added has its key but
+/// not yet its flag. Key 0 therefore also matches a free slot, which is where its
+/// group belongs.
+fn emit(ctx: &mut Context, target: TargetFrontendConfig, op: CmpOp, literal: i64) {
+    let pointer = target.pointer_type();
+    ctx.func.signature.params.extend([AbiParam::new(pointer); 7]);
+    ctx.func.signature.returns.push(AbiParam::new(pointer));
+    let row_bytes = size_of::<i64>() as i64;
+    let group_offset = offset_of!(Slot, group);
+    let sum_offset = (group_offset + offset_of!(Group, sum)) as i32;
+    let passed_offset = (group_offset + offset_of!(Group, passed)) as i32;
+    let key_offset = offset_of!(Slot, key) as i32;
+    let memory = MemFlagsData::trusted();
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+    let [entry, head, body, probe, add] = [(); 5].map(|()| b.create_block());
+    let cold @ [other, absent, done, overflow, new] = [(); 5].map(|()| b.create_block());
+    for block in cold {
+        b.set_cold_block(block);
+    }
+
+    b.append_block_params_for_function_params(entry);
+    let [filter, sum, bytes, keys, slots, mask, start] = b.block_params(entry)[..] else {
+        unreachable!("the signature has seven parameters")
+    };
+
+    b.switch_to_block(entry);
+    let zero = b.ins().iconst(types::I64, 0);
+    let literal = b.ins().iconst(types::I64, literal);
+    let before = b.ins().iadd_imm_s(start, -row_bytes);
+    b.ins().jump(head, &[before.into()]);
+
+    b.switch_to_block(head);
+    let before = b.append_block_param(head, pointer);
+    let at = b.ins().iadd_imm_s(before, row_bytes);
+    let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
+    b.ins().brif(more, body, &[], done, &[]);
+
+    b.switch_to_block(body);
+    let [value, summand, key] = [filter, sum, keys].map(|column| {
+        let address = b.ins().iadd(column, at);
+        b.ins().load(types::I64, memory, address, 0)
+    });
+    let passes = b.ins().icmp(jit::condition(op), value, literal);
+    let value = b.ins().select(passes, summand, zero);
+    let passes_i64 = b.ins().uextend(types::I64, passes);
+    // The same function as `hash::mix`.
+    let mut hash = key;
+    for (shift, factor) in [(30, 0xbf58_476d_1ce4_e5b9_u64), (27, 0x94d0_49bb_1331_11eb)] {
+        let high = b.ins().ushr_imm_u(hash, shift);
+        let folded = b.ins().bxor(hash, high);
+        let factor = b.ins().iconst(types::I64, factor as i64);
+        hash = b.ins().imul(folded, factor);
+    }
+    let high = b.ins().ushr_imm_u(hash, 31);
+    let hash = b.ins().bxor(hash, high);
+    let home = b.ins().band(hash, mask);
+    b.ins().jump(probe, &[home.into()]);
+
+    b.switch_to_block(probe);
+    let index = b.append_block_param(probe, pointer);
+    // A `Slot` is 24 bytes: 8 times 3.
+    const { assert!(size_of::<Slot>() == 24) };
+    let twice = b.ins().ishl_imm_u(index, 1);
+    let thrice = b.ins().iadd(index, twice);
+    let slot_at = b.ins().ishl_imm_u(thrice, 3);
+    let slot = b.ins().iadd(slots, slot_at);
+    let slot_key = b.ins().load(types::I64, memory, slot, key_offset);
+    let same = b.ins().icmp(IntCC::Equal, slot_key, key);
+    b.ins().brif(same, add, &[], other, &[]);
+
+    b.switch_to_block(add);
+    let total = b.ins().load(types::I64, memory, slot, sum_offset);
+    let (total, overflowed) = b.ins().sadd_overflow(total, value);
+    b.ins().store(memory, total, slot, sum_offset);
+    let passed = b.ins().load(types::I64, memory, slot, passed_offset);
+    let passed = b.ins().bor(passed, passes_i64);
+    b.ins().store(memory, passed, slot, passed_offset);
+    b.ins().brif(overflowed, overflow, &[], head, &[at.into()]);
+
+    b.switch_to_block(other);
+    let taken = b.ins().load(types::I64, memory, slot, passed_offset);
+    let next = b.ins().iadd_imm_s(index, 1);
+    let next = b.ins().band(next, mask);
+    b.ins().brif(taken, probe, &[next.into()], absent, &[]);
+
+    b.switch_to_block(absent);
+    b.ins().brif(passes, new, &[], head, &[at.into()]);
+
+    b.switch_to_block(new);
+    b.ins().return_(&[at]);
+
+    b.switch_to_block(done);
+    b.ins().return_(&[bytes]);
+
+    b.switch_to_block(overflow);
+    let status = b.ins().iconst(pointer, OVERFLOW as i64);
+    b.ins().return_(&[status]);
+
+    b.seal_all_blocks();
+    b.finalize(target);
+}

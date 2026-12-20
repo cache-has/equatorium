@@ -115,8 +115,17 @@ fn the_group_by_column_has_a_size_limit() {
     assert!(matches!(sum_over(4097), Err(Error::Unsupported(_))));
 }
 
-/// `sum(x)` grouped by an integer `k`, over the rows where `x` is not 5.
+/// `sum(x)` grouped by an integer `k`, over the rows where `x` is not 5. Runs the rows
+/// as they are, and again with many rows that fail the filter after them. That changes
+/// no result, but `Compiled` then uses its other loop.
 fn sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
+    let failing = vec![(rows[rows.len() - 1].0, 5); 20 * rows.len()];
+    let result = run_sum_by_integer(rows);
+    assert_eq!(run_sum_by_integer(&[rows, &failing].concat()), result);
+    result
+}
+
+fn run_sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
     let table = Table::new(vec![
         ("k", Column::I64(rows.iter().map(|&(k, _)| k).collect())),
         ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
@@ -153,7 +162,7 @@ fn a_sum_that_overflows_in_one_integer_group_is_an_error() {
 
 #[test]
 fn an_integer_group_appears_only_if_a_row_passed() {
-    // The first row's group is in the table before the loop runs.
+    // One of the loops starts with the first row's group already in the table.
     let zero = |k| vec![Value::I64(k), Value::I64(0)];
     assert_eq!(sum_by_integer(&[(0, 5), (7, 5)]), Ok(vec![]));
     assert_eq!(sum_by_integer(&[(7, 5), (0, 0)]), Ok(vec![zero(0)]));
