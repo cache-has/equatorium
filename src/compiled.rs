@@ -2,8 +2,8 @@
 //! comparison, the aggregates and the columns of the key fixed in the instructions
 //! (Neumann: "Efficiently Compiling Efficient Query Plans for Modern Hardware", VLDB
 //! 2011). Without a group-by the results stay in registers from row to row. The groups
-//! are in an array that the dictionary codes index, or in a hash table if the key has an
-//! integer or there are too many possible combinations of strings. Where neighbouring
+//! are in an array that the key indexes, its columns read as the digits of one number, if
+//! it can take at most 4096 values; else in a hash table. Where neighbouring
 //! rows mostly share a group, another loop keeps the current group in registers too.
 //!
 //! It covers every plan but those with more than 64 different aggregates.
@@ -263,9 +263,18 @@ mod tests {
             ("other", scattered(3)),
             ("string", strings(40)),
             ("many", strings(900)),
+            // Over nearly all of `i64`, so a word of its own beside other columns.
+            (
+                "wide",
+                Column::I64(
+                    (0..rows)
+                        .map(|row| (row % 300).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
+                        .collect(),
+                ),
+            ),
         ])
         .unwrap();
-        let keys: [&[&str]; 7] = [
+        let keys: [&[&str]; 9] = [
             &[],
             &["string"],
             &["string", "many"],
@@ -273,6 +282,8 @@ mod tests {
             &["integer", "other"],
             &["many", "other", "string"],
             &["integer", "other", "filter"],
+            &["wide"],
+            &["string", "wide", "many"],
         ];
         let filters = [None, Some(0), Some(3), Some(50), Some(100)];
         let aggregates: [&[Aggregate]; 5] = [

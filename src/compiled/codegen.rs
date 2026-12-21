@@ -90,8 +90,9 @@ impl RegisterLoop {
         let mut groups = vec![0; combinations.max(1) * self.row.group_words()];
         // SAFETY: the loop writes entry 0 of `groups`, which always exists, and the
         // entry of each number it computes. `DictColumn` gives out no code without
-        // storing its value, so every code is below the size of its dictionary, and
-        // every number below `combinations`.
+        // storing its value, so every code is below the size of its dictionary. `Table`
+        // is not changed after it found the range of each integer column, so every
+        // integer is inside it. So every number is below `combinations`.
         let status = unsafe { self.call(table, row, key, groups.as_mut_ptr(), ptr::null_mut()) };
         if status == DONE { Ok(groups) } else { Err(overflowed_state(status)) }
     }

@@ -105,6 +105,16 @@ fn compiled_agrees_with_reference_on_sums_by_integer() {
     assert_agrees(&Compiled, Case::sum_by_integer, SEEDS);
 }
 
+#[test]
+fn vectorised_agrees_with_reference_on_sums_by_integer() {
+    assert_agrees(&Vectorised, Case::sum_by_integer, SEEDS);
+}
+
+#[test]
+fn vectorised_agrees_with_reference_on_sums_by_mixed_columns() {
+    assert_agrees(&Vectorised, Case::sum_by_mixed, SEEDS);
+}
+
 /// One engine for all cases, so that generated code runs again with other tables,
 /// literals and dictionaries than it was first generated for.
 #[test]
@@ -495,16 +505,20 @@ fn generated_sums_by_integer_cover_the_edges() {
         // Far to either side of the share at which `Compiled` changes loop.
         let switches = passing.windows(2).filter(|w| w[0] != w[1]).count();
         let (in_registers, in_table) = (switches * 20 <= rows, switches * 5 > rows);
+        // `Compiled` and `Vectorised` have at most 4096 array entries.
+        let range = table.range(*key).map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
+        let lookup = if range <= 4096 { "array" } else { "hash table" };
         for (name, _) in edges.iter().filter(|(_, hit)| *hit) {
             if in_registers {
-                seen.insert(format!("{name}, sum in registers"));
+                seen.insert(format!("{name}, sum in registers, {lookup}"));
             }
             if in_table {
-                seen.insert(format!("{name}, sums in the table"));
+                seen.insert(format!("{name}, sums in the table, {lookup}"));
             }
         }
     }
-    assert_eq!(seen.len(), 23, "only generated: {seen:#?}");
+    // An empty table has no range, so it always takes the array.
+    assert_eq!(seen.len(), 40, "only generated: {seen:#?}");
 }
 
 #[test]
@@ -548,6 +562,42 @@ fn generated_sums_by_strings_cover_the_edges() {
     assert_eq!(seen.len(), 26, "only generated: {seen:#?}");
 }
 
+/// The words of `Compiled`'s key, as its rule makes them: columns in order, each a digit
+/// with its base, a string's the size of its dictionary and an integer's its range. A
+/// string starts a new word where the product would pass 2^64; an integer that does not
+/// fit is a word of its own, `None`.
+fn key_words(table: &Table, keys: &[usize]) -> Vec<Option<Vec<(bool, u128)>>> {
+    let mut words = vec![];
+    let mut digits: Vec<(bool, u128)> = vec![];
+    for &col in keys {
+        let product: u128 = digits.iter().map(|&(_, base)| base).product();
+        let fits = |base: u128| product.checked_mul(base).is_some_and(|n| n <= 1 << 64);
+        match table.column(col) {
+            Column::I64(_) => {
+                let base =
+                    table.range(col).map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
+                if fits(base) {
+                    digits.push((true, base));
+                } else {
+                    words.push(None);
+                }
+            }
+            Column::Dict(d) => {
+                let base = d.values().len() as u128;
+                if !fits(base) {
+                    words.push(Some(std::mem::take(&mut digits)));
+                }
+                digits.push((false, base));
+            }
+            Column::F64(_) => unreachable!("bind rejects float keys"),
+        }
+    }
+    if !digits.is_empty() {
+        words.push(Some(digits));
+    }
+    words
+}
+
 #[test]
 fn generated_sums_by_mixed_columns_cover_the_edges() {
     let mut seen = BTreeSet::new();
@@ -559,9 +609,14 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
         let is_integer = |col: &usize| matches!(table.column(*col), Column::I64(_));
         let integers = plan.keys.iter().filter(|col| is_integer(col)).count();
         let strings = plan.keys.len() - integers;
-        // The key in `Compiled`'s hash table has one word per integer column, and one
-        // for all string columns.
-        let words = integers + usize::from(strings > 0);
+        let key = key_words(&table, &plan.keys);
+        let words = key.len();
+        let digits: Vec<(bool, u128)> = key.iter().flatten().flatten().copied().collect();
+        let in_array = match &key[..] {
+            [Some(digits)] => digits.iter().map(|&(_, base)| base).product::<u128>() <= 4096,
+            _ => false,
+        };
+        let integer_digit = digits.iter().any(|&(integer, _)| integer);
         let changes = (1..rows)
             .filter(|&r| {
                 plan.keys.iter().any(|&col| match table.column(col) {
@@ -586,6 +641,16 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
                     .any(|w| w[0][..plan.keys.len() - 1] == w[1][..plan.keys.len() - 1]),
             ),
             ("strings before an integer", strings > 0 && !is_integer(&plan.keys[0])),
+            ("an integer in the array", in_array && integer_digit),
+            ("an integer as a digit, hashed", !in_array && integer_digit),
+            ("an integer as a word of its own", key.contains(&None)),
+            ("a range of 2^64 as a digit", digits.contains(&(true, 1 << 64))),
+            (
+                "an integer and a string in one word",
+                key.iter()
+                    .flatten()
+                    .any(|word| word.iter().any(|d| d.0) && word.iter().any(|d| !d.0)),
+            ),
             (
                 "one column twice",
                 (1..plan.keys.len()).any(|i| plan.keys[..i].contains(&plan.keys[i])),
@@ -597,7 +662,7 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
             seen.insert(format!("several string columns, {words} words"));
         }
     }
-    assert_eq!(seen.len(), 44, "only generated: {seen:#?}");
+    assert_eq!(seen.len(), 59, "only generated: {seen:#?}");
 }
 
 #[test]

@@ -13,6 +13,8 @@ fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Table, Plan) {
     let table = Table::new(vec![
         ("x", Column::I64((0..rows).map(|row| row * 37 % 100).collect())),
         ("few", Column::I64((0..rows).map(|row| row % 7).collect())),
+        // As many values, over too wide a range for an array.
+        ("few, spread", Column::I64((0..rows).map(|row| row % 7 * 1_000_003).collect())),
         ("many", Column::I64((0..rows).map(|row| row / 8).collect())),
         ("ordered", Column::I64((0..rows).map(|row| row / 200).collect())),
         (
@@ -64,8 +66,9 @@ fn auto_compiles_once_enough_rows_were_scanned() {
 fn auto_interprets_where_the_loop_is_slower() {
     // Few rows in each group.
     assert_eq!(chosen(3, sum(200_000, 50, Some("many"))), ["vectorised"; 3]);
-    // Few rows pass, so a hash table is not worth setting up.
-    assert_eq!(chosen(3, sum(200_000, 2, Some("few"))), ["vectorised"; 3]);
+    // Few rows pass, so a hash table is not worth setting up, but an array is.
+    assert_eq!(chosen(3, sum(200_000, 2, Some("few, spread"))), ["vectorised"; 3]);
+    assert_eq!(chosen(3, sum(200_000, 2, Some("few"))), ["compiled"; 3]);
     assert_eq!(chosen(3, sum(200_000, 2, Some("string"))), ["compiled"; 3]);
     // A small table, however often it is scanned.
     assert_eq!(chosen(40, sum(4_000, 50, None)), ["vectorised"; 40]);

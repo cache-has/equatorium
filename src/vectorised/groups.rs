@@ -1,4 +1,4 @@
-//! Numbers groups, a batch at a time. A small key domain indexes an array;
+//! Numbers groups, a batch at a time. A key of few possible values indexes an array;
 //! any other goes through a hash table with open addressing and linear probing.
 
 use crate::hash::{factor, mix};
@@ -18,10 +18,12 @@ pub(super) struct Groups {
 }
 
 enum Lookup {
-    /// One entry per possible key. The key's codes, read as the digits of one
+    /// One entry per possible key. The key's columns, read as the digits of one
     /// number, are its index, so different keys never share an entry.
     Array {
-        sizes: Vec<usize>,
+        /// Per column: the base of its digit and the value counted as 0, the smallest
+        /// of an integer column and 0 for codes.
+        digits: Vec<(usize, i64)>,
         groups: Vec<usize>,
     },
     Hash(HashTable),
@@ -30,18 +32,23 @@ enum Lookup {
 impl Groups {
     /// Chooses the lookup for the whole query from the group-by columns.
     pub(super) fn new(table: &Table, key_columns: &[usize]) -> Self {
-        let sizes: Option<Vec<usize>> = key_columns
+        let digits: Option<Vec<(usize, i64)>> = key_columns
             .iter()
             .map(|&col| match table.column(col) {
-                Column::Dict(d) => Some(d.values().len()),
-                _ => None,
+                Column::Dict(d) => Some((d.values().len(), 0)),
+                // No range means no rows, which a base of 0 says as an empty dictionary does.
+                Column::I64(_) => table.range(col).map_or(Some((0, 0)), |range| {
+                    let base = usize::try_from(range.end().abs_diff(*range.start())).ok()?;
+                    Some((base.checked_add(1)?, *range.start()))
+                }),
+                Column::F64(_) => None,
             })
             .collect();
-        let array = sizes.and_then(|sizes| {
+        let array = digits.and_then(|digits| {
             // No group-by columns give a product of 1: one entry for the one group.
-            let entries = sizes.iter().try_fold(1_usize, |n, &size| n.checked_mul(size))?;
+            let entries = digits.iter().try_fold(1_usize, |n, &(base, _)| n.checked_mul(base))?;
             (entries <= MAX_ARRAY_ENTRIES)
-                .then(|| Lookup::Array { sizes, groups: vec![EMPTY; entries] })
+                .then(|| Lookup::Array { digits, groups: vec![EMPTY; entries] })
         });
         Self {
             keys: Keys { width: key_columns.len(), len: 0, words: Vec::new() },
@@ -62,11 +69,13 @@ impl Groups {
     /// `parts` holds one vector per key column.
     pub(super) fn assign(&mut self, parts: &[Vec<i64>], rows: usize) -> Vec<usize> {
         match &mut self.lookup {
-            Lookup::Array { sizes, groups } => {
+            Lookup::Array { digits, groups } => {
                 let mut indexes = vec![0; rows];
-                for (part, &size) in parts.iter().zip(&*sizes) {
-                    for (index, &code) in indexes.iter_mut().zip(part) {
-                        *index = *index * size + code as usize;
+                for (part, &(base, smallest)) in parts.iter().zip(&*digits) {
+                    for (index, &value) in indexes.iter_mut().zip(part) {
+                        // In `u64`: the difference of two `i64`s can need all 64 bits.
+                        let digit = (value as u64).wrapping_sub(smallest as u64);
+                        *index = *index * base + digit as usize;
                     }
                 }
                 let keys = &mut self.keys;

@@ -16,19 +16,21 @@ There are three backends. `Reference` runs a row at a time and is the correctnes
 oracle. `Vectorised` runs batches of 1024 rows: filters narrow a list of selected
 row positions, each selected row gets a group number, then each aggregate loops
 over the selected values. Group numbers come from an array when the group-by
-columns are dictionary-encoded and have few possible combinations, and from a
-hash table otherwise. `Compiled` generates machine code for each query with
+columns have few possible combinations, and from a hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparisons and the aggregates built into
 the instructions. It covers every plan with at most 64 different sums, minima, maxima
 and averages. There are two ways to filter. One evaluates the filter without a branch
 and then does the same for every row, where one that fails changes nothing. The other
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
-Without a group-by the results stay in registers. With one, the dictionary codes of all
-string columns are read as the digits of one number, whose bases are the dictionary
-sizes, and each `i64` column adds a number of its own to the key.
+Without a group-by the results stay in registers. With one, the columns are read as the
+digits of one number: a string as its dictionary code, in base the dictionary size, and an
+`i64` as its distance from the column's smallest value, in base the column's range. A
+table finds the smallest and largest value of each `i64` column when it is built. An `i64`
+whose range does not fit in 64 bits beside the digits before it is a number of its own,
+and strings that do not fit start another.
 
-- Strings with at most 4096 possible combinations index an array of groups. There are
+- Keys with at most 4096 possible combinations index an array of groups. There are
   two loops. One updates the array on every row. The other keeps the current group
   in registers until it changes, and is used when a sample of the rows
   shows at most a fifth of neighbours in different groups, as in a sorted column.

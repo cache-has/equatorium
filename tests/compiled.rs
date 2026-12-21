@@ -3,7 +3,7 @@
 
 use equatorium::{
     Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
-    Reference, Table, Value, bind,
+    Reference, Table, Value, Vectorised, bind,
 };
 
 #[test]
@@ -214,8 +214,9 @@ fn a_sum_that_overflows_in_one_integer_group_is_an_error() {
         groups(&[(1, i64::MAX), (2, 1)])
     );
 
-    // The full group waits in the hash table while it grows.
-    let mut rows = vec![(-1, i64::MAX)];
+    // The full group waits in the hash table while it grows. A key that fails makes the
+    // range too wide for an array.
+    let mut rows = vec![(1 << 40, 5), (-1, i64::MAX)];
     rows.extend((0..1000).map(|k| (k, 0)));
     rows.push((-1, 1));
     assert_eq!(sum_by_integer(&rows), overflow);
@@ -276,20 +277,85 @@ fn every_column_tells_groups_apart() {
     }
 }
 
-/// A key of zeros looks like the key of a free slot.
+/// A key of zeros looks like the key of a free slot. Each key is counted from the smallest
+/// of its column, so [0, 0] is such a key. The first row fails, and makes the range too wide
+/// for an array.
 #[test]
 fn a_key_of_zeros_is_a_key() {
     let row = |key: [i64; 2], sum| [key[0], key[1], sum].map(Value::I64).to_vec();
-    assert_eq!(sum_by_integers(&[([0, 0], 5), ([0, 1], 5)]), Ok(vec![]));
-    assert_eq!(sum_by_integers(&[([0, 0], 0), ([0, 1], 5)]), Ok(vec![row([0, 0], 0)]));
+    let wide = ([0, 1 << 40], 5);
+    assert_eq!(sum_by_integers(&[wide, ([0, 0], 5), ([0, 1], 5)]), Ok(vec![]));
+    assert_eq!(sum_by_integers(&[wide, ([0, 0], 0), ([0, 1], 5)]), Ok(vec![row([0, 0], 0)]));
     assert_eq!(
-        sum_by_integers(&[([0, 0], 5), ([0, 1], 2), ([1, 0], 3), ([0, 0], 4), ([0, 1], 1)]),
+        sum_by_integers(&[wide, ([0, 0], 5), ([0, 1], 2), ([1, 0], 3), ([0, 0], 4), ([0, 1], 1)]),
         Ok(vec![row([0, 0], 4), row([0, 1], 3), row([1, 0], 3)])
     );
     // It waits among others while the table grows.
-    let mut rows: Vec<([i64; 2], i64)> = (0..1000).map(|i| ([0, i], 10)).collect();
+    let mut rows: Vec<([i64; 2], i64)> = vec![wide];
+    rows.extend((0..1000).map(|i| ([0, i], 10)));
     rows.push(([0, 0], i64::MAX));
     assert_eq!(sum_by_integers(&rows), Err(Error::Overflow("sum(x)".into())));
+}
+
+/// `sum(x)` where `x` is not 5, grouped by `keys`, from `Compiled` and `Vectorised`, each
+/// checked against `Reference`.
+fn agrees_with_reference(columns: Vec<(&str, Column)>, keys: &[&str]) -> Vec<Vec<Value>> {
+    let table = Table::new(columns).unwrap();
+    let query = keys.iter().fold(
+        Query::new()
+            .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
+            .aggregate(Aggregate::Sum("x".into())),
+        |query, key| query.group_by(key),
+    );
+    let plan = bind(&table, &query).unwrap();
+    let expected = Reference.execute(&table, &plan).unwrap();
+    assert_eq!(Compiled.execute(&table, &plan).as_ref(), Ok(&expected), "compiled");
+    assert_eq!(Vectorised.execute(&table, &plan).as_ref(), Ok(&expected), "vectorised");
+    expected.rows
+}
+
+#[test]
+fn integers_group_on_both_sides_of_the_array_limit() {
+    // Ranges of 4096 and 4097, from a negative smallest value. One row in five fails.
+    for range in [4096, 4097] {
+        let k: Vec<i64> = (0..range).map(|i| i * 7 % range - 2000).collect();
+        let x: Vec<i64> = (0..range).map(|i| if i % 5 == 0 { 5 } else { i }).collect();
+        let found =
+            agrees_with_reference(vec![("k", Column::I64(k)), ("x", Column::I64(x))], &["k"]);
+        assert_eq!(found.len(), (range - (range + 4) / 5) as usize);
+    }
+}
+
+#[test]
+fn an_integer_may_range_over_all_of_i64() {
+    let wide = || Column::I64(vec![i64::MIN, 0, i64::MAX, i64::MIN, 3]);
+    let x = || Column::I64(vec![1, 2, 3, 4, 5]);
+    let found = agrees_with_reference(vec![("k", wide()), ("x", x())], &["k"]);
+    assert_eq!(found, integers(&[&[i64::MIN, 5], &[0, 2], &[i64::MAX, 3]]).unwrap());
+    // A column of one value has a base of 1, so a range of 2^64 still fits beside it.
+    let one = Column::I64(vec![-9; 5]);
+    let found = agrees_with_reference(vec![("one", one), ("k", wide()), ("x", x())], &["one", "k"]);
+    assert_eq!(found.len(), 3);
+    // Two values do not, so the wide column becomes a word of its own, either side of them.
+    let two = || Column::I64(vec![1, 2, 1, 2, 2]);
+    for keys in [["two", "k"], ["k", "two"]] {
+        let columns = vec![("two", two()), ("k", wide()), ("x", x())];
+        assert_eq!(agrees_with_reference(columns, &keys).len(), 4);
+    }
+}
+
+#[test]
+fn an_integer_fits_beside_strings_while_the_product_fits() {
+    let strings = || Column::Dict(DictColumn::from_strs(["a", "b", "a", "b"]).unwrap());
+    let x = || Column::I64(vec![1, 2, 3, 4]);
+    // With 2 strings, a range of 2^63 fits in 64 bits and one more does not.
+    for largest in [i64::MAX, i64::MAX - 1] {
+        let k = Column::I64(vec![-1, largest, -1, 0]);
+        for keys in [["s", "k"], ["k", "s"]] {
+            let columns = vec![("s", strings()), ("k", k.clone()), ("x", x())];
+            assert_eq!(agrees_with_reference(columns, &keys).len(), 3);
+        }
+    }
 }
 
 /// Aggregates over rows of a key and two values, `x` and `y`, where `x` is not 5. The key
