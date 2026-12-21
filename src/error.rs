@@ -10,6 +10,8 @@ pub enum Error {
         found: usize,
     },
     TypeMismatch(String),
+    /// A string column has more distinct values than a `u32` code can name.
+    TooManyStrings,
     Overflow(String),
     /// The backend cannot run this plan; another one can.
     Unsupported(String),
@@ -28,6 +30,7 @@ impl fmt::Display for Error {
                 write!(f, "column `{column}` has {found} rows, expected {expected}")
             }
             Error::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
+            Error::TooManyStrings => write!(f, "more than u32::MAX distinct strings in a column"),
             Error::Overflow(what) => write!(f, "integer overflow in {what}"),
             Error::Unsupported(what) => write!(f, "unsupported plan: {what}"),
             Error::Codegen(msg) => write!(f, "code generation failed: {msg}"),

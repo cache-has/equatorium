@@ -248,7 +248,7 @@ mod tests {
             |n: i64| Column::I64((0..rows).map(|row| row * row * 7 % 1009 % n).collect());
         let strings = |n: i64| {
             let names = (0..rows).map(|row| format!("{:03}", (row / 5 + row % 3) % n));
-            Column::Dict(DictColumn::from_strs(names))
+            Column::Dict(DictColumn::from_strs(names).unwrap())
         };
         let floats = (0..rows).map(|row| if row % 50 == 7 { f64::NAN } else { row as f64 / 8.0 });
         let table = Table::new(vec![

@@ -114,7 +114,9 @@ fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
         let keys = random(values);
         let column = if kind == 's' {
             let names: Vec<String> = (0..values).map(|value| format!("value {value:06}")).collect();
-            Column::Dict(DictColumn::from_strs(keys.iter().map(|&key| &names[key as usize])))
+            Column::Dict(
+                DictColumn::from_strs(keys.iter().map(|&key| &names[key as usize])).unwrap(),
+            )
         } else {
             Column::I64(keys)
         };

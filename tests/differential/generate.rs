@@ -279,10 +279,13 @@ fn f64_column(rng: &mut Rng, rows: usize) -> Column {
 }
 
 fn str_column(rng: &mut Rng, rows: usize) -> Column {
-    Column::Dict(DictColumn::from_strs(draws(rng, rows).into_iter().map(|k| match k {
-        0 => String::new(),
-        k => format!("v{k}"),
-    })))
+    Column::Dict(
+        DictColumn::from_strs(draws(rng, rows).into_iter().map(|k| match k {
+            0 => String::new(),
+            k => format!("v{k}"),
+        }))
+        .unwrap(),
+    )
 }
 
 fn sort(column: &mut Column) {
@@ -293,7 +296,7 @@ fn sort(column: &mut Column) {
             let mut strings: Vec<&str> =
                 d.codes().iter().map(|&code| &*d.values()[code as usize]).collect();
             strings.sort_unstable();
-            *column = Column::Dict(DictColumn::from_strs(strings));
+            *column = Column::Dict(DictColumn::from_strs(strings).unwrap());
         }
     }
 }

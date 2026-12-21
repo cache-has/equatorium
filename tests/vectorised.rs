@@ -52,7 +52,8 @@ fn groups_keep_their_rows_as_the_hash_table_grows() {
 fn a_key_domain_too_large_to_count_still_groups() {
     // Six keys of 2^11 values: 2^66 possible keys, which wraps to 0 in 64 bits.
     let names: Vec<String> = (0..2048).map(|id| format!("{id:04}")).collect();
-    let table = Table::new(vec![("s", Column::Dict(DictColumn::from_strs(&names)))]).unwrap();
+    let table =
+        Table::new(vec![("s", Column::Dict(DictColumn::from_strs(&names).unwrap()))]).unwrap();
     let query = (0..6).fold(Query::new(), |q, _| q.group_by("s")).aggregate(Aggregate::Count);
     let plan = bind(&table, &query).unwrap();
 

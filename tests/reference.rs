@@ -7,7 +7,9 @@ fn sales() -> Table {
     Table::new(vec![
         (
             "region",
-            Column::Dict(DictColumn::from_strs(["west", "east", "west", "east", "north", "west"])),
+            Column::Dict(
+                DictColumn::from_strs(["west", "east", "west", "east", "north", "west"]).unwrap(),
+            ),
         ),
         ("year", Column::I64(vec![2024, 2024, 2025, 2025, 2025, 2025])),
         ("units", Column::I64(vec![10, 20, 30, 40, 50, 60])),

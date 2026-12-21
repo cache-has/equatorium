@@ -178,8 +178,9 @@ fn key_columns(key: Key, names: &[String], rows: usize, state: &mut u64) -> (Col
             let keys = DictColumn::from_strs((0..rows).map(|_| match names {
                 [] => "",
                 _ => &names[next(state) as usize % names.len()],
-            }));
-            let one_each = DictColumn::from_strs(keys.values());
+            }))
+            .unwrap();
+            let one_each = DictColumn::from_strs(keys.values()).unwrap();
             (Column::Dict(keys), Column::Dict(one_each))
         }
     }

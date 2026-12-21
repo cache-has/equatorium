@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::Error;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
     I64,
@@ -19,13 +21,14 @@ impl DictColumn {
     /// Codes are in the order of the strings, so comparing two compares their strings.
     ///
     /// ```
-    /// let column = equatorium::DictColumn::from_strs(["pear", "apple", "pear", "fig"]);
+    /// let column = equatorium::DictColumn::from_strs(["pear", "apple", "pear", "fig"])?;
     /// assert_eq!(column.values(), ["apple", "fig", "pear"]);
     /// assert_eq!(column.codes(), [2, 0, 2, 1]);
     /// assert_eq!(column.code_of("fig"), Some(1));
     /// assert_eq!(column.code_of("plum"), None);
+    /// # Ok::<(), equatorium::Error>(())
     /// ```
-    pub fn from_strs<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Self {
+    pub fn from_strs<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Result<Self, Error> {
         let mut lookup: HashMap<String, u32> = HashMap::new();
         let mut values = Vec::new();
         let mut codes = Vec::new();
@@ -34,8 +37,7 @@ impl DictColumn {
             let code = match lookup.get(s) {
                 Some(&code) => code,
                 None => {
-                    let code =
-                        u32::try_from(values.len()).expect("more than u32::MAX distinct strings");
+                    let code = u32::try_from(values.len()).map_err(|_| Error::TooManyStrings)?;
                     lookup.insert(s.to_owned(), code);
                     values.push(s.to_owned());
                     code
@@ -53,7 +55,7 @@ impl DictColumn {
         }
         codes.iter_mut().for_each(|code| *code = sorted_code[*code as usize]);
         values.sort_unstable();
-        Self { codes, values }
+        Ok(Self { codes, values })
     }
 
     pub fn codes(&self) -> &[u32] {

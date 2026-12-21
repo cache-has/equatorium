@@ -40,7 +40,7 @@ fn a_sum_of_zero_is_not_an_empty_result() {
 /// `sum(x)` grouped by `k`, over the rows where `x` is not 5.
 fn grouped_sum(rows: &[(&str, i64)]) -> Result<Vec<Vec<Value>>, Error> {
     let table = Table::new(vec![
-        ("k", Column::Dict(DictColumn::from_strs(rows.iter().map(|(k, _)| k)))),
+        ("k", Column::Dict(DictColumn::from_strs(rows.iter().map(|(k, _)| k)).unwrap())),
         ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
     ])
     .unwrap();
@@ -113,7 +113,7 @@ fn sum_by_strings(rows: &[(Vec<String>, i64)]) -> Result<Vec<Vec<Value>>, Error>
             .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
             .aggregate(Aggregate::Sum("x".into()));
         for i in 0..rows[0].0.len() {
-            let key = DictColumn::from_strs(rows.iter().map(|(keys, _)| &keys[i]));
+            let key = DictColumn::from_strs(rows.iter().map(|(keys, _)| &keys[i])).unwrap();
             columns.push((format!("k{i}"), Column::Dict(key)));
             query = query.group_by(&format!("k{i}"));
         }
@@ -304,7 +304,10 @@ fn aggregates(
         let keys = rows.iter().map(|row| row.0);
         let table = Table::new(vec![
             ("integer", Column::I64(keys.clone().collect())),
-            ("string", Column::Dict(DictColumn::from_strs(keys.map(|k| format!("{k:04}"))))),
+            (
+                "string",
+                Column::Dict(DictColumn::from_strs(keys.map(|k| format!("{k:04}"))).unwrap()),
+            ),
             ("x", Column::I64(rows.iter().map(|row| row.1).collect())),
             ("y", Column::I64(rows.iter().map(|row| row.2).collect())),
         ])
@@ -440,7 +443,7 @@ fn only_not_equal_holds_for_a_nan() {
 
 #[test]
 fn a_string_outside_the_dictionary_equals_none() {
-    let column = || Column::Dict(DictColumn::from_strs(["b", "a", "c"]));
+    let column = || Column::Dict(DictColumn::from_strs(["b", "a", "c"]).unwrap());
     let compare = |op, literal: &str| Pred::cmp("c", op, Literal::Str(literal.into()));
     assert_eq!(passing(column(), compare(CmpOp::Eq, "a")), 0b010);
     assert_eq!(passing(column(), compare(CmpOp::Ne, "a")), 0b101);
@@ -486,7 +489,7 @@ fn floats_aggregate_as_in_the_reference() {
         keys.resize(rows.len() + failing, 0);
         values.resize(rows.len() + failing, -infinity);
         passes.resize(rows.len() + failing, 0);
-        let strings = DictColumn::from_strs(keys.iter().map(|key| key.to_string()));
+        let strings = DictColumn::from_strs(keys.iter().map(|key| key.to_string())).unwrap();
         let table = Table::new(vec![
             ("passes", Column::I64(passes)),
             ("integer", Column::I64(keys)),

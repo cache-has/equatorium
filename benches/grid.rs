@@ -153,7 +153,9 @@ fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
         let value_of = |group: &usize| group / digit % shape.values;
         let column = if shape.strings {
             let names: Vec<String> = (0..shape.values).map(|v| format!("value {v:05}")).collect();
-            Column::Dict(DictColumn::from_strs(group_of.iter().map(|g| &names[value_of(g)])))
+            Column::Dict(
+                DictColumn::from_strs(group_of.iter().map(|g| &names[value_of(g)])).unwrap(),
+            )
         } else {
             let mut values: Vec<i64> = (0..shape.values).map(|_| next(state) as i64).collect();
             if order == Order::Sorted {

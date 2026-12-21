@@ -28,7 +28,12 @@ fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Table, Plan) {
                     .collect(),
             ),
         ),
-        ("string", Column::Dict(DictColumn::from_strs((0..rows).map(|row| (row % 7).to_string())))),
+        (
+            "string",
+            Column::Dict(
+                DictColumn::from_strs((0..rows).map(|row| (row % 7).to_string())).unwrap(),
+            ),
+        ),
     ])
     .unwrap();
     let mut query = Query::new()
@@ -104,7 +109,8 @@ fn code_runs_again_with_other_dictionaries_and_literals() {
     let engine = Engine::new().unwrap();
     for size in [2, 60, 3, 64, 65, 1, 200] {
         // Each group is one row, and all but the first `size` rows fail.
-        let strings = || DictColumn::from_strs((0..size * 2).map(|i| format!("{:03}", i % size)));
+        let strings =
+            || DictColumn::from_strs((0..size * 2).map(|i| format!("{:03}", i % size))).unwrap();
         let table = Table::new(vec![
             ("a", Column::Dict(strings())),
             ("b", Column::Dict(strings())),

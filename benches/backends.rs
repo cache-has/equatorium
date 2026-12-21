@@ -61,7 +61,8 @@ fn main() {
 fn table(state: &mut u64) -> Table {
     let mut below = |n: u64| next(state) % n;
     let filter = (0..ROWS).map(|_| below(1000) as i64).collect();
-    let region = DictColumn::from_strs((0..ROWS).map(|_| format!("region {}", below(REGIONS))));
+    let region =
+        DictColumn::from_strs((0..ROWS).map(|_| format!("region {}", below(REGIONS)))).unwrap();
     let units = (0..ROWS).map(|_| below(1000) as i64).collect();
     Table::new(vec![
         ("filter", Column::I64(filter)),
