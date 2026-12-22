@@ -29,18 +29,10 @@ fn stretches(rows: usize) -> impl Iterator<Item = Range<usize>> {
 /// With rows in random order it is faster if less than `limit` of them pass. In another
 /// order the guesses are as good as with the smaller share that, at random, would change
 /// between passing and failing as often.
-pub fn skipping_pays(table: &Table, plan: &Plan, limit: f64) -> bool {
-    if plan.filter.is_none() {
-        return false;
-    }
-    let (passing, changing) = passing_and_changing(table, plan);
+pub fn skipping_pays((passing, changing): (f64, f64), limit: f64) -> bool {
     let failing = 1.0 - passing;
     // At random, a share p that passes changes between 2p(1 - p) of neighbours.
     failing > 0.0 && changing < limit * 2.0 * failing
-}
-
-pub fn passing_share(table: &Table, plan: &Plan) -> f64 {
-    passing_and_changing(table, plan).0
 }
 
 /// The share of rows that pass, and that of neighbouring rows of which only one does. Not
@@ -50,7 +42,7 @@ pub fn passing_share(table: &Table, plan: &Plan) -> f64 {
 /// 64 rows. A small table is a single stretch, so the runs spread over all of it, whose
 /// first quarter may be unlike the rest; looking at every row of it took longer than
 /// the loop.
-fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
+pub fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
     let (mut rows, mut passing, mut pairs, mut changes) = (0, 0, 0, 0);
     let runs = stretches(table.rows()).flat_map(|Range { start, end }| {
         // Only the first run may be short, in a table of fewer rows.

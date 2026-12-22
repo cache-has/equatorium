@@ -31,9 +31,12 @@ whose range does not fit in 64 bits beside the digits before it is a number of i
 and strings that do not fit start another.
 
 - Keys with at most 4096 possible combinations index an array of groups. There are
-  two loops. One updates the array on every row. The other keeps the current group
-  in registers until it changes, and is used when a sample of the rows
-  shows at most a fifth of neighbours in different groups, as in a sorted column.
+  two loops. One updates the array on every row, or, if a sample shows less than 60%
+  of rows passing, first collects a batch's rows that pass, as the hash table's loop
+  does below (not with more than four states and under a tenth passing). The other
+  keeps the current group in registers until it changes, and is used when a sample of
+  the rows shows at most a fifth of neighbours in different groups, as in a sorted
+  column.
 - Any other key has its groups in a hash table.
   There are again two loops. One looks up the group of each row that passes in generated
   code and updates it in the table; for each batch of rows it first collects those that

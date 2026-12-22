@@ -16,12 +16,13 @@ use super::columns::addresses;
 use super::groups::HashGroups;
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
-use super::row::{Row, RowCode, RowShape};
+use super::row::{BATCH_ROWS, Row, RowCode, RowShape};
 use crate::{Error, Table};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
 /// filter; group-by columns, not read without a group-by; groups, an array or with
-/// `HashTable` the one group of the first key; hash table, only for `HashTable`.
+/// `HashTable` the one group of the first key; hash table, only for `HashTable`; room for
+/// the offsets of a batch's rows that pass, only if the loop collects them first.
 /// Returns `DONE` or that a sum overflowed, as `emit_next_or_overflow` has it.
 type Entry = unsafe extern "C" fn(
     *const *const u8,
@@ -30,6 +31,7 @@ type Entry = unsafe extern "C" fn(
     *const ColumnArgument,
     *mut i64,
     *mut HashGroups,
+    *mut i64,
 ) -> i64;
 
 const DONE: i64 = 0;
@@ -71,7 +73,7 @@ impl RegisterLoop {
         let (address, code) =
             jit::compile(|ctx, target| emit(ctx, target, grouping, layout.as_ref(), &row))?;
         // SAFETY: `address` is a finished function with the signature that `emit`
-        // sets, which is `Entry`: six pointer-sized parameters, an i64 as the result,
+        // sets, which is `Entry`: seven pointer-sized parameters, an i64 as the result,
         // and the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
         Ok(Self { entry, grouping, layout, row, _code: code })
@@ -136,15 +138,18 @@ impl RegisterLoop {
         let columns = addresses(table, &row.columns, &row.shape.kinds);
         let key = key.map_or(vec![], Key::column_arguments);
         let bytes = table.rows() * size_of::<i64>();
+        let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
         // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
         // column of 8-byte values, and half as many from each column of u32 codes.
         // `addresses` and the assertion above checked that all have that many rows, and
         // are of the kinds that the code was generated for. There is a literal for each
         // comparison of the shape, and `key` describes each column of a key with the
-        // layout of the code. The caller answers for the rest.
+        // layout of the code. A loop that collects rows first writes at most `BATCH_ROWS`
+        // of them to `positions`, which is then that long. The caller answers for the rest.
         unsafe {
             let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
-            (self.entry)(columns, bytes, literals, key.as_ptr(), groups, hash_table)
+            let positions = positions.as_mut_ptr();
+            (self.entry)(columns, bytes, literals, key.as_ptr(), groups, hash_table, positions)
         }
     }
 }
@@ -220,7 +225,7 @@ fn emit(
 ) {
     let pointer = target.pointer_type();
     let address = AbiParam::new(pointer);
-    ctx.func.signature.params.extend([address; 6]);
+    ctx.func.signature.params.extend([address; 7]);
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
     let row_bytes = size_of::<i64>() as i64;
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -230,8 +235,10 @@ fn emit(
     b.set_cold_block(done);
 
     b.append_block_params_for_function_params(entry);
-    let [columns, bytes, literals, key_columns, groups, table] = b.block_params(entry)[..] else {
-        unreachable!("the signature has six parameters")
+    let [columns, bytes, literals, key_columns, groups, table, positions] =
+        b.block_params(entry)[..]
+    else {
+        unreachable!("the signature has seven parameters")
     };
 
     b.switch_to_block(entry);
@@ -256,38 +263,52 @@ fn emit(
     if grouping == Grouping::HashTable {
         first.extend(emit_key(&mut b, zero));
     }
-    b.ins().jump(head, &block_args(first));
-
     let parameters = |b: &mut FunctionBuilder, block, types: &[Type]| -> Vec<Value> {
         types.iter().map(|&ty| b.append_block_param(block, ty)).collect()
     };
     let key_types = vec![types::I64; key_words];
-    b.switch_to_block(head);
-    let before = b.append_block_param(head, pointer);
-    let group = if grouping == Grouping::InMemory {
-        vec![]
+    // A row goes on to the next at `go_on` with `after`: `head` with the row, or in a loop
+    // that collects rows first, the position after its own.
+    let (group, current, current_key, at, row, go_on, after) = if row.split {
+        assert!(grouping == Grouping::InMemory, "only an array in memory collects rows");
+        let from = b.ins().iconst(pointer, 0);
+        let (row, at, go_on, after) = code.emit_collected(&mut b, from, bytes, positions, done);
+        (vec![], groups, vec![], at, row, go_on, after)
     } else {
-        parameters(&mut b, head, &group_types)
-    };
-    let current = match grouping {
-        Grouping::CurrentInRegisters | Grouping::HashTable => b.append_block_param(head, pointer),
-        _ => groups,
-    };
-    let current_key =
-        if grouping == Grouping::HashTable { parameters(&mut b, head, &key_types) } else { vec![] };
-    let at = b.ins().iadd_imm_s(before, row_bytes);
-    let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
-    b.ins().brif(more, body, &[], done, &[]);
+        b.ins().jump(head, &block_args(first));
+        b.switch_to_block(head);
+        let before = b.append_block_param(head, pointer);
+        let group = if grouping == Grouping::InMemory {
+            vec![]
+        } else {
+            parameters(&mut b, head, &group_types)
+        };
+        let current = match grouping {
+            Grouping::CurrentInRegisters | Grouping::HashTable => {
+                b.append_block_param(head, pointer)
+            }
+            _ => groups,
+        };
+        let current_key = if grouping == Grouping::HashTable {
+            parameters(&mut b, head, &key_types)
+        } else {
+            vec![]
+        };
+        let at = b.ins().iadd_imm_s(before, row_bytes);
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, at, bytes);
+        b.ins().brif(more, body, &[], done, &[]);
 
-    b.switch_to_block(body);
-    // What `head` takes if the row changes nothing.
-    let mut unchanged = vec![at];
-    unchanged.extend(&group);
-    if matches!(grouping, Grouping::CurrentInRegisters | Grouping::HashTable) {
-        unchanged.push(current);
-    }
-    unchanged.extend(&current_key);
-    let row = code.filter(&mut b, at, head, &block_args(unchanged));
+        b.switch_to_block(body);
+        // What `head` takes if the row changes nothing.
+        let mut unchanged = vec![at];
+        unchanged.extend(&group);
+        if matches!(grouping, Grouping::CurrentInRegisters | Grouping::HashTable) {
+            unchanged.push(current);
+        }
+        unchanged.extend(&current_key);
+        let row = code.filter(&mut b, at, head, &block_args(unchanged));
+        (group, current, current_key, at, row, head, at)
+    };
     let entry_of_key = |b: &mut FunctionBuilder| {
         // A key that indexes an array is one word.
         let number = emit_key(b, at)[0];
@@ -302,7 +323,7 @@ fn emit(
             let old = emit_load_words(&mut b, entry, &group_types);
             let (new, overflowed) = code.update(&mut b, &row, &old);
             emit_store_words(&mut b, entry, &new);
-            emit_next_or_overflow(&mut b, overflowed, head, &[at.into()]);
+            emit_next_or_overflow(&mut b, overflowed, go_on, &[after.into()]);
             (vec![], vec![])
         }
         Grouping::CurrentInRegisters => {

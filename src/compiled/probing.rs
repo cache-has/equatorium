@@ -20,7 +20,7 @@ use super::columns::addresses;
 use super::groups::{COUNT, HashGroups};
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
-use super::row::{Row, RowCode, RowShape};
+use super::row::{BATCH_ROWS, Row, RowCode, RowShape};
 use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
 use crate::{Error, Table};
 
@@ -42,10 +42,6 @@ type Entry = unsafe extern "C" fn(
     usize,
     *mut i64,
 ) -> i64;
-
-/// The rows a loop that collects rows first takes at a time: their offsets are 8 KB,
-/// which stay in the first level of cache. A starting point, as `Vectorised`'s batch.
-const BATCH_ROWS: usize = 1024;
 
 /// The code depends on no table and no literal, so it can run again with others.
 pub struct ProbingLoop {
@@ -201,56 +197,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     // that collects rows first, `take` with the position after its own.
     debug_assert!(!(row.split && row.skips), "a loop that collects rows first skips none");
     let (row, at, go_on, after) = if row.split {
-        let [batch, fill, test, keep, take, from] = [(); 6].map(|()| b.create_block());
-        b.ins().jump(batch, &[start.into()]);
-
-        b.switch_to_block(batch);
-        let first = b.append_block_param(batch, pointer);
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, first, bytes);
-        b.ins().brif(more, fill, &[], done, &[]);
-
-        b.switch_to_block(fill);
-        let end = b.ins().iadd_imm_s(first, BATCH_ROWS as i64 * row_bytes);
-        let end = b.ins().umin(end, bytes);
-        let zero = b.ins().iconst(pointer, 0);
-        b.ins().jump(test, &[first.into(), zero.into()]);
-
-        // Every row's offset is written; only a row that passes moves the count on.
-        b.switch_to_block(test);
-        let at = b.append_block_param(test, pointer);
-        let collected = b.append_block_param(test, pointer);
-        let inside = b.ins().icmp(IntCC::UnsignedLessThan, at, end);
-        b.ins().brif(inside, keep, &[], from, &[]);
-
-        b.switch_to_block(keep);
-        let passes = code.filter(&mut b, at, test, &[]).passes;
-        let offset = b.ins().ishl_imm_u(collected, i64::from(row_bytes.ilog2()));
-        let place = b.ins().iadd(positions, offset);
-        b.ins().store(memory, at, place, 0);
-        let count = match passes {
-            Some(passes) => {
-                let passed = b.ins().uextend(pointer, passes);
-                b.ins().iadd(collected, passed)
-            }
-            None => b.ins().iadd_imm_s(collected, 1),
-        };
-        let at = b.ins().iadd_imm_s(at, row_bytes);
-        b.ins().jump(test, &[at.into(), count.into()]);
-
-        b.switch_to_block(from);
-        b.ins().jump(take, &[zero.into()]);
-
-        b.switch_to_block(take);
-        let position = b.append_block_param(take, pointer);
-        let left = b.ins().icmp(IntCC::UnsignedLessThan, position, collected);
-        b.ins().brif(left, body, &[], batch, &[end.into()]);
-
-        b.switch_to_block(body);
-        let offset = b.ins().ishl_imm_u(position, i64::from(row_bytes.ilog2()));
-        let place = b.ins().iadd(positions, offset);
-        let at = b.ins().load(pointer, memory, place, 0);
-        let after = b.ins().iadd_imm_s(position, 1);
-        (code.passed(at), at, take, after)
+        code.emit_collected(&mut b, start, bytes, positions, done)
     } else {
         let before = b.ins().iadd_imm_s(start, -row_bytes);
         b.ins().jump(head, &[before.into()]);

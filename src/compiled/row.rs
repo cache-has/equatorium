@@ -66,6 +66,10 @@ impl RowShape {
     }
 }
 
+/// The rows a loop that collects rows first takes at a time: their offsets are 8 KB,
+/// which stay in the first level of cache. A starting point, as `Vectorised`'s batch.
+pub const BATCH_ROWS: usize = 1024;
+
 /// The part of a loop that reads a row and updates its group.
 pub struct RowCode<'a> {
     condition: &'a Condition,
@@ -108,9 +112,73 @@ impl<'a> RowCode<'a> {
         self.states.zeros()
     }
 
-    /// A row that is known to pass, as the filter was evaluated before.
-    pub fn passed(&self, at: ir::Value) -> FilteredRow {
-        FilteredRow { at, passes: None, values: vec![None; self.columns.len()] }
+    /// The rows from byte offset `start` to `bytes`, a batch at a time: a first loop writes
+    /// the offset of each row that passes to `positions`, without a branch, and a second
+    /// takes them in order. Emitted from the current block; after the last batch it goes to
+    /// `done`. Returns a row known to pass, its offset, and where a row goes on to the next
+    /// with which argument.
+    pub fn emit_collected(
+        &self,
+        b: &mut FunctionBuilder,
+        start: ir::Value,
+        bytes: ir::Value,
+        positions: ir::Value,
+        done: Block,
+    ) -> (FilteredRow, ir::Value, Block, ir::Value) {
+        let pointer = b.func.dfg.value_type(start);
+        let memory = MemFlagsData::trusted();
+        let row_bytes = size_of::<i64>() as i64;
+        let [batch, fill, test, keep, from, take, body] = [(); 7].map(|()| b.create_block());
+        b.ins().jump(batch, &[start.into()]);
+
+        b.switch_to_block(batch);
+        let first = b.append_block_param(batch, pointer);
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, first, bytes);
+        b.ins().brif(more, fill, &[], done, &[]);
+
+        b.switch_to_block(fill);
+        let end = b.ins().iadd_imm_s(first, BATCH_ROWS as i64 * row_bytes);
+        let end = b.ins().umin(end, bytes);
+        let zero = b.ins().iconst(pointer, 0);
+        b.ins().jump(test, &[first.into(), zero.into()]);
+
+        // Every row's offset is written; only a row that passes moves the count on.
+        b.switch_to_block(test);
+        let at = b.append_block_param(test, pointer);
+        let collected = b.append_block_param(test, pointer);
+        let inside = b.ins().icmp(IntCC::UnsignedLessThan, at, end);
+        b.ins().brif(inside, keep, &[], from, &[]);
+
+        b.switch_to_block(keep);
+        let passes = self.filter(b, at, test, &[]).passes;
+        let offset = b.ins().ishl_imm_u(collected, i64::from(row_bytes.ilog2()));
+        let place = b.ins().iadd(positions, offset);
+        b.ins().store(memory, at, place, 0);
+        let count = match passes {
+            Some(passes) => {
+                let passed = b.ins().uextend(pointer, passes);
+                b.ins().iadd(collected, passed)
+            }
+            None => b.ins().iadd_imm_s(collected, 1),
+        };
+        let at = b.ins().iadd_imm_s(at, row_bytes);
+        b.ins().jump(test, &[at.into(), count.into()]);
+
+        b.switch_to_block(from);
+        b.ins().jump(take, &[zero.into()]);
+
+        b.switch_to_block(take);
+        let position = b.append_block_param(take, pointer);
+        let left = b.ins().icmp(IntCC::UnsignedLessThan, position, collected);
+        b.ins().brif(left, body, &[], batch, &[end.into()]);
+
+        b.switch_to_block(body);
+        let offset = b.ins().ishl_imm_u(position, i64::from(row_bytes.ilog2()));
+        let place = b.ins().iadd(positions, offset);
+        let at = b.ins().load(pointer, memory, place, 0);
+        let after = b.ins().iadd_imm_s(position, 1);
+        let row = FilteredRow { at, passes: None, values: vec![None; self.columns.len()] };
+        (row, at, take, after)
     }
 
     /// Evaluates the filter for the row whose 8-byte values are `at` bytes into their

@@ -87,15 +87,26 @@ impl Loop {
         };
         let further_states = row.group_words().saturating_sub(2) as f64;
         let limit = f64::min(least + 0.05 * further_states, 0.5);
-        let skips = sample::skipping_pays(table, plan, limit);
+        let sample = sample::passing_and_changing(table, plan);
+        let skips = sample::skipping_pays(sample, limit);
         let keeps_current = match key {
             None => true,
             Some(key) if indexes_array(key) => sample::mostly_stays_in_group(key),
             Some(key) => sample::seldom_switches(table, plan, key, skips),
         };
-        // Collecting the rows that pass first was faster at every share timed but 90%,
-        // where it lost at most 1%.
-        Self { skips, keeps_current, split: true }
+        // Collecting the rows that pass first was faster for a hash table at every share
+        // timed but 90%, where it lost at most 1%. For an array it loses above about 60%,
+        // where the first loop is most of the work saved, and with many states where few
+        // pass, where skipping does better.
+        let passing = sample.0;
+        let split = match key {
+            None => false,
+            Some(key) if indexes_array(key) => {
+                passing < 0.6 && !(row.group_words() > 5 && passing < 0.1)
+            }
+            Some(_) => true,
+        };
+        Self { skips, keeps_current, split }
     }
 }
 
@@ -122,8 +133,9 @@ impl Codes {
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
         let Loop { skips, keeps_current, split } = forced.unwrap_or_else(choose);
-        // Only the probing loop collects rows first, and then it has no rows to skip.
-        let split = split && !keeps_current && key.as_ref().is_some_and(|key| !indexes_array(key));
+        // Only a loop that looks up every row's group collects rows first, and then it has
+        // no rows to skip.
+        let split = split && !keeps_current && key.is_some();
         row.shape.skips = skips && !split;
         row.shape.split = split;
         let group_words = row.shape.group_words();
@@ -252,7 +264,7 @@ pub fn beats_interpreting(
     // Each group costs the generated loop more to add than it costs `Vectorised`, and
     // more again where its table is too large for the caches.
     let (rows_for_each, base) = if groups < 100_000.0 { (4.0, 0.0) } else { (16.0, 10_000.0) };
-    sample::passing_share(table, plan) * rows as f64 >= rows_for_each * groups + base
+    sample::passing_and_changing(table, plan).0 * rows as f64 >= rows_for_each * groups + base
 }
 
 fn indexes_array(key: &Key) -> bool {
