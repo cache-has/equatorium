@@ -25,3 +25,7 @@ harness = false
 [[bench]]
 name = "expressions"
 harness = false
+
+[[bench]]
+name = "cache"
+harness = false
