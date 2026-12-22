@@ -157,7 +157,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     // A slot is a group, its count and states, and then the key.
     let group_words = row.group_words();
     let group_types = row.group_types();
-    let code = RowCode::new(&mut b, row, columns, literals);
+    let code = RowCode::new(&mut b, row, columns, literals, false);
     let key_columns = layout.emit_columns(&mut b, key_columns);
     // Made here, as they would otherwise be rebuilt on every row.
     let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);

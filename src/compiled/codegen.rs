@@ -238,7 +238,7 @@ fn emit(
     let zero = b.ins().iconst(types::I64, 0);
     let group_types = row.group_types();
     let group_words = row.group_words();
-    let code = RowCode::new(&mut b, row, columns, literals);
+    let code = RowCode::new(&mut b, row, columns, literals, grouping == Grouping::None);
     let key = layout.map(|layout| (layout, layout.emit_columns(&mut b, key_columns)));
     let key_words = layout.map_or(0, Layout::width);
     let emit_key = |b: &mut FunctionBuilder, at| {

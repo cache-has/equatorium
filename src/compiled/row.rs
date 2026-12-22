@@ -83,18 +83,19 @@ pub struct FilteredRow {
 
 impl<'a> RowCode<'a> {
     /// Before the loop. `columns` and `literals` are the addresses of the lists of
-    /// column addresses and of literals.
+    /// column addresses and of literals. `one_group` if there is no group-by.
     pub fn new(
         b: &mut FunctionBuilder,
         shape: &'a RowShape,
         columns: ir::Value,
         literals: ir::Value,
+        one_group: bool,
     ) -> Self {
         Self {
             condition: &shape.condition,
             columns: LoadedColumns::new(b, &shape.kinds, columns),
             literals: shape.condition.emit_literals(b, literals),
-            states: StateCode::new(b, &shape.states),
+            states: StateCode::new(b, &shape.states, one_group),
             skips: shape.skips,
         }
     }

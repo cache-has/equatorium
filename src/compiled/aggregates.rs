@@ -152,11 +152,14 @@ pub struct StateCode<'a> {
     zero: ir::Value,
     /// If there is a float sum.
     float_zero: Option<ir::Value>,
+    /// Whether a row that fails is masked out of the integer states, in place of a
+    /// `select` for each.
+    masks: bool,
 }
 
 impl<'a> StateCode<'a> {
     /// Before the loop.
-    pub fn new(b: &mut FunctionBuilder, states: &'a [State]) -> Self {
+    pub fn new(b: &mut FunctionBuilder, states: &'a [State], masks: bool) -> Self {
         let constants = states
             .iter()
             .map(|state| state.kind.constant().map(|n| b.ins().iconst(types::I64, n)))
@@ -167,6 +170,7 @@ impl<'a> StateCode<'a> {
             constants,
             zero: b.ins().iconst(types::I64, 0),
             float_zero: has_float_sum.then(|| b.ins().f64const(0.0)),
+            masks,
         }
     }
 
@@ -189,23 +193,36 @@ impl<'a> StateCode<'a> {
         value_of: impl Fn(&mut FunctionBuilder, usize) -> ir::Value,
         old: &[ir::Value],
     ) -> (Vec<ir::Value>, Option<ir::Value>) {
-        let one = match passes {
-            Some(passes) => b.ins().uextend(types::I64, passes),
-            None => b.ins().iconst(types::I64, 1),
+        // All ones if the row passes. Cranelift repeats a comparison before each use of
+        // it; the mask is its only integer use, and an `and` is one instruction where a
+        // `select` is two. Without a group-by the loop ran in 0.80 to 0.85 of the time;
+        // with groups it was up to 13% slower, for a reason not found.
+        let mask = passes.filter(|_| self.masks).map(|passes| {
+            let one = b.ins().uextend(types::I64, passes);
+            b.ins().ineg(one)
+        });
+        let count = match (passes, mask) {
+            (_, Some(mask)) => b.ins().isub(old[0], mask),
+            (Some(passes), None) => {
+                let one = b.ins().uextend(types::I64, passes);
+                b.ins().iadd(old[0], one)
+            }
+            (None, None) => b.ins().iadd_imm_u(old[0], 1),
         };
-        let mut new = vec![b.ins().iadd(old[0], one)];
+        let mut new = vec![count];
         let mut overflowed = None;
+        let keep = |b: &mut FunctionBuilder, change| match (passes, mask) {
+            (_, Some(mask)) => b.ins().band(change, mask),
+            (Some(passes), None) => b.ins().select(passes, change, self.zero),
+            (None, None) => change,
+        };
         let states = self.states.iter().zip(&self.constants).zip(&old[1..]);
         for (i, ((state, &constant), &old)) in states.enumerate() {
             let value = value_of(b, state.column);
-            let select = |b: &mut FunctionBuilder, change, zero| match passes {
-                Some(passes) => b.ins().select(passes, change, zero),
-                None => change,
-            };
             let constant = || constant.expect("a minimum or maximum has one");
             new.push(match state.kind {
                 Kind::Sum => {
-                    let change = select(b, value, self.zero);
+                    let change = keep(b, value);
                     let (sum, overflow) = b.ins().sadd_overflow(old, change);
                     // A single state needs no bit of its own, and its loop is the shortest.
                     let bit = if self.states.len() == 1 {
@@ -219,7 +236,7 @@ impl<'a> StateCode<'a> {
                 }
                 Kind::Min | Kind::Max => {
                     let form = b.ins().bxor(value, constant());
-                    let change = select(b, form, self.zero);
+                    let change = keep(b, form);
                     b.ins().umax(old, change)
                 }
                 Kind::FloatSum(of) => {
@@ -228,7 +245,10 @@ impl<'a> StateCode<'a> {
                         _ => value,
                     };
                     let zero = self.float_zero.expect("made if there is a float sum");
-                    let change = select(b, value, zero);
+                    let change = match passes {
+                        Some(passes) => b.ins().select(passes, value, zero),
+                        None => value,
+                    };
                     b.ins().fadd(old, change)
                 }
                 Kind::FloatMin | Kind::FloatMax => {
@@ -245,7 +265,7 @@ impl<'a> StateCode<'a> {
                     // A NaN loses against every value, as with `f64::min`.
                     let is_number = b.ins().fcmp(FloatCC::Equal, value, value);
                     let form = b.ins().select(is_number, form, self.zero);
-                    let change = select(b, form, self.zero);
+                    let change = keep(b, form);
                     b.ins().umax(old, change)
                 }
             });
