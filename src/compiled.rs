@@ -271,6 +271,53 @@ mod tests {
         }
     }
 
+    /// The sample of the filter evaluates it a run of rows at a time, as bits.
+    #[test]
+    fn passing_bits_are_passes_row_by_row() {
+        let rows = 200;
+        let table = Table::new(vec![
+            ("i", Column::I64((0..rows as i64).map(|row| row * 37 % 11).collect())),
+            ("f", Column::F64((0..rows).map(|row| (row % 13) as f64 / 2.0).collect())),
+            (
+                "s",
+                Column::Dict(
+                    DictColumn::from_strs((0..rows).map(|row| ["a", "b", "c"][row % 3])).unwrap(),
+                ),
+            ),
+        ])
+        .unwrap();
+        let cmp = Pred::cmp;
+        let both = |a, b| Pred::And(Box::new(a), Box::new(b));
+        let either = |a, b| Pred::Or(Box::new(a), Box::new(b));
+        let filters = [
+            cmp("i", CmpOp::Lt, Literal::I64(5)),
+            cmp("f", CmpOp::Ge, Literal::F64(3.0)),
+            cmp("s", CmpOp::Eq, Literal::Str("b".into())),
+            cmp("s", CmpOp::Ne, Literal::Str("missing".into())),
+            both(
+                cmp("i", CmpOp::Ne, Literal::I64(3)),
+                cmp("s", CmpOp::Eq, Literal::Str("a".into())),
+            ),
+            Pred::Not(Box::new(either(
+                cmp("i", CmpOp::Eq, Literal::I64(3)),
+                cmp("f", CmpOp::Lt, Literal::F64(1.0)),
+            ))),
+        ];
+        for filter in filters {
+            let query = Query::new().filter(filter).aggregate(Aggregate::Sum("i".into()));
+            let plan = bind(&table, &query).unwrap();
+            for range in [0..1, 0..64, 5..21, 136..200, 199..200] {
+                let bits = filter::passing_bits(&table, plan.filter.as_ref(), range.clone());
+                for (i, row) in range.clone().enumerate() {
+                    let expected = filter::passes(&table, plan.filter.as_ref(), row);
+                    assert_eq!(bits >> i & 1 == 1, expected, "{range:?} row {row}");
+                }
+                let beyond = bits.checked_shr(range.len() as u32).unwrap_or(0);
+                assert_eq!(beyond, 0, "{range:?}");
+            }
+        }
+    }
+
     /// Which loop runs depends on a sample, so the tests of the public interface cannot
     /// tell whether they reach all of them. A query of each kind, through every loop.
     #[test]

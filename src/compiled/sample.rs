@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::filter::passes;
+use super::filter::{passes, passing_bits};
 use super::key::Key;
 use crate::hash::hash;
 use crate::{Plan, Table};
@@ -58,17 +58,14 @@ fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
         (start..end).step_by(64).filter(full).map(move |run| run..end.min(run + 16))
     });
     for run in runs {
-        let mut before = None;
-        for row in run {
-            let passes = passes(table, plan.filter.as_ref(), row);
-            rows += 1;
-            passing += usize::from(passes);
-            if let Some(before) = before {
-                pairs += 1;
-                changes += usize::from(passes != before);
-            }
-            before = Some(passes);
-        }
+        let length = run.len();
+        let bits = passing_bits(table, plan.filter.as_ref(), run);
+        rows += length;
+        passing += bits.count_ones() as usize;
+        // A bit for each pair of neighbours whose first row is the bit's.
+        let neighbours = u64::MAX.checked_shr(65 - length as u32).unwrap_or(0);
+        pairs += length - 1;
+        changes += ((bits ^ bits >> 1) & neighbours).count_ones() as usize;
     }
     (passing as f64 / rows as f64, changes as f64 / pairs as f64)
 }

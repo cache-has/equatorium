@@ -5,6 +5,8 @@
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
+use std::ops::Range;
+
 use super::columns::{Columns, Kind};
 use crate::{BoundPred, CmpOp, Column, Plan, Table};
 
@@ -168,6 +170,39 @@ pub fn passes(table: &Table, filter: Option<&BoundPred>, row: usize) -> bool {
         BoundPred::Or(a, b) => passes(table, Some(a), row) || passes(table, Some(b), row),
         BoundPred::Not(a) => !passes(table, Some(a), row),
     }
+}
+
+/// `passes` for 1 to 64 neighbouring rows, a bit each from the lowest: a column at a time,
+/// which the processor compares several at once.
+pub fn passing_bits(table: &Table, filter: Option<&BoundPred>, rows: Range<usize>) -> u64 {
+    let all = u64::MAX >> (64 - rows.len());
+    let Some(pred) = filter else { return all };
+    match pred {
+        BoundPred::CmpI64 { col, op, value } => match table.column(*col) {
+            Column::I64(v) => mask(&v[rows], |x| compare(*op, x, *value)),
+            _ => unreachable!("bind checked this column is I64"),
+        },
+        BoundPred::CmpF64 { col, op, value } => match table.column(*col) {
+            Column::F64(v) => mask(&v[rows], |x| compare(*op, x, *value)),
+            _ => unreachable!("bind checked this column is F64"),
+        },
+        BoundPred::CodeEq { col, code, negated } => match table.column(*col) {
+            Column::Dict(d) => mask(&d.codes()[rows], |x| (Some(x) == *code) != *negated),
+            _ => unreachable!("bind checked this column is dictionary-encoded"),
+        },
+        BoundPred::And(a, b) => {
+            passing_bits(table, Some(a), rows.clone()) & passing_bits(table, Some(b), rows)
+        }
+        BoundPred::Or(a, b) => {
+            passing_bits(table, Some(a), rows.clone()) | passing_bits(table, Some(b), rows)
+        }
+        BoundPred::Not(a) => !passing_bits(table, Some(a), rows) & all,
+    }
+}
+
+fn mask<T: Copy>(values: &[T], test: impl Fn(T) -> bool) -> u64 {
+    let rows = values.iter().enumerate();
+    rows.fold(0, |bits, (i, &value)| bits | u64::from(test(value)) << i)
 }
 
 fn compare<T: PartialOrd>(op: CmpOp, a: T, b: T) -> bool {
