@@ -40,7 +40,9 @@ and strings that do not fit start another.
   keeps the current group in registers, and calls a lookup written in Rust only for a
   row that passes the filter and has another key than the last one that did. It is
   used when a sample shows at most 12% of such rows, or if rows that fail are skipped,
-  at most a fifth among those that pass.
+  at most a fifth among those that pass. Given the number of groups to expect, as `Auto`
+  is by the last run, the table starts at a size they fill to an eighth, or a quarter
+  from 6 MB, and need not grow.
 
 A plan with more than 64 different aggregates returns `Error::Unsupported`.
 
