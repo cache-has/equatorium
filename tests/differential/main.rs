@@ -565,7 +565,7 @@ fn generated_sums_by_strings_cover_the_edges() {
 /// The words of `Compiled`'s key, as its rule makes them: columns in order, each a digit
 /// with its base, a string's the size of its dictionary and an integer's its range. A
 /// string starts a new word where the product would pass 2^64; an integer that does not
-/// fit is a word of its own, `None`.
+/// fit is a word of its own, `None`, as is a lone integer too wide for the array.
 fn key_words(table: &Table, keys: &[usize]) -> Vec<Option<Vec<(bool, u128)>>> {
     let mut words = vec![];
     let mut digits: Vec<(bool, u128)> = vec![];
@@ -594,6 +594,13 @@ fn key_words(table: &Table, keys: &[usize]) -> Vec<Option<Vec<(bool, u128)>>> {
     }
     if !digits.is_empty() {
         words.push(Some(digits));
+    }
+    // A lone integer too wide for the array is a word of its own.
+    if let [Some(digits)] = &words[..]
+        && let [(true, base)] = digits[..]
+        && base > 4096
+    {
+        words = vec![None];
     }
     words
 }
@@ -662,7 +669,7 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
             seen.insert(format!("several string columns, {words} words"));
         }
     }
-    assert_eq!(seen.len(), 59, "only generated: {seen:#?}");
+    assert_eq!(seen.len(), 60, "only generated: {seen:#?}");
 }
 
 #[test]

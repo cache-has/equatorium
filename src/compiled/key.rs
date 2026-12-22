@@ -5,6 +5,7 @@ use std::mem::offset_of;
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
+use super::MAX_ARRAY_ENTRIES;
 use crate::{Column, DictColumn, Table};
 
 pub struct Key<'t> {
@@ -55,7 +56,8 @@ fn combinations(digits: &[Digit]) -> u128 {
 impl<'t> Key<'t> {
     /// Columns in the order of the group-by. A string joins the digits, or starts a new
     /// number of them where the combinations would pass 2^64. An integer joins them if its
-    /// range fits, else it is a word of its own.
+    /// range fits, else it is a word of its own, as is a lone integer that cannot index
+    /// the array.
     pub fn new(table: &'t Table, columns: &[usize]) -> Self {
         let mut words = vec![];
         let mut digits: Vec<Digit> = vec![];
@@ -88,6 +90,14 @@ impl<'t> Key<'t> {
         }
         if !digits.is_empty() {
             words.push(Word::Digits(digits));
+        }
+        // A lone integer too wide for the array is hashed as it is: as a digit it cost the
+        // generated loop 4 to 9% (block `integer-digits`).
+        if let [Word::Digits(digits)] = &words[..]
+            && let [Digit { place, column: DigitColumn::Integer(values, _), base }] = digits[..]
+            && base > MAX_ARRAY_ENTRIES
+        {
+            words = vec![Word::Integer(place, values)];
         }
         Self { words }
     }
