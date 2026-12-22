@@ -224,7 +224,7 @@ pub fn beats_interpreting(
     let rows = table.rows();
     if plan.keys.is_empty() {
         // Interpreting costs less the fewer rows pass, the loop the same for every row.
-        return rows >= 10_000 || passing.is_some_and(|share| share >= 0.45);
+        return rows >= 10_000 || passing.is_some_and(|share| share >= 0.35);
     }
     let key = Key::new(table, &plan.keys);
     if indexes_array(&key) {
