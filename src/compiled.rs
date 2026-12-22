@@ -45,7 +45,7 @@ impl Backend for Compiled {
     }
 
     fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        Ok(Codes::default().execute(table, plan)?.0)
+        Ok(Codes::default().execute(table, plan, None)?.0)
     }
 }
 
@@ -96,8 +96,14 @@ impl Loop {
 
 impl Codes {
     /// Compiles only what is not there yet. Also returns how many rows passed the filter.
-    pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
-        self.execute_with(table, plan, None)
+    /// `groups`, if known, is how many groups to expect.
+    pub fn execute(
+        &mut self,
+        table: &Table,
+        plan: &Plan,
+        groups: Option<usize>,
+    ) -> Result<(ResultSet, usize), Error> {
+        self.execute_with(table, plan, None, groups)
     }
 
     fn execute_with(
@@ -105,6 +111,7 @@ impl Codes {
         table: &Table,
         plan: &Plan,
         forced: Option<Loop>,
+        expected: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
         let mut row = supported(plan)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
@@ -142,9 +149,9 @@ impl Codes {
                 let found = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
-                    code.run_hashed(table, &row, key)
+                    code.run_hashed(table, &row, key, expected)
                 } else {
-                    self.probing(key.layout(), &row.shape)?.run(table, &row, key)
+                    self.probing(key.layout(), &row.shape)?.run(table, &row, key, expected)
                 };
                 found.map(|found| {
                     for (group, words) in found.passed() {
@@ -249,6 +256,29 @@ fn unsupported(what: &str) -> Error {
 mod tests {
     use super::*;
     use crate::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, bind};
+
+    /// A hash table sized for the groups expected gives what one grown from the first size
+    /// gives, whether the guess is far too low or far too high.
+    #[test]
+    fn a_table_sized_for_the_wrong_number_of_groups_still_groups() {
+        let rows = 5000;
+        let table = Table::new(vec![
+            ("k", Column::I64((0..rows).map(|row| row * 7919 % 3001 * 1_000_003).collect())),
+            ("x", Column::I64((0..rows).collect())),
+        ])
+        .unwrap();
+        let query = Query::new()
+            .filter(Pred::cmp("x", CmpOp::Ge, Literal::I64(100)))
+            .group_by("k")
+            .aggregate(Aggregate::Sum("x".into()));
+        let plan = bind(&table, &query).unwrap();
+        let expected = Reference.execute(&table, &plan).unwrap();
+        for groups in [None, Some(0), Some(1), Some(3001), Some(1 << 22)] {
+            let (found, passed) = Codes::default().execute(&table, &plan, groups).unwrap();
+            assert_eq!(found, expected, "{groups:?}");
+            assert_eq!(passed, rows as usize - 100, "{groups:?}");
+        }
+    }
 
     /// The samples count changes of key a column at a time, 64 neighbours a step. A wrong
     /// count only changes which loop runs, which no result shows.
@@ -397,7 +427,8 @@ mod tests {
                         // Without a filter there is nothing to skip.
                         let skips = skips && filter.is_some();
                         let forced = Some(Loop { skips, keeps_current });
-                        let found = codes.execute_with(&table, &plan, forced).map(|found| found.0);
+                        let found =
+                            codes.execute_with(&table, &plan, forced, None).map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,

@@ -14,6 +14,11 @@ const FIRST_SLOTS: usize = 2048;
 /// more and the limit is a half.
 const ROOMY_WORDS: usize = 3 << 16;
 
+/// A table for groups known to come is filled to at most an eighth while it is smaller
+/// than this, 6 MB, to a quarter below four times this, and to a half beyond: fewer keys
+/// out of their first slot, against more memory to clear and miss.
+const SIZED_WORDS: usize = 3 << 18;
+
 /// Where a slot has the count of its group. Its states follow, then the key. The probing
 /// loop reads and writes slots too. A slot is free while the count is 0, whatever its
 /// key. Its states are then 0 too, as rows that fail leave every state as it was.
@@ -36,9 +41,22 @@ pub struct HashGroups<'k> {
 }
 
 impl<'k> HashGroups<'k> {
-    pub fn new(key: &'k Key<'k>, group_words: usize) -> Self {
-        let words = vec![0; FIRST_SLOTS * (group_words + key.width())];
-        Self { key, group_words, wanted: vec![], words, mask: FIRST_SLOTS - 1, added: 0 }
+    /// `expected` groups, if known, get a table of their size, which need not grow.
+    pub fn new(key: &'k Key<'k>, group_words: usize, expected: Option<usize>) -> Self {
+        let slot_words = group_words + key.width();
+        let slots = expected.map_or(FIRST_SLOTS, |groups| {
+            let words = |slots_for_each: usize| groups.saturating_mul(slots_for_each * slot_words);
+            let slots_for_each = if words(8) < SIZED_WORDS {
+                8
+            } else if words(4) < 4 * SIZED_WORDS {
+                4
+            } else {
+                2
+            };
+            groups.saturating_mul(slots_for_each).next_power_of_two().max(FIRST_SLOTS)
+        });
+        let words = vec![0; slots * slot_words];
+        Self { key, group_words, wanted: vec![], words, mask: slots - 1, added: 0 }
     }
 
     pub fn words_mut(&mut self) -> &mut [i64] {

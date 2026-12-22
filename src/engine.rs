@@ -97,7 +97,7 @@ impl Engine {
     }
 
     fn compile(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        let (result, _) = self.codes.borrow_mut().execute(table, plan)?;
+        let (result, _) = self.codes.borrow_mut().execute(table, plan, None)?;
         Ok(Execution { result, backend: Compiled.name() })
     }
 
@@ -112,7 +112,9 @@ impl Engine {
         let hot = history.scanned >= HOT_ROWS;
         let ((result, passed), backend) =
             if hot && beats_interpreting(table, plan, history.groups, history.passing) {
-                (self.codes.borrow_mut().execute(table, plan)?, Compiled.name())
+                // The history may be of a larger table: no table has more groups than rows.
+                let groups = history.groups.map(|groups| groups.min(table.rows()));
+                (self.codes.borrow_mut().execute(table, plan, groups)?, Compiled.name())
             } else {
                 (Vectorised.run(table, plan)?, Vectorised.name())
             };

@@ -61,6 +61,7 @@ impl ProbingLoop {
         table: &Table,
         row: &Row,
         key: &'k Key<'k>,
+        expected: Option<usize>,
     ) -> Result<HashGroups<'k>, usize> {
         assert_eq!(row.shape, self.row);
         assert_eq!(key.layout(), self.layout);
@@ -68,7 +69,7 @@ impl ProbingLoop {
         let bytes = table.rows() * size_of::<i64>();
         let columns = addresses(table, &row.columns, &row.shape.kinds);
         let key_columns = key.column_arguments();
-        let mut groups = HashGroups::new(key, self.row.group_words());
+        let mut groups = HashGroups::new(key, self.row.group_words(), expected);
         let mut at = 0;
         let mut returned = None;
         loop {

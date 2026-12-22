@@ -103,10 +103,11 @@ impl RegisterLoop {
         table: &Table,
         row: &Row,
         key: &'k Key<'k>,
+        expected: Option<usize>,
     ) -> Result<HashGroups<'k>, usize> {
         assert!(self.grouping == Grouping::HashTable);
         assert_eq!(Some(key.layout()), self.layout);
-        let mut groups = HashGroups::new(key, self.row.group_words());
+        let mut groups = HashGroups::new(key, self.row.group_words(), expected);
         if table.rows() == 0 {
             return Ok(groups);
         }
