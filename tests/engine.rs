@@ -205,3 +205,35 @@ fn the_environment_overrides_the_mode() {
         assert!(status.success(), "failed with {VARIABLE}={value}");
     }
 }
+
+/// Found by `benches/cache.rs`: with exactly as many queries as the engine keeps histories
+/// of, a known query cleared them all, so none was ever run often enough to compile.
+#[test]
+fn a_full_history_keeps_its_queries() {
+    let names = ["a", "b", "c", "d"];
+    let rows = 60_000;
+    let columns = names.map(|name| (name, Column::I64((0..rows).map(|row| row % 9).collect())));
+    let table = Table::new(columns.to_vec()).unwrap();
+    // 1,024 queries, each with other aggregates: three of a sum, minimum or maximum of
+    // each column, or a count.
+    let choices: Vec<Aggregate> = names
+        .iter()
+        .flat_map(|&c| {
+            [Aggregate::Sum(c.into()), Aggregate::Min(c.into()), Aggregate::Max(c.into())]
+        })
+        .chain([Aggregate::Count])
+        .collect();
+    let plans: Vec<Plan> = (0..1024)
+        .map(|i| {
+            let picks = [i % 13, i / 13 % 13, i / 169];
+            let query = picks.iter().fold(Query::new(), |q, &p| q.aggregate(choices[p].clone()));
+            bind(&table, &query).unwrap()
+        })
+        .collect();
+    let engine = Engine::new().unwrap();
+    // One run scans 60,000 rows, under the 100,000 that make a query worth compiling.
+    for plan in &plans {
+        assert_eq!(engine.execute(&table, plan, Mode::Auto).unwrap().backend, "vectorised");
+    }
+    assert_eq!(engine.execute(&table, &plans[0], Mode::Auto).unwrap().backend, "compiled");
+}

@@ -107,10 +107,12 @@ impl Engine {
             return interpret(table, plan);
         }
         let mut history = self.history.borrow_mut();
-        if history.len() >= MAX_HISTORIES {
+        let fingerprint = fingerprint(plan);
+        // Only a new query clears them: a known one would lose its own history too.
+        if history.len() >= MAX_HISTORIES && !history.contains_key(&fingerprint) {
             history.clear();
         }
-        let history = history.entry(fingerprint(plan)).or_default();
+        let history = history.entry(fingerprint).or_default();
         history.scanned = history.scanned.saturating_add(table.rows());
         let hot = history.scanned >= HOT_ROWS;
         // The history may be of a larger table: no table has more groups than rows.
