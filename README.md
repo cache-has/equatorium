@@ -63,7 +63,8 @@ Then it compiles a query without a group-by if the table has at least 2,000 rows
 20% of its rows passed in the last run; one with groups in an array if it has at least
 10,000 rows, or 2,000 of its rows would pass at the share that passed in the last run;
 and one with a hash table if it has at least 20,000 rows and enough rows pass for the
-groups the table must hold: 16 for each and 10,000 more. The number of groups is that
+groups the table must hold: 4 for each, or from 100,000 groups 16 for each and 10,000
+more. The number of groups is that
 of the last run, or before one an estimate from a sample. These limits were fitted to timings like those of
 `benches/auto.rs`.
 If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it

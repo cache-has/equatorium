@@ -65,9 +65,9 @@ fn auto_compiles_once_enough_rows_were_scanned() {
 #[test]
 fn auto_interprets_where_the_loop_is_slower() {
     // Few rows in each group.
-    assert_eq!(chosen(3, sum(200_000, 50, Some("many"))), ["vectorised"; 3]);
-    // Few rows pass, so a hash table is not worth setting up, but an array is.
-    assert_eq!(chosen(3, sum(200_000, 2, Some("few, spread"))), ["vectorised"; 3]);
+    assert_eq!(chosen(3, sum(200_000, 30, Some("many"))), ["vectorised"; 3]);
+    // Few rows pass, but enough for a few groups, in an array or a hash table.
+    assert_eq!(chosen(3, sum(200_000, 2, Some("few, spread"))), ["compiled"; 3]);
     assert_eq!(chosen(3, sum(200_000, 2, Some("few"))), ["compiled"; 3]);
     assert_eq!(chosen(3, sum(200_000, 2, Some("string"))), ["compiled"; 3]);
     // A small table where few rows pass, however often it is scanned.

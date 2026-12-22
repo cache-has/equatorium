@@ -249,7 +249,10 @@ pub fn beats_interpreting(
         return false;
     }
     let groups = groups.map_or_else(|| sample::groups(&key), |groups| groups as f64);
-    sample::passing_share(table, plan) * rows as f64 >= 16.0 * groups + 10_000.0
+    // Each group costs the generated loop more to add than it costs `Vectorised`, and
+    // more again where its table is too large for the caches.
+    let (rows_for_each, base) = if groups < 100_000.0 { (4.0, 0.0) } else { (16.0, 10_000.0) };
+    sample::passing_share(table, plan) * rows as f64 >= rows_for_each * groups + base
 }
 
 fn indexes_array(key: &Key) -> bool {
