@@ -44,15 +44,22 @@ pub fn passing_share(table: &Table, plan: &Plan) -> f64 {
 }
 
 /// The share of rows that pass, and that of neighbouring rows of which only one does. Not
-/// numbers, so neither above nor below any limit, if there are too few rows to tell. A
-/// quarter of each stretch tells enough, but of a small table all rows are looked at.
+/// numbers, so neither above nor below any limit, if there are too few rows to tell.
+///
+/// A quarter of the rows of each stretch tells enough: runs of 16 neighbours, one in every
+/// 64 rows. A small table is a single stretch, so the runs spread over all of it, whose
+/// first quarter may be unlike the rest; looking at every row of it took longer than
+/// the loop.
 fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
     let (mut rows, mut passing, mut pairs, mut changes) = (0, 0, 0, 0);
-    for stretch in stretches(table.rows()) {
-        // A single stretch is a small table, whose first quarter may be unlike the rest.
-        let looked_at = if stretch.len() > STRETCH_ROWS { stretch.len() } else { STRETCH_ROWS / 4 };
+    let runs = stretches(table.rows()).flat_map(|Range { start, end }| {
+        // Only the first run may be short, in a table of fewer rows.
+        let full = move |run: &usize| *run == start || run + 16 <= end;
+        (start..end).step_by(64).filter(full).map(move |run| run..end.min(run + 16))
+    });
+    for run in runs {
         let mut before = None;
-        for row in stretch.take(looked_at) {
+        for row in run {
             let passes = passes(table, plan.filter.as_ref(), row);
             rows += 1;
             passing += usize::from(passes);
