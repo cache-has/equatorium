@@ -71,12 +71,12 @@ fn auto_interprets_where_the_loop_is_slower() {
     assert_eq!(chosen(3, sum(200_000, 2, Some("few"))), ["compiled"; 3]);
     assert_eq!(chosen(3, sum(200_000, 2, Some("string"))), ["compiled"; 3]);
     // A small table where few rows pass, however often it is scanned.
-    assert_eq!(chosen(40, sum(4_000, 30, None)), ["vectorised"; 40]);
+    assert_eq!(chosen(120, sum(1_000, 10, None)), ["vectorised"; 120]);
 }
 
-/// On a small table, under 20,000 rows with an array and under 10,000 without a group-by,
+/// On a small table, under 20,000 rows with an array and under 2,000 without a group-by,
 /// the loop is worth it only if many rows pass, which `Auto` knows from earlier runs. The
-/// query is hot from the seventh run of 16,000 rows, and the 25th of 4,000.
+/// query is hot from the seventh run of 16,000 rows, and the 100th of 1,000.
 #[test]
 fn auto_compiles_a_small_table_if_most_rows_passed_before() {
     let mut expected = ["vectorised"; 8];
@@ -84,9 +84,9 @@ fn auto_compiles_a_small_table_if_most_rows_passed_before() {
     assert_eq!(chosen(8, sum(16_000, 90, Some("few"))), expected);
     assert_eq!(chosen(8, sum(16_000, 90, Some("string"))), expected);
     assert_eq!(chosen(8, sum(16_000, 10, Some("few"))), ["vectorised"; 8]);
-    let mut expected = ["vectorised"; 26];
-    expected[24..].fill("compiled");
-    assert_eq!(chosen(26, sum(4_000, 90, None)), expected);
+    let mut expected = ["vectorised"; 101];
+    expected[99..].fill("compiled");
+    assert_eq!(chosen(101, sum(1_000, 90, None)), expected);
     // Compiled runs count the rows that pass too, so a change of literal is seen.
     let engine = Engine::new().unwrap();
     let run = |(table, plan): (Table, Plan)| engine.execute(&table, &plan, Mode::Auto).unwrap();
