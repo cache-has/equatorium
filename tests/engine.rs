@@ -83,7 +83,7 @@ fn auto_compiles_a_small_table_if_most_rows_passed_before() {
     expected[6..].fill("compiled");
     assert_eq!(chosen(8, sum(16_000, 90, Some("few"))), expected);
     assert_eq!(chosen(8, sum(16_000, 90, Some("string"))), expected);
-    assert_eq!(chosen(8, sum(16_000, 30, Some("few"))), ["vectorised"; 8]);
+    assert_eq!(chosen(8, sum(16_000, 10, Some("few"))), ["vectorised"; 8]);
     let mut expected = ["vectorised"; 26];
     expected[24..].fill("compiled");
     assert_eq!(chosen(26, sum(4_000, 90, None)), expected);

@@ -59,7 +59,7 @@ Then it compiles if the table has at least 10,000 rows, or 35% of its rows passe
 last run, without a group-by; with one, if it has at least 20,000 rows, and if
 enough rows pass for the groups that a hash table must hold: 16 for each and 10,000
 more. The number of groups is that of the last run, or before one an estimate from a
-sample. With groups in an array it also compiles a smaller table if 6,000 of its rows
+sample. With groups in an array it also compiles a smaller table if 2,000 of its rows
 would pass at the share that passed in the last run. These limits were fitted to timings like those of
 `benches/auto.rs`.
 If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it

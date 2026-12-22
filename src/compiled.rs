@@ -228,7 +228,7 @@ pub fn beats_interpreting(
     }
     let key = Key::new(table, &plan.keys);
     if indexes_array(&key) {
-        return rows >= 20_000 || passing.is_some_and(|share| share * rows as f64 >= 6_000.0);
+        return rows >= 20_000 || passing.is_some_and(|share| share * rows as f64 >= 2_000.0);
     }
     if rows < 20_000 {
         return false;
