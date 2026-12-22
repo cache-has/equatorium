@@ -21,7 +21,8 @@ mod sample;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
+use std::time::{Duration, Instant};
 
 use crate::{Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
@@ -54,9 +55,13 @@ impl Backend for Compiled {
 pub struct Codes {
     in_registers: HashMap<(Grouping, Option<Layout>, RowShape), RegisterLoop>,
     probing: HashMap<(Layout, RowShape), ProbingLoop>,
+    /// All the time spent compiling, so that a caller can tell what one call spent on it.
+    pub compiling: Duration,
+    /// How many codes were dropped to make room, ever.
+    pub dropped: u64,
 }
 
-/// When there is code for this many shapes and another comes, all of it is dropped, for
+/// When there is code for this many shapes and another comes, one of them is dropped, for
 /// each of the two kinds of loop by itself. Few programs have so many kinds of query, and
 /// one that has should not collect code for ever.
 const MAX_CODES: usize = 256;
@@ -214,30 +219,50 @@ impl Codes {
         layout: Option<Layout>,
         row: &RowShape,
     ) -> Result<&RegisterLoop, Error> {
-        get_or_compile(&mut self.in_registers, (grouping, layout, row.clone()), |shape| {
-            RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone())
-        })
+        let shape = (grouping, layout, row.clone());
+        get_or_compile(
+            &mut self.in_registers,
+            shape,
+            (&mut self.compiling, &mut self.dropped),
+            |shape| RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone()),
+        )
     }
 
     fn probing(&mut self, layout: Layout, row: &RowShape) -> Result<&ProbingLoop, Error> {
-        get_or_compile(&mut self.probing, (layout, row.clone()), |shape| {
+        let room = (&mut self.compiling, &mut self.dropped);
+        get_or_compile(&mut self.probing, (layout, row.clone()), room, |shape| {
             ProbingLoop::compile(shape.0.clone(), shape.1.clone())
         })
     }
 }
 
-fn get_or_compile<K: Eq + Hash, V>(
-    codes: &mut HashMap<K, V>,
+/// Adds the time spent making room and compiling to `compiling`, and to `dropped` a code
+/// dropped to make room. A shape already there costs one lookup and no clock.
+fn get_or_compile<'a, K: Eq + Hash, V>(
+    codes: &'a mut HashMap<K, V>,
     shape: K,
+    (compiling, dropped): (&mut Duration, &mut u64),
     compile: impl FnOnce(&K) -> Result<V, Error>,
-) -> Result<&V, Error> {
-    if codes.len() >= MAX_CODES && !codes.contains_key(&shape) {
-        codes.clear();
+) -> Result<&'a V, Error> {
+    let making_room = codes.len() >= MAX_CODES && !codes.contains_key(&shape);
+    let start = making_room.then(Instant::now);
+    if making_room {
+        // One goes, at a place the new shape decides: a workload of more shapes than fit,
+        // taken in turn, keeps some of its code in place of none (`code-cache-shapes`).
+        let place = codes.hasher().hash_one(&shape) as usize % codes.len();
+        let mut at = 0;
+        codes.retain(|_, _| {
+            at += 1;
+            at - 1 != place
+        });
+        *dropped += 1;
     }
     Ok(match codes.entry(shape) {
         Entry::Occupied(code) => code.into_mut(),
         Entry::Vacant(place) => {
+            let start = start.unwrap_or_else(Instant::now);
             let code = compile(place.key())?;
+            *compiling += start.elapsed();
             place.insert(code)
         }
     })
@@ -297,6 +322,43 @@ mod tests {
     use crate::{
         Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Reference, bind,
     };
+
+    /// With more shapes than fit, taken in turn, some code stays: all of it was dropped
+    /// before, so every query compiled again (`code-cache-shapes`).
+    #[test]
+    fn a_full_cache_keeps_some_code() {
+        let table = Table::new(vec![("a", Column::I64((0..100).map(|row| row % 9).collect()))]);
+        let table = table.unwrap();
+        let ops = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div];
+        // 300 shapes: chains of five operators on one column, which no renaming can make
+        // the same.
+        let plans: Vec<Plan> = (0..300)
+            .map(|i| {
+                let chain = (0..5).fold(Expr::column("a"), |chain, node| {
+                    Expr::arith(ops[i / 4_usize.pow(node) % 4], chain, Expr::column("a"))
+                });
+                let zero = Expr::Literal(Literal::I64(0));
+                let query = Query::new().filter(Pred::compare(chain, CmpOp::Gt, zero));
+                bind(&table, &query.aggregate(Aggregate::Count)).unwrap()
+            })
+            .collect();
+        let mut codes = Codes::default();
+        // How many of the plans compiled their code.
+        let count = |codes: &mut Codes| {
+            plans
+                .iter()
+                .filter(|plan| {
+                    let before = codes.compiling;
+                    codes.execute(&table, plan, None).unwrap();
+                    codes.compiling > before
+                })
+                .count()
+        };
+        assert_eq!(count(&mut codes), 300);
+        let again = count(&mut codes);
+        assert!(again < 300, "every shape compiled again");
+        assert!(again >= 300 - MAX_CODES, "{again}");
+    }
 
     /// A hash table sized for the groups expected gives what one grown from the first size
     /// gives, whether the guess is far too low or far too high.

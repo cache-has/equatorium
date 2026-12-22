@@ -73,7 +73,8 @@ else.
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
 backend that ran. The engine keeps generated code, which depends on the shape of the
 filter, the aggregates, the kinds of the group-by columns and the loop, but not on the
-table, the literals or the strings. It drops them when there are 256 of a kind. An
+table, the literals or the strings. With 256 of a kind, a new one takes the place of one
+chosen at random. An
 engine is for one thread. `Auto` interprets until the runs of a query have scanned 100,000 rows.
 Then it compiles a query without a group-by if the table has at least 2,000 rows, or
 20% of its rows passed in the last run; one with groups in an array if it has at least
@@ -83,6 +84,9 @@ groups the table must hold: 4 for each, or from 100,000 groups 16 for each and 1
 more. The number of groups is that
 of the last run, or before one an estimate from a sample. These limits were fitted to timings like those of
 `benches/auto.rs`.
+If a query's code has been dropped and compiled again, `Auto` times its runs from then
+on, and compiles it only while the loop, with its share of the compiles so far, costs
+less than interpreting.
 If the environment variable `EQUATORIUM_MODE` is `interpret`, `compile` or `auto`, it
 decides the mode of every query; leave it unset for the tests.
 

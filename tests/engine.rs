@@ -237,3 +237,31 @@ fn a_full_history_keeps_its_queries() {
     }
     assert_eq!(engine.execute(&table, &plans[0], Mode::Auto).unwrap().backend, "compiled");
 }
+
+/// Found by `benches/auto.rs`: a query that compiled a second loop for another table was
+/// taken for one whose code had been dropped, and was then interpreted for good.
+#[test]
+fn another_loop_for_the_same_query_is_not_a_dropped_code() {
+    const ROWS: i64 = 60_000;
+    // One key of 16 values: in long runs, so the loop keeps the current group, or
+    // changing on every row, so it does not. Two loops, one query.
+    let table = |key: fn(i64) -> i64| {
+        let columns = vec![
+            ("key", Column::I64((0..ROWS).map(key).collect())),
+            ("x", Column::I64((0..ROWS).map(|row| row % 100).collect())),
+        ];
+        Table::new(columns).unwrap()
+    };
+    let (runs, scattered) = (table(|row| row * 16 / ROWS), table(|row| row % 16));
+    let query = Query::new()
+        .filter(Pred::cmp("x", CmpOp::Lt, Literal::I64(50)))
+        .group_by("key")
+        .aggregate(Aggregate::Sum("x".into()));
+    let plan = bind(&runs, &query).unwrap();
+    let engine = Engine::new().unwrap();
+    // The first run scans 60,000 rows, under the 100,000 that make a query worth compiling.
+    assert_eq!(engine.execute(&runs, &plan, Mode::Auto).unwrap().backend, "vectorised");
+    for table in [&runs, &scattered, &runs, &scattered, &runs] {
+        assert_eq!(engine.execute(table, &plan, Mode::Auto).unwrap().backend, "compiled");
+    }
+}

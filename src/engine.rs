@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
@@ -70,6 +71,34 @@ struct History {
     groups: Option<usize>,
     /// The share of rows that passed in the last run.
     passing: Option<f64>,
+    compiled_runs: u32,
+    /// Compiled runs that compiled again after the cache had dropped code: a compile
+    /// that may recur. Another loop chosen for the same query also compiles, but is not
+    /// counted unless code was dropped in between.
+    recompiles: u32,
+    /// The cache's count of dropped codes at this query's last compile.
+    dropped_at_compile: Option<u64>,
+    /// Seconds, measured only once the code was dropped, so that other queries read no
+    /// clock: per row, the last compiled run less its compiling and the last interpreted
+    /// run; and the last compile.
+    run_per_row: Option<f64>,
+    interpreted_per_row: Option<f64>,
+    compile: Option<f64>,
+}
+
+impl History {
+    fn dropped(&self) -> bool {
+        self.recompiles > 0
+    }
+
+    /// For a query whose code was dropped: whether the loop, with the compiles it has
+    /// needed so far, costs less than interpreting. Measures first what it does not know.
+    fn compiling_pays(&self, rows: usize) -> bool {
+        let (Some(run), Some(compile)) = (self.run_per_row, self.compile) else { return true };
+        let Some(interpreted) = self.interpreted_per_row else { return false };
+        let recompiles = f64::from(self.recompiles) / f64::from(self.compiled_runs - 1);
+        run * rows as f64 + recompiles * compile < interpreted * rows as f64
+    }
 }
 
 impl Engine {
@@ -117,12 +146,35 @@ impl Engine {
         let hot = history.scanned >= HOT_ROWS;
         // The history may be of a larger table: no table has more groups than rows.
         let groups = history.groups.map(|groups| groups.min(table.rows()));
-        let ((result, passed), backend) =
-            if hot && beats_interpreting(table, plan, groups, history.passing) {
-                (self.codes.borrow_mut().execute(table, plan, groups)?, Compiled.name())
-            } else {
-                (Vectorised.run(table, plan)?, Vectorised.name())
-            };
+        let compile = hot
+            && beats_interpreting(table, plan, groups, history.passing)
+            && (!history.dropped() || history.compiling_pays(table.rows()));
+        let start = history.dropped().then(Instant::now);
+        let per_row = |time: Duration| time.as_secs_f64() / table.rows().max(1) as f64;
+        let ((result, passed), backend) = if compile {
+            let mut codes = self.codes.borrow_mut();
+            let before = codes.compiling;
+            let found = codes.execute(table, plan, groups)?;
+            let compiling = codes.compiling - before;
+            history.compiled_runs += 1;
+            if !compiling.is_zero() {
+                if history.dropped_at_compile.is_some_and(|dropped| codes.dropped > dropped) {
+                    history.recompiles += 1;
+                }
+                history.dropped_at_compile = Some(codes.dropped);
+                history.compile = Some(compiling.as_secs_f64());
+            }
+            if let Some(start) = start {
+                history.run_per_row = Some(per_row(start.elapsed() - compiling));
+            }
+            (found, Compiled.name())
+        } else {
+            let found = Vectorised.run(table, plan)?;
+            if let Some(start) = start {
+                history.interpreted_per_row = Some(per_row(start.elapsed()));
+            }
+            (found, Vectorised.name())
+        };
         history.groups = Some(result.rows.len());
         history.passing = Some(passed as f64 / table.rows() as f64);
         Ok(Execution { result, backend })
@@ -201,4 +253,41 @@ fn fingerprint(plan: &Plan) -> u64 {
 
 fn interpret(table: &Table, plan: &Plan) -> Result<Execution, Error> {
     Ok(Execution { result: Vectorised.execute(table, plan)?, backend: Vectorised.name() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::History;
+
+    /// Runs of 1 ns a row compiled and 2 interpreted, with a compile of 30 us.
+    fn dropped(compiled_runs: u32, recompiles: u32) -> History {
+        History {
+            compiled_runs,
+            recompiles,
+            run_per_row: Some(1e-9),
+            interpreted_per_row: Some(2e-9),
+            compile: Some(30e-6),
+            ..History::default()
+        }
+    }
+
+    #[test]
+    fn a_compile_on_every_run_pays_only_on_a_large_table() {
+        let every_run = dropped(5, 4);
+        assert!(!every_run.compiling_pays(4096));
+        assert!(every_run.compiling_pays(65_536));
+    }
+
+    #[test]
+    fn a_rare_compile_still_pays() {
+        assert!(dropped(101, 1).compiling_pays(4096));
+    }
+
+    #[test]
+    fn what_is_not_measured_is_measured_first() {
+        let no_run = History { run_per_row: None, ..dropped(2, 1) };
+        assert!(no_run.compiling_pays(4096));
+        let not_interpreted = History { interpreted_per_row: None, ..dropped(3, 1) };
+        assert!(!not_interpreted.compiling_pays(65_536));
+    }
 }
