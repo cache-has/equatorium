@@ -195,27 +195,16 @@ fn bind_cmp(table: &Table, left: &Expr, op: CmpOp, right: &Expr) -> Result<Bound
             BoundPred::CmpI64 { col, op, value }
         }
         (BoundExpr::LiteralI64(value), BoundExpr::ColumnI64(col)) => {
-            BoundPred::CmpI64 { col, op: flipped(op), value }
+            BoundPred::CmpI64 { col, op: op.flipped(), value }
         }
         (BoundExpr::ColumnF64(col), BoundExpr::LiteralF64(value)) => {
             BoundPred::CmpF64 { col, op, value }
         }
         (BoundExpr::LiteralF64(value), BoundExpr::ColumnF64(col)) => {
-            BoundPred::CmpF64 { col, op: flipped(op), value }
+            BoundPred::CmpF64 { col, op: op.flipped(), value }
         }
         (left, right) => BoundPred::Compare { left, op, right },
     })
-}
-
-/// The same comparison with its sides swapped.
-fn flipped(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-        CmpOp::Eq | CmpOp::Ne => op,
-    }
 }
 
 /// A literal is converted here, once; anything else by a `ToF64` node per row. Rust's

@@ -1,7 +1,8 @@
 //! Filters: each predicate node turns one selection into a smaller one.
 
 use super::Batch;
-use crate::{BoundPred, CmpOp};
+use super::expr::{self, Values};
+use crate::{BoundPred, CmpOp, NumType};
 
 /// The rows of a batch that are still wanted. `Rows` holds ascending, distinct
 /// positions; `All` spares an unfiltered batch from listing every row.
@@ -62,7 +63,14 @@ pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Sele
         BoundPred::And(a, b) => select(batch, b, &select(batch, a, input)),
         BoundPred::Or(a, b) => union(select(batch, a, input), select(batch, b, input)),
         BoundPred::Not(a) => without(input, &select(batch, a, input)),
-        BoundPred::Compare { .. } => unreachable!("`Vectorised::run` refuses arithmetic"),
+        BoundPred::Compare { left, op, right } => match left.ty() {
+            NumType::I64 => {
+                compare_values(expr::i64s(batch, left), *op, expr::i64s(batch, right), input)
+            }
+            NumType::F64 => {
+                compare_values(expr::f64s(batch, left), *op, expr::f64s(batch, right), input)
+            }
+        },
     }
 }
 
@@ -80,6 +88,49 @@ fn compare<T: PartialOrd + Copy>(
         CmpOp::Le => input.filter(|row| values[row as usize] <= literal),
         CmpOp::Gt => input.filter(|row| values[row as usize] > literal),
         CmpOp::Ge => input.filter(|row| values[row as usize] >= literal),
+    }
+}
+
+fn compare_values<T: PartialOrd + Copy>(
+    left: Values<T>,
+    op: CmpOp,
+    right: Values<T>,
+    input: &Selection,
+) -> Selection {
+    match (left, right) {
+        (Values::Vector(a), Values::Scalar(y)) => compare(&a, op, y, input),
+        (Values::Scalar(x), Values::Vector(b)) => compare(&b, op.flipped(), x, input),
+        (Values::Vector(a), Values::Vector(b)) => compare_pairs(&a, op, &b, input),
+        // Arithmetic on literals only: the same for every row.
+        (Values::Scalar(x), Values::Scalar(y)) => {
+            let holds = match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Ne => x != y,
+                CmpOp::Lt => x < y,
+                CmpOp::Le => x <= y,
+                CmpOp::Gt => x > y,
+                CmpOp::Ge => x >= y,
+            };
+            if holds { input.clone() } else { Selection::Rows(Vec::new()) }
+        }
+    }
+}
+
+/// Two vectors compared row by row, one loop per operator.
+fn compare_pairs<T: PartialOrd + Copy>(
+    a: &[T],
+    op: CmpOp,
+    b: &[T],
+    input: &Selection,
+) -> Selection {
+    let (a, b) = (|row: u32| a[row as usize], |row: u32| b[row as usize]);
+    match op {
+        CmpOp::Eq => input.filter(|row| a(row) == b(row)),
+        CmpOp::Ne => input.filter(|row| a(row) != b(row)),
+        CmpOp::Lt => input.filter(|row| a(row) < b(row)),
+        CmpOp::Le => input.filter(|row| a(row) <= b(row)),
+        CmpOp::Gt => input.filter(|row| a(row) > b(row)),
+        CmpOp::Ge => input.filter(|row| a(row) >= b(row)),
     }
 }
 

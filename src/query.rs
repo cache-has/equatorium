@@ -44,6 +44,19 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    /// The same comparison with its sides swapped.
+    pub(crate) fn flipped(self) -> Self {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq | CmpOp::Ne => self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     I64(i64),

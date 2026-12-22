@@ -58,9 +58,10 @@ A filter compares numbers computed with `+`, `-`, `*` and `/` from columns and
 literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer
 meeting a float is converted to one. `bind` rejects integer arithmetic that could
 overflow on the table, from the smallest and largest value of each column, so no
-backend checks per row; it can reject a query in which no row would overflow. For now
-only `Reference` runs filters with arithmetic: the other two return
-`Error::Unsupported`, and `Auto` interprets them.
+backend checks per row; it can reject a query in which no row would overflow.
+`Vectorised` computes each operator over the whole batch, a vector per operator, and
+compares the result as it would a column. For now `Compiled` returns
+`Error::Unsupported` for filters with arithmetic, and `Auto` interprets them.
 
 All backends give the same result for a plan. Rows are sorted by the group-by columns,
 strings in the order of their bytes. A sum of `i64` that overflows on the way is an

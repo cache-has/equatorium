@@ -58,11 +58,11 @@ fn reference_agrees_with_itself() {
     assert_agrees(&Reference, Case::from_seed, SEEDS);
 }
 
-/// Until the other backends evaluate expressions, this checks the proof in `bind`:
-/// `Reference` computes with checked arithmetic and fails the case if any row overflows.
+/// Also checks the proof in `bind`: `Reference` computes with checked arithmetic and
+/// fails the case if any row overflows.
 #[test]
-fn reference_agrees_with_itself_on_expressions() {
-    assert_agrees(&Reference, Case::expressions, SEEDS);
+fn vectorised_agrees_with_reference_on_expressions() {
+    assert_agrees(&Vectorised, Case::expressions, SEEDS);
 }
 
 #[test]

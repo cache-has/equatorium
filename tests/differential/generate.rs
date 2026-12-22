@@ -424,12 +424,14 @@ fn expr(rng: &mut Rng, numeric: &[&(String, Column)], depth: usize) -> Expr {
 }
 
 /// Small numbers, which keep products in range; zero, for division; and values from the
-/// data, which keep comparisons from being all true or all false.
+/// data, which keep comparisons from being all true or all false. An integer from the
+/// data as a float is where converting a column must round exactly as `as` does.
 fn number(rng: &mut Rng, numeric: &[&(String, Column)]) -> Literal {
     let (_, column) = rng.pick(numeric);
     let row = (!column.is_empty()).then(|| rng.below(column.len()));
-    match (column, rng.below(4)) {
+    match (column, rng.below(5)) {
         (Column::I64(_), 0) => Literal::I64(rng.below(5) as i64 - 2),
+        (Column::I64(v), 1) => Literal::F64(row.map_or(0, |r| v[r]) as f64),
         (Column::I64(v), _) => Literal::I64(row.map_or(0, |r| v[r])),
         (Column::F64(_), 0) => Literal::F64((rng.below(9) as f64 - 4.0) / 2.0),
         (Column::F64(v), _) => Literal::F64(row.map_or(0.0, |r| v[r])),
