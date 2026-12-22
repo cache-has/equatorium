@@ -205,8 +205,9 @@ pub fn supported(plan: &Plan) -> Result<Row, Error> {
     Row::of(plan).ok_or_else(|| unsupported("there are over 64 different aggregates"))
 }
 
-/// Whether the generated loop is likely to beat `Vectorised` once it has been compiled.
-/// `groups` is how many an earlier run found, if there was one. Else it is estimated.
+/// Whether the generated loop is likely to beat `Vectorised` once it has been compiled,
+/// for a plan that [`supported`] accepts. `groups` is how many an earlier run found, if
+/// there was one. Else it is estimated.
 /// `passing` is the share of rows that passed in an earlier interpreted run, if any.
 ///
 /// Per row it nearly always does. What can cost more is what it starts with: filling an
@@ -221,9 +222,6 @@ pub fn beats_interpreting(
     passing: Option<f64>,
 ) -> bool {
     let rows = table.rows();
-    if supported(plan).is_err() {
-        return false;
-    }
     if plan.keys.is_empty() {
         // Interpreting costs less the fewer rows pass, the loop the same for every row.
         return rows >= 10_000 || passing.is_some_and(|share| share >= 0.45);
