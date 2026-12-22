@@ -16,7 +16,7 @@ use super::columns::addresses;
 use super::groups::HashGroups;
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
-use super::row::{BATCH_ROWS, Row, RowCode, RowShape};
+use super::row::{BATCH_ROWS, Collected, Row, RowCode, RowShape};
 use crate::{Error, Table};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
@@ -226,6 +226,7 @@ fn emit(
     layout: Option<&Layout>,
     row: &RowShape,
 ) {
+    let row_split = row.split;
     let pointer = target.pointer_type();
     let address = AbiParam::new(pointer);
     ctx.func.signature.params.extend([address; 7]);
@@ -272,11 +273,20 @@ fn emit(
     let key_types = vec![types::I64; key_words];
     // A row goes on to the next at `go_on` with `after`: `head` with the row, or in a loop
     // that collects rows first, the position after its own.
+    // What `done` stores: the group in registers, if any.
+    let mut at_done = vec![];
     let (group, current, current_key, at, row, go_on, after) = if row.split {
-        assert!(grouping == Grouping::InMemory, "only an array in memory collects rows");
+        let one_group = grouping == Grouping::None;
+        assert!(
+            one_group || grouping == Grouping::InMemory,
+            "a loop of this grouping collects no rows"
+        );
         let from = b.ins().iconst(pointer, 0);
-        let (row, at, go_on, after) = code.emit_collected(&mut b, from, bytes, positions, done);
-        (vec![], groups, vec![], at, row, go_on, after)
+        let carried = if one_group { code.zeros() } else { vec![] };
+        let collected = code.emit_collected(&mut b, (from, bytes, positions), done, &carried);
+        at_done = collected.at_done;
+        let Collected { row, at, go_on, after, states, .. } = collected;
+        (states, groups, vec![], at, row, go_on, after)
     } else {
         b.ins().jump(head, &block_args(first));
         b.switch_to_block(head);
@@ -388,12 +398,13 @@ fn emit(
     };
     if grouping != Grouping::InMemory {
         let (new, overflowed) = code.update(&mut b, &row, &old);
-        let arguments = [at].into_iter().chain(new).chain(belongs_to);
-        emit_next_or_overflow(&mut b, overflowed, head, &block_args(arguments));
+        let arguments = [after].into_iter().chain(new).chain(belongs_to);
+        emit_next_or_overflow(&mut b, overflowed, go_on, &block_args(arguments));
     }
 
     b.switch_to_block(done);
-    emit_store_words(&mut b, current, &group);
+    let group = if row_split { &at_done } else { &group };
+    emit_store_words(&mut b, current, group);
     let status = b.ins().iconst(types::I64, DONE);
     b.ins().return_(&[status]);
 

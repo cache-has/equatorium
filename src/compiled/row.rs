@@ -27,9 +27,9 @@ pub struct RowShape {
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
     /// guess, and saves finding the group and updating it.
     pub skips: bool,
-    /// Whether a loop that looks up every row's group, in a hash table or an array in
-    /// memory, first collects the rows of a batch that pass, without a branch, and then
-    /// looks up only those.
+    /// Whether the loop first collects the rows of a batch that pass, without a branch, and
+    /// then takes only those: without a group-by, or looking up every row's group in a
+    /// hash table or an array in memory.
     pub split: bool,
 }
 
@@ -80,6 +80,19 @@ pub struct RowCode<'a> {
     skips: bool,
 }
 
+/// What `RowCode::emit_collected` leaves for the rest of the loop to emit.
+pub struct Collected {
+    /// A row known to pass, and its byte offset.
+    pub row: FilteredRow,
+    pub at: ir::Value,
+    /// Where a row goes on to the next, with `after` and then the states it changed.
+    pub go_on: Block,
+    pub after: ir::Value,
+    /// The carried values as a row finds them, and as `done` receives them.
+    pub states: Vec<ir::Value>,
+    pub at_done: Vec<ir::Value>,
+}
+
 /// A row whose filter has been evaluated.
 pub struct FilteredRow {
     at: ir::Value,
@@ -116,26 +129,32 @@ impl<'a> RowCode<'a> {
     /// The rows from byte offset `start` to `bytes`, a batch at a time: a first loop writes
     /// the offset of each row that passes to `positions`, without a branch, and a second
     /// takes them in order. Emitted from the current block; after the last batch it goes to
-    /// `done`. Returns a row known to pass, its offset, and where a row goes on to the next
-    /// with which argument.
+    /// `done`. `carried` are values a row changes, the states of a group kept in registers:
+    /// the loops pass them on, and `done` receives them.
     pub fn emit_collected(
         &self,
         b: &mut FunctionBuilder,
-        start: ir::Value,
-        bytes: ir::Value,
-        positions: ir::Value,
+        (start, bytes, positions): (ir::Value, ir::Value, ir::Value),
         done: Block,
-    ) -> (FilteredRow, ir::Value, Block, ir::Value) {
+        carried: &[ir::Value],
+    ) -> Collected {
         let pointer = b.func.dfg.value_type(start);
         let memory = MemFlagsData::trusted();
         let row_bytes = size_of::<i64>() as i64;
+        let types: Vec<Type> = carried.iter().map(|&value| b.func.dfg.value_type(value)).collect();
+        let with = |first: ir::Value, values: &[ir::Value]| -> Vec<ir::BlockArg> {
+            [first].iter().chain(values).map(|&value| value.into()).collect()
+        };
         let [batch, fill, test, keep, from, take, body] = [(); 7].map(|()| b.create_block());
-        b.ins().jump(batch, &[start.into()]);
+        b.ins().jump(batch, &with(start, carried));
 
         b.switch_to_block(batch);
         let first = b.append_block_param(batch, pointer);
+        let at_batch: Vec<_> = types.iter().map(|&ty| b.append_block_param(batch, ty)).collect();
+        let at_done: Vec<_> = types.iter().map(|&ty| b.append_block_param(done, ty)).collect();
         let more = b.ins().icmp(IntCC::UnsignedLessThan, first, bytes);
-        b.ins().brif(more, fill, &[], done, &[]);
+        let to_done: Vec<ir::BlockArg> = at_batch.iter().map(|&value| value.into()).collect();
+        b.ins().brif(more, fill, &[], done, &to_done);
 
         b.switch_to_block(fill);
         let end = b.ins().iadd_imm_s(first, BATCH_ROWS as i64 * row_bytes);
@@ -166,12 +185,13 @@ impl<'a> RowCode<'a> {
         b.ins().jump(test, &[at.into(), count.into()]);
 
         b.switch_to_block(from);
-        b.ins().jump(take, &[zero.into()]);
+        b.ins().jump(take, &with(zero, &at_batch));
 
         b.switch_to_block(take);
         let position = b.append_block_param(take, pointer);
+        let states: Vec<_> = types.iter().map(|&ty| b.append_block_param(take, ty)).collect();
         let left = b.ins().icmp(IntCC::UnsignedLessThan, position, collected);
-        b.ins().brif(left, body, &[], batch, &[end.into()]);
+        b.ins().brif(left, body, &[], batch, &with(end, &states));
 
         b.switch_to_block(body);
         let offset = b.ins().ishl_imm_u(position, i64::from(row_bytes.ilog2()));
@@ -179,7 +199,7 @@ impl<'a> RowCode<'a> {
         let at = b.ins().load(pointer, memory, place, 0);
         let after = b.ins().iadd_imm_s(position, 1);
         let row = FilteredRow { at, passes: None, values: vec![None; self.columns.len()] };
-        (row, at, take, after)
+        Collected { row, at, go_on: take, after, states, at_done }
     }
 
     /// Evaluates the filter for the row whose 8-byte values are `at` bytes into their

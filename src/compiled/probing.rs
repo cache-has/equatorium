@@ -197,7 +197,8 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     // that collects rows first, `take` with the position after its own.
     debug_assert!(!(row.split && row.skips), "a loop that collects rows first skips none");
     let (row, at, go_on, after) = if row.split {
-        code.emit_collected(&mut b, start, bytes, positions, done)
+        let collected = code.emit_collected(&mut b, (start, bytes, positions), done, &[]);
+        (collected.row, collected.at, collected.go_on, collected.after)
     } else {
         let before = b.ins().iadd_imm_s(start, -row_bytes);
         b.ins().jump(head, &[before.into()]);

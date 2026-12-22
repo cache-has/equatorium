@@ -70,8 +70,9 @@ struct Loop {
     /// not every row updates its group in the array or hash table. No matter without a
     /// group-by.
     keeps_current: bool,
-    /// Whether the loop collects the rows that pass first: the hash table's, or the array's
-    /// that updates it in memory. Only if it neither skips nor keeps the current group.
+    /// Whether the loop collects the rows that pass first: without a group-by, or the hash
+    /// table's, or the array's that updates it in memory. Not if it keeps the current group
+    /// of a key; it then skips no rows.
     split: bool,
 }
 
@@ -100,7 +101,9 @@ impl Loop {
         // pass, where skipping does better.
         let passing = sample.0;
         let split = match key {
-            None => false,
+            // Without a group-by one sum gains only where few pass; more states at every
+            // share timed, as a masked update of each costs more than a pass collecting rows.
+            None => plan.filter.is_some() && (row.group_words() > 2 || passing < 0.2),
             Some(key) if indexes_array(key) => {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1)
             }
@@ -134,9 +137,9 @@ impl Codes {
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
         let Loop { skips, keeps_current, split } = forced.unwrap_or_else(choose);
-        // Only a loop that looks up every row's group collects rows first, and then it has
-        // no rows to skip.
-        let split = split && !keeps_current && key.is_some();
+        // Only a loop without a group-by or one that looks up every row's group collects
+        // rows first, and then it has no rows to skip.
+        let split = split && (key.is_none() || !keeps_current);
         row.shape.skips = skips && !split;
         row.shape.split = split;
         let group_words = row.shape.group_words();
