@@ -183,6 +183,9 @@ fn block_args(values: impl IntoIterator<Item = Value>) -> Vec<BlockArg> {
 ///           if overflow: overflow else: head(at)
 /// ```
 ///
+/// or, if it collects rows first, `head` is replaced by the loops of
+/// `RowCode::emit_collected` and a row goes on to the next position.
+///
 /// With `CurrentInRegisters`, `head` also takes `current`, the address that `group`
 /// belongs to. It starts as `groups[0]`, whose entry is still all zeros. `done`
 /// stores to `current`, and `body` is:

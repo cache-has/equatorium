@@ -27,8 +27,9 @@ pub struct RowShape {
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
     /// guess, and saves finding the group and updating it.
     pub skips: bool,
-    /// Whether the loop of a hash table first collects the rows of a batch that pass,
-    /// without a branch, and then looks up only those.
+    /// Whether a loop that looks up every row's group, in a hash table or an array in
+    /// memory, first collects the rows of a batch that pass, without a branch, and then
+    /// looks up only those.
     pub split: bool,
 }
 

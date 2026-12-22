@@ -63,7 +63,7 @@ fn auto_compiles_once_enough_rows_were_scanned() {
 }
 
 #[test]
-fn auto_interprets_where_the_loop_is_slower() {
+fn auto_compiles_where_enough_rows_pass_for_each_group() {
     // Few rows in each group.
     assert_eq!(chosen(3, sum(200_000, 30, Some("many"))), ["vectorised"; 3]);
     // Few rows pass, but enough for a few groups, in an array or a hash table.

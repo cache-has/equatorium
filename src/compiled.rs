@@ -70,8 +70,8 @@ struct Loop {
     /// not every row updates its group in the array or hash table. No matter without a
     /// group-by.
     keeps_current: bool,
-    /// Whether the hash table's loop collects the rows that pass first. Only if it neither
-    /// skips nor keeps the current group.
+    /// Whether the loop collects the rows that pass first: the hash table's, or the array's
+    /// that updates it in memory. Only if it neither skips nor keeps the current group.
     split: bool,
 }
 
@@ -104,7 +104,8 @@ impl Loop {
             Some(key) if indexes_array(key) => {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1)
             }
-            Some(_) => true,
+            // Without a filter there is nothing to leave out, only offsets to copy.
+            Some(_) => plan.filter.is_some(),
         };
         Self { skips, keeps_current, split }
     }
@@ -308,7 +309,8 @@ mod tests {
             .aggregate(Aggregate::Sum("x".into()));
         let plan = bind(&table, &query).unwrap();
         let expected = Reference.execute(&table, &plan).unwrap();
-        for groups in [None, Some(0), Some(1), Some(3001), Some(1 << 22)] {
+        // 300 fits a table larger than the first, which must then grow.
+        for groups in [None, Some(0), Some(300), Some(3001), Some(1 << 16)] {
             let (found, passed) = Codes::default().execute(&table, &plan, groups).unwrap();
             assert_eq!(found, expected, "{groups:?}");
             assert_eq!(passed, rows as usize - 100, "{groups:?}");

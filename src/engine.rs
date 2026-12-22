@@ -110,10 +110,10 @@ impl Engine {
         let history = history.entry((row.shape, row.columns, plan.keys.clone())).or_default();
         history.scanned = history.scanned.saturating_add(table.rows());
         let hot = history.scanned >= HOT_ROWS;
+        // The history may be of a larger table: no table has more groups than rows.
+        let groups = history.groups.map(|groups| groups.min(table.rows()));
         let ((result, passed), backend) =
-            if hot && beats_interpreting(table, plan, history.groups, history.passing) {
-                // The history may be of a larger table: no table has more groups than rows.
-                let groups = history.groups.map(|groups| groups.min(table.rows()));
+            if hot && beats_interpreting(table, plan, groups, history.passing) {
                 (self.codes.borrow_mut().execute(table, plan, groups)?, Compiled.name())
             } else {
                 (Vectorised.run(table, plan)?, Vectorised.name())
