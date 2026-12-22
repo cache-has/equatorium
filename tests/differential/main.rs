@@ -7,8 +7,8 @@ mod harness;
 use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
-    Backend, BoundAgg, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine, Error, Literal,
-    Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Value, Vectorised, bind,
+    Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine, Error,
+    Expr, Literal, Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 use generate::Case;
 use harness::{Generator, assert_agrees, check};
@@ -56,6 +56,13 @@ fn with_filter_edit(
 #[test]
 fn reference_agrees_with_itself() {
     assert_agrees(&Reference, Case::from_seed, SEEDS);
+}
+
+/// Until the other backends evaluate expressions, this checks the proof in `bind`:
+/// `Reference` computes with checked arithmetic and fails the case if any row overflows.
+#[test]
+fn reference_agrees_with_itself_on_expressions() {
+    assert_agrees(&Reference, Case::expressions, SEEDS);
 }
 
 #[test]
@@ -281,7 +288,7 @@ fn generated_cases_cover_the_edges() {
                 seen.insert("not".into());
                 note(a, table, seen);
             }
-            Pred::Cmp { column, op, value } => {
+            Pred::Cmp { left: Expr::Column(column), op, right: Expr::Literal(value) } => {
                 let kind = match (value, table.column(table.index_of(column).unwrap())) {
                     (Literal::I64(_), _) => "i64",
                     (Literal::F64(_), _) => "f64",
@@ -290,6 +297,7 @@ fn generated_cases_cover_the_edges() {
                 };
                 seen.insert(format!("{kind} {op:?}"));
             }
+            Pred::Cmp { .. } => unreachable!("`from_seed` compares a column with a literal"),
         }
     }
 
@@ -747,6 +755,7 @@ fn generated_filters_cover_the_edges() {
                 leaves(a, depth + 1, seen);
                 format!("not at depth {depth}")
             }
+            BoundPred::Compare { .. } => unreachable!("`any_filter` has no arithmetic"),
         };
         seen.insert(name);
     }
@@ -781,4 +790,70 @@ fn generated_filters_cover_the_edges() {
     // Six operators of two types, four kinds of string comparison, three joins at three
     // depths, five aggregates with floats, and three more.
     assert_eq!(seen.len(), 33, "only generated: {seen:#?}");
+}
+
+#[test]
+fn generated_expressions_cover_the_edges() {
+    fn expr(node: &BoundExpr, depth: usize, seen: &mut BTreeSet<String>) {
+        match node {
+            BoundExpr::Arith { op, ty, left, right } => {
+                seen.insert(format!("{op:?} of {ty:?}"));
+                seen.insert(format!("arithmetic at depth {depth}"));
+                expr(left, depth + 1, seen);
+                expr(right, depth + 1, seen);
+            }
+            BoundExpr::ToF64(inner) => {
+                let what =
+                    if matches!(**inner, BoundExpr::ColumnI64(_)) { "column" } else { "sum" };
+                seen.insert(format!("{what} to float"));
+                expr(inner, depth + 1, seen);
+            }
+            _ => {}
+        }
+    }
+    fn walk(pred: &BoundPred, seen: &mut BTreeSet<String>) {
+        match pred {
+            BoundPred::Compare { left, op, right } => {
+                seen.insert(format!("{:?} {op:?}", left.ty()));
+                expr(left, 0, seen);
+                expr(right, 0, seen);
+            }
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                walk(a, seen);
+                walk(b, seen);
+            }
+            BoundPred::Not(a) => walk(a, seen),
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut bound = 0;
+    for seed in SEEDS {
+        let Case { table, query } = Case::expressions(seed);
+        let plan = match bind(&table, &query) {
+            Ok(plan) => plan,
+            Err(Error::Overflow(what)) => {
+                let kind = if what.contains(" * ") { "with" } else { "without" };
+                seen.insert(format!("rejected {kind} a product"));
+                continue;
+            }
+            Err(e) => panic!("seed {seed}: {e}"),
+        };
+        bound += 1;
+        let Some(filter) = &plan.filter else { continue };
+        walk(filter, &mut seen);
+        if matches!(filter, BoundPred::Compare { .. }) {
+            let count = Plan { keys: vec![], aggs: vec![BoundAgg::Count], ..plan.clone() };
+            let found = Reference.execute(&table, &count).unwrap();
+            if let [row] = &found.rows[..]
+                && row[0] != Value::I64(table.rows() as i64)
+            {
+                seen.insert("some rows pass, some fail".to_owned());
+            }
+        }
+    }
+    assert!(bound * 2 >= SEEDS.end as usize, "only {bound} of {} bind", SEEDS.end);
+    // Three integer operators, four float ones, four depths, two conversions, six
+    // comparisons for each type, two kinds of rejection, and one filter that splits rows.
+    assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
 }

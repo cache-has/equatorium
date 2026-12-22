@@ -62,6 +62,7 @@ impl Condition {
                 Condition::Or(Box::new(a), Box::new(Self::of(b, columns, literals)))
             }
             BoundPred::Not(a) => Condition::Not(Box::new(Self::of(a, columns, literals))),
+            BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
         }
     }
 
@@ -169,6 +170,7 @@ pub fn passes(table: &Table, filter: Option<&BoundPred>, row: usize) -> bool {
         BoundPred::And(a, b) => passes(table, Some(a), row) && passes(table, Some(b), row),
         BoundPred::Or(a, b) => passes(table, Some(a), row) || passes(table, Some(b), row),
         BoundPred::Not(a) => !passes(table, Some(a), row),
+        BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
     }
 }
 
@@ -197,6 +199,7 @@ pub fn passing_bits(table: &Table, filter: Option<&BoundPred>, rows: Range<usize
             passing_bits(table, Some(a), rows.clone()) | passing_bits(table, Some(b), rows)
         }
         BoundPred::Not(a) => !passing_bits(table, Some(a), rows) & all,
+        BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
     }
 }
 

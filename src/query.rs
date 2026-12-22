@@ -1,6 +1,8 @@
 //! The query as a user writes it: names, not column indices. See `plan` for
 //! the resolved form that backends execute.
 
+use std::fmt;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Query {
     pub filter: Option<Pred>,
@@ -49,17 +51,87 @@ pub enum Literal {
     Str(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    /// Always a float result, whatever the operands.
+    Div,
+}
+
+/// A value computed per row. Strings take part only as a column compared with a
+/// literal; arithmetic is on numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Column(String),
+    Literal(Literal),
+    Arith(ArithOp, Box<Expr>, Box<Expr>),
+}
+
+impl Expr {
+    pub fn column(name: &str) -> Self {
+        Expr::Column(name.to_owned())
+    }
+
+    pub fn arith(op: ArithOp, left: Expr, right: Expr) -> Self {
+        Expr::Arith(op, Box::new(left), Box::new(right))
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expr::Column(name) => write!(f, "{name}"),
+            Expr::Literal(Literal::I64(v)) => write!(f, "{v}"),
+            Expr::Literal(Literal::F64(v)) => write!(f, "{v:?}"),
+            Expr::Literal(Literal::Str(s)) => write!(f, "{s:?}"),
+            Expr::Arith(op, a, b) => {
+                let op = match op {
+                    ArithOp::Add => '+',
+                    ArithOp::Sub => '-',
+                    ArithOp::Mul => '*',
+                    ArithOp::Div => '/',
+                };
+                write!(f, "({a} {op} {b})")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pred {
-    Cmp { column: String, op: CmpOp, value: Literal },
+    Cmp { left: Expr, op: CmpOp, right: Expr },
     And(Box<Pred>, Box<Pred>),
     Or(Box<Pred>, Box<Pred>),
     Not(Box<Pred>),
 }
 
 impl Pred {
+    /// The common case: a column compared with a literal.
     pub fn cmp(column: &str, op: CmpOp, value: Literal) -> Self {
-        Pred::Cmp { column: column.to_owned(), op, value }
+        Pred::Cmp { left: Expr::column(column), op, right: Expr::Literal(value) }
+    }
+
+    /// Two computed values compared, such as `price * units > 1000`.
+    ///
+    /// ```
+    /// use equatorium::{ArithOp, CmpOp, Column, Expr, Literal, Pred, Query, Reference, Backend, Value, bind};
+    /// use equatorium::{Aggregate, Table};
+    ///
+    /// let table = Table::new(vec![
+    ///     ("price", Column::F64(vec![2.5, 10.0, 4.0])),
+    ///     ("units", Column::I64(vec![100, 200, 3])),
+    /// ])?;
+    /// let revenue = Expr::arith(ArithOp::Mul, Expr::column("price"), Expr::column("units"));
+    /// let large = Pred::compare(revenue, CmpOp::Gt, Expr::Literal(Literal::I64(1000)));
+    /// let plan = bind(&table, &Query::new().filter(large).aggregate(Aggregate::Count))?;
+    /// let result = Reference.execute(&table, &plan)?;
+    /// assert_eq!(result.rows, vec![vec![Value::I64(1)]]);
+    /// # Ok::<(), equatorium::Error>(())
+    /// ```
+    pub fn compare(left: Expr, op: CmpOp, right: Expr) -> Self {
+        Pred::Cmp { left, op, right }
     }
 }
 

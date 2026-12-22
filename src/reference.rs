@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Backend, BoundAgg, BoundPred, CmpOp, Column, Error, NumType, Plan, ResultSet, Table, Value,
+    ArithOp, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Error, NumType, Plan,
+    ResultSet, Table, Value,
 };
 
 pub struct Reference;
@@ -32,7 +33,7 @@ impl Backend for Reference {
 
         for row in 0..table.rows() {
             if let Some(pred) = &plan.filter
-                && !passes(table, pred, row)
+                && !passes(table, pred, row)?
             {
                 continue;
             }
@@ -98,8 +99,8 @@ fn compare<T: PartialOrd>(op: CmpOp, a: T, b: T) -> bool {
     }
 }
 
-fn passes(table: &Table, pred: &BoundPred, row: usize) -> bool {
-    match pred {
+fn passes(table: &Table, pred: &BoundPred, row: usize) -> Result<bool, Error> {
+    Ok(match pred {
         BoundPred::CmpI64 { col, op, value } => compare(*op, i64_at(table, *col, row), *value),
         BoundPred::CmpF64 { col, op, value } => compare(*op, f64_at(table, *col, row), *value),
         BoundPred::CodeEq { col, code, negated } => {
@@ -108,10 +109,53 @@ fn passes(table: &Table, pred: &BoundPred, row: usize) -> bool {
             };
             (Some(d.codes()[row]) == *code) != *negated
         }
-        BoundPred::And(a, b) => passes(table, a, row) && passes(table, b, row),
-        BoundPred::Or(a, b) => passes(table, a, row) || passes(table, b, row),
-        BoundPred::Not(a) => !passes(table, a, row),
-    }
+        BoundPred::Compare { left, op, right } => match left.ty() {
+            NumType::I64 => compare(*op, eval_i64(table, left, row)?, eval_i64(table, right, row)?),
+            NumType::F64 => compare(*op, eval_f64(table, left, row)?, eval_f64(table, right, row)?),
+        },
+        // Both sides, always, so that whether a row errors does not depend on their order.
+        BoundPred::And(a, b) => passes(table, a, row)? & passes(table, b, row)?,
+        BoundPred::Or(a, b) => passes(table, a, row)? | passes(table, b, row)?,
+        BoundPred::Not(a) => !passes(table, a, row)?,
+    })
+}
+
+/// Checked, though `bind` proved that no operation overflows: if that proof is wrong,
+/// this errors where the other backends compute, and the harness sees them disagree.
+fn eval_i64(table: &Table, expr: &BoundExpr, row: usize) -> Result<i64, Error> {
+    Ok(match expr {
+        BoundExpr::ColumnI64(col) => i64_at(table, *col, row),
+        BoundExpr::LiteralI64(v) => *v,
+        BoundExpr::Arith { op, left, right, .. } => {
+            let (a, b) = (eval_i64(table, left, row)?, eval_i64(table, right, row)?);
+            let result = match op {
+                ArithOp::Add => a.checked_add(b),
+                ArithOp::Sub => a.checked_sub(b),
+                ArithOp::Mul => a.checked_mul(b),
+                ArithOp::Div => unreachable!("bind makes every division a float one"),
+            };
+            result.ok_or_else(|| Error::Overflow(format!("arithmetic in the filter, row {row}")))?
+        }
+        _ => unreachable!("bind gave this expression the type I64"),
+    })
+}
+
+fn eval_f64(table: &Table, expr: &BoundExpr, row: usize) -> Result<f64, Error> {
+    Ok(match expr {
+        BoundExpr::ColumnF64(col) => f64_at(table, *col, row),
+        BoundExpr::LiteralF64(v) => *v,
+        BoundExpr::ToF64(inner) => eval_i64(table, inner, row)? as f64,
+        BoundExpr::Arith { op, left, right, .. } => {
+            let (a, b) = (eval_f64(table, left, row)?, eval_f64(table, right, row)?);
+            match op {
+                ArithOp::Add => a + b,
+                ArithOp::Sub => a - b,
+                ArithOp::Mul => a * b,
+                ArithOp::Div => a / b,
+            }
+        }
+        _ => unreachable!("bind gave this expression the type F64"),
+    })
 }
 
 fn init(agg: &BoundAgg) -> Acc {

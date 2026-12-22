@@ -1,7 +1,9 @@
 //! Binding: resolve names to column indices and settle every type question
 //! once, so that no backend has to make a type decision per row.
 
-use crate::{Aggregate, CmpOp, Column, DataType, Error, Literal, Pred, Query, Table};
+use crate::{
+    Aggregate, ArithOp, CmpOp, Column, DataType, Error, Expr, Literal, Pred, Query, Table,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumType {
@@ -28,9 +30,53 @@ pub enum BoundPred {
         code: Option<u32>,
         negated: bool,
     },
+    /// Two numbers of one type, at least one side computed. A column against a literal
+    /// is always `CmpI64` or `CmpF64`.
+    Compare {
+        left: BoundExpr,
+        op: CmpOp,
+        right: BoundExpr,
+    },
     And(Box<BoundPred>, Box<BoundPred>),
     Or(Box<BoundPred>, Box<BoundPred>),
     Not(Box<BoundPred>),
+}
+
+impl BoundPred {
+    pub(crate) fn has_arithmetic(&self) -> bool {
+        match self {
+            BoundPred::Compare { .. } => true,
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => a.has_arithmetic() || b.has_arithmetic(),
+            BoundPred::Not(a) => a.has_arithmetic(),
+            _ => false,
+        }
+    }
+}
+
+/// A number computed per row. Both operands of `Arith` have its type: `bind` writes
+/// every conversion as `ToF64`, so no backend decides one. Integer operations cannot
+/// overflow on the table the plan was bound against: `bind` proved it from the ranges
+/// of the columns.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    ColumnI64(usize),
+    ColumnF64(usize),
+    LiteralI64(i64),
+    LiteralF64(f64),
+    Arith { op: ArithOp, ty: NumType, left: Box<BoundExpr>, right: Box<BoundExpr> },
+    ToF64(Box<BoundExpr>),
+}
+
+impl BoundExpr {
+    pub fn ty(&self) -> NumType {
+        match self {
+            BoundExpr::ColumnI64(_) | BoundExpr::LiteralI64(_) => NumType::I64,
+            BoundExpr::ColumnF64(_) | BoundExpr::LiteralF64(_) | BoundExpr::ToF64(_) => {
+                NumType::F64
+            }
+            BoundExpr::Arith { ty, .. } => *ty,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,30 +158,130 @@ fn bind_pred(table: &Table, pred: &Pred) -> Result<BoundPred, Error> {
             BoundPred::Or(Box::new(bind_pred(table, a)?), Box::new(bind_pred(table, b)?))
         }
         Pred::Not(a) => BoundPred::Not(Box::new(bind_pred(table, a)?)),
-        Pred::Cmp { column, op, value } => {
-            let col = table.index_of(column)?;
-            match (table.column(col), value) {
-                (Column::I64(_), Literal::I64(v)) => BoundPred::CmpI64 { col, op: *op, value: *v },
-                (Column::F64(_), Literal::F64(v)) => BoundPred::CmpF64 { col, op: *op, value: *v },
-                (Column::Dict(dict), Literal::Str(s)) => {
-                    let negated = match op {
-                        CmpOp::Eq => false,
-                        CmpOp::Ne => true,
-                        _ => {
-                            return Err(Error::TypeMismatch(format!(
-                                "string column `{column}` supports only == and !="
-                            )));
-                        }
-                    };
-                    BoundPred::CodeEq { col, code: dict.code_of(s), negated }
+        Pred::Cmp { left, op, right } => bind_cmp(table, left, *op, right)?,
+    })
+}
+
+fn bind_cmp(table: &Table, left: &Expr, op: CmpOp, right: &Expr) -> Result<BoundPred, Error> {
+    if let (Expr::Column(name), Expr::Literal(Literal::Str(s)))
+    | (Expr::Literal(Literal::Str(s)), Expr::Column(name)) = (left, right)
+    {
+        let col = table.index_of(name)?;
+        let Column::Dict(dict) = table.column(col) else {
+            return Err(Error::TypeMismatch(format!(
+                "column `{name}` is {:?}, compared with {s:?}",
+                table.column(col).data_type()
+            )));
+        };
+        let negated = match op {
+            CmpOp::Eq => false,
+            CmpOp::Ne => true,
+            _ => {
+                return Err(Error::TypeMismatch(format!(
+                    "string column `{name}` supports only == and !="
+                )));
+            }
+        };
+        return Ok(BoundPred::CodeEq { col, code: dict.code_of(s), negated });
+    }
+
+    let (mut left, _) = bind_expr(table, left)?;
+    let (mut right, _) = bind_expr(table, right)?;
+    if left.ty() != right.ty() {
+        (left, right) = (to_f64(left), to_f64(right));
+    }
+    Ok(match (left, right) {
+        (BoundExpr::ColumnI64(col), BoundExpr::LiteralI64(value)) => {
+            BoundPred::CmpI64 { col, op, value }
+        }
+        (BoundExpr::LiteralI64(value), BoundExpr::ColumnI64(col)) => {
+            BoundPred::CmpI64 { col, op: flipped(op), value }
+        }
+        (BoundExpr::ColumnF64(col), BoundExpr::LiteralF64(value)) => {
+            BoundPred::CmpF64 { col, op, value }
+        }
+        (BoundExpr::LiteralF64(value), BoundExpr::ColumnF64(col)) => {
+            BoundPred::CmpF64 { col, op: flipped(op), value }
+        }
+        (left, right) => BoundPred::Compare { left, op, right },
+    })
+}
+
+/// The same comparison with its sides swapped.
+fn flipped(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::Eq | CmpOp::Ne => op,
+    }
+}
+
+/// A literal is converted here, once; anything else by a `ToF64` node per row. Rust's
+/// `as` rounds to nearest, ties to even, as the backends' conversions must.
+fn to_f64(expr: BoundExpr) -> BoundExpr {
+    match expr {
+        BoundExpr::LiteralI64(v) => BoundExpr::LiteralF64(v as f64),
+        _ if expr.ty() == NumType::F64 => expr,
+        _ => BoundExpr::ToF64(Box::new(expr)),
+    }
+}
+
+/// Also, for an integer expression, the smallest and largest value it can take on this
+/// table: `None` for a float, and for an integer if the table has no rows. Interval
+/// arithmetic on the ranges `Table::new` keeps, so that no integer operation in any
+/// backend can overflow and none has to check.
+fn bind_expr(table: &Table, expr: &Expr) -> Result<(BoundExpr, Option<(i64, i64)>), Error> {
+    Ok(match expr {
+        Expr::Column(name) => {
+            let col = table.index_of(name)?;
+            match table.column(col) {
+                Column::I64(_) => {
+                    (BoundExpr::ColumnI64(col), table.range(col).map(|r| (*r.start(), *r.end())))
                 }
-                (c, v) => {
+                Column::F64(_) => (BoundExpr::ColumnF64(col), None),
+                Column::Dict(_) => {
                     return Err(Error::TypeMismatch(format!(
-                        "column `{column}` is {:?}, compared with {v:?}",
-                        c.data_type()
+                        "string column `{name}` where a number is needed"
                     )));
                 }
             }
+        }
+        Expr::Literal(Literal::I64(v)) => (BoundExpr::LiteralI64(*v), Some((*v, *v))),
+        Expr::Literal(Literal::F64(v)) => (BoundExpr::LiteralF64(*v), None),
+        Expr::Literal(Literal::Str(s)) => {
+            return Err(Error::TypeMismatch(format!("string {s:?} where a number is needed")));
+        }
+        Expr::Arith(op, a, b) => {
+            let (a, a_range) = bind_expr(table, a)?;
+            let (b, b_range) = bind_expr(table, b)?;
+            if *op == ArithOp::Div || a.ty() == NumType::F64 || b.ty() == NumType::F64 {
+                let (left, right) = (Box::new(to_f64(a)), Box::new(to_f64(b)));
+                return Ok((BoundExpr::Arith { op: *op, ty: NumType::F64, left, right }, None));
+            }
+            let range = a_range.zip(b_range).map(|((a0, a1), (b0, b1))| {
+                let [a0, a1, b0, b1] = [a0, a1, b0, b1].map(i128::from);
+                match op {
+                    ArithOp::Add => (a0 + b0, a1 + b1),
+                    ArithOp::Sub => (a0 - b1, a1 - b0),
+                    // Any corner can be either end once the signs differ.
+                    ArithOp::Mul => [a0 * b0, a0 * b1, a1 * b0, a1 * b1]
+                        .into_iter()
+                        .fold((i128::MAX, i128::MIN), |(min, max), p| (min.min(p), max.max(p))),
+                    ArithOp::Div => unreachable!("division is always in floats"),
+                }
+            });
+            if let Some((min, max)) = range
+                && (min < i128::from(i64::MIN) || max > i128::from(i64::MAX))
+            {
+                return Err(Error::Overflow(format!(
+                    "`{expr}`, which on this table can range from {min} to {max}"
+                )));
+            }
+            let (left, right) = (Box::new(a), Box::new(b));
+            let range = range.map(|(min, max)| (min as i64, max as i64));
+            (BoundExpr::Arith { op: *op, ty: NumType::I64, left, right }, range)
         }
     })
 }

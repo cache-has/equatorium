@@ -62,6 +62,7 @@ pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Sele
         BoundPred::And(a, b) => select(batch, b, &select(batch, a, input)),
         BoundPred::Or(a, b) => union(select(batch, a, input), select(batch, b, input)),
         BoundPred::Not(a) => without(input, &select(batch, a, input)),
+        BoundPred::Compare { .. } => unreachable!("`Vectorised::run` refuses arithmetic"),
     }
 }
 

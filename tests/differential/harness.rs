@@ -5,7 +5,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
-use equatorium::{Backend, Reference, ResultSet, bind};
+use equatorium::{Backend, Error, Reference, ResultSet, bind};
 
 use crate::generate::Case;
 
@@ -24,8 +24,12 @@ pub fn check(
     seed: u64,
 ) -> Result<(), String> {
     let Case { table, query } = generate(seed);
-    let plan = bind(&table, &query)
-        .unwrap_or_else(|e| panic!("seed {seed}: generated query does not bind: {e}\n{query:#?}"));
+    let plan = match bind(&table, &query) {
+        Ok(plan) => plan,
+        // Arithmetic that could overflow on this table: no backend runs it.
+        Err(Error::Overflow(_)) => return Ok(()),
+        Err(e) => panic!("seed {seed}: generated query does not bind: {e}\n{query:#?}"),
+    };
     let expected = Reference
         .execute(&table, &plan)
         .unwrap_or_else(|e| panic!("seed {seed}: reference failed: {e}\n{query:#?}"));

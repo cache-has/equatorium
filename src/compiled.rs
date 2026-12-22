@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
-use crate::{Backend, Error, Plan, ResultSet, Table};
+use crate::{Backend, BoundPred, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -245,6 +245,9 @@ fn get_or_compile<K: Eq + Hash, V>(
 
 /// This backend covers every plan with at most 64 different aggregates, counts aside.
 pub fn supported(plan: &Plan) -> Result<Row, Error> {
+    if plan.filter.as_ref().is_some_and(BoundPred::has_arithmetic) {
+        return Err(unsupported("arithmetic in a filter"));
+    }
     Row::of(plan).ok_or_else(|| unsupported("there are over 64 different aggregates"))
 }
 

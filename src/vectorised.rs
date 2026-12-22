@@ -8,7 +8,7 @@ mod groups;
 
 use std::ops::Range;
 
-use crate::{Backend, Column, Error, Plan, ResultSet, Table};
+use crate::{Backend, BoundPred, Column, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
 use filter::{Selection, select};
 use groups::Groups;
@@ -32,6 +32,9 @@ impl Backend for Vectorised {
 impl Vectorised {
     /// Also returns how many rows passed the filter, which `Engine` keeps for its choice.
     pub(crate) fn run(&self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
+        if plan.filter.as_ref().is_some_and(BoundPred::has_arithmetic) {
+            return Err(Error::Unsupported("arithmetic in a filter".to_owned()));
+        }
         let mut aggregation = Aggregation::new(table, plan);
         let mut passed = 0;
         for start in (0..table.rows()).step_by(BATCH_ROWS) {

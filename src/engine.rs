@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
-use crate::{Backend, BoundAgg, BoundPred, Compiled, Error, Plan, ResultSet, Table, Vectorised};
+use crate::{
+    Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Table, Vectorised,
+};
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
 /// about what it takes to earn back the compiling, by the grid in `benches/grid.rs`.
@@ -101,7 +103,8 @@ impl Engine {
 
     fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
         // An aggregate takes at most one state, so up to 64 of them are always supported.
-        if plan.aggs.len() > 64 && supported(plan).is_err() {
+        let arithmetic = plan.filter.as_ref().is_some_and(BoundPred::has_arithmetic);
+        if (plan.aggs.len() > 64 || arithmetic) && supported(plan).is_err() {
             return interpret(table, plan);
         }
         let mut history = self.history.borrow_mut();
@@ -149,6 +152,28 @@ fn fingerprint(plan: &Plan) -> u64 {
             BoundPred::Not(a) => {
                 add(hash, &[6]);
                 filter(hash, a);
+            }
+            BoundPred::Compare { left, op, right } => {
+                add(hash, &[13, *op as u64]);
+                expr(hash, left);
+                expr(hash, right);
+            }
+        }
+    }
+    fn expr(hash: &mut u64, node: &BoundExpr) {
+        match node {
+            BoundExpr::ColumnI64(col) => add(hash, &[14, *col as u64]),
+            BoundExpr::ColumnF64(col) => add(hash, &[15, *col as u64]),
+            BoundExpr::LiteralI64(_) => add(hash, &[16]),
+            BoundExpr::LiteralF64(_) => add(hash, &[17]),
+            BoundExpr::Arith { op, ty, left, right } => {
+                add(hash, &[18, *op as u64, *ty as u64]);
+                expr(hash, left);
+                expr(hash, right);
+            }
+            BoundExpr::ToF64(inner) => {
+                add(hash, &[19]);
+                expr(hash, inner);
             }
         }
     }

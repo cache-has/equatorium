@@ -1,7 +1,10 @@
-//! Seeded random tables and queries. Every query binds, and no integer sum can
-//! overflow, so any error from a backend is a disagreement.
+//! Seeded random tables and queries. Every query binds, except that `expressions` may
+//! make one whose arithmetic could overflow, and no integer sum can overflow, so any
+//! error from a backend is a disagreement.
 
-use equatorium::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Table};
+use equatorium::{
+    Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Table,
+};
 
 /// Columns beyond this magnitude are never summed or averaged. Over the largest
 /// table, 65,537 rows, the total stays below 2^53, so it fits `i64` and is exact
@@ -81,12 +84,29 @@ impl Case {
     /// Any filter over columns of all types or none, with any group-by, and one to five
     /// aggregates. More of each than in `from_seed`.
     pub fn any_filter(seed: u64) -> Self {
+        Self::with_filter(seed, comparison, false)
+    }
+
+    /// The same with arithmetic in most comparisons, and up to two columns near where
+    /// arithmetic overflows. Some of these `bind` rejects, as their integer arithmetic
+    /// could overflow on the table.
+    pub fn expressions(seed: u64) -> Self {
+        Self::with_filter(seed, arithmetic, true)
+    }
+
+    fn with_filter(seed: u64, leaf: Leaf, edges: bool) -> Self {
         let mut rng = Rng(seed);
-        let columns = columns(&mut rng);
+        let mut columns = columns(&mut rng);
+        if edges {
+            let rows = columns[0].1.len();
+            for i in 0..rng.below(3) {
+                columns.push((format!("e{i}"), edge_column(&mut rng, rows)));
+            }
+        }
         let mut query = Query::new();
         if rng.below(8) > 0 {
             let depth = rng.below(4);
-            query = query.filter(pred(&mut rng, &columns, depth));
+            query = query.filter(pred(&mut rng, &columns, depth, leaf));
         }
         let keys: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::F64(_))).collect();
         for _ in 0..rng.below(4) {
@@ -270,6 +290,23 @@ fn i64_column(rng: &mut Rng, rows: usize) -> Column {
     )
 }
 
+/// Small values, and values of one sign near where a sum (2^62) or a product (the root
+/// of 2^63) of two of them leaves `i64`. A column of each sign makes the corners of an
+/// interval differ, so an interval in `bind` that misses one meets a row that overflows.
+fn edge_column(rng: &mut Rng, rows: usize) -> Column {
+    let edge: i64 = *rng.pick(&[1 << 62, 3_037_000_499]);
+    let sign = *rng.pick(&[1, -1]);
+    Column::I64(
+        draws(rng, rows)
+            .into_iter()
+            .map(|k| match k % 3 {
+                0 => (k % 7) as i64 - 3,
+                _ => sign * (edge - 2 + (k % 5) as i64),
+            })
+            .collect(),
+    )
+}
+
 /// Multiples of 2^-10 below 2^11, so sums are exact in any order. With
 /// arbitrary floats a sum that cancels to near zero would exceed any relative
 /// tolerance and report two correct backends as different.
@@ -321,7 +358,7 @@ fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
 
     let mut query = Query::new();
     if rng.below(4) > 0 {
-        query = query.filter(pred(rng, columns, 3));
+        query = query.filter(pred(rng, columns, 3, comparison));
     }
     // Drawn with replacement: grouping by a column twice is legal.
     for _ in 0..rng.below(4) {
@@ -339,21 +376,64 @@ fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
     query
 }
 
-fn pred(rng: &mut Rng, columns: &[(String, Column)], depth: usize) -> Pred {
+/// Makes the comparisons at the leaves of a filter.
+type Leaf = fn(&mut Rng, &[(String, Column)]) -> Pred;
+
+fn pred(rng: &mut Rng, columns: &[(String, Column)], depth: usize, leaf: Leaf) -> Pred {
     if depth == 0 {
-        return comparison(rng, columns);
+        return leaf(rng, columns);
     }
     match rng.below(5) {
         0 => Pred::And(
-            Box::new(pred(rng, columns, depth - 1)),
-            Box::new(pred(rng, columns, depth - 1)),
+            Box::new(pred(rng, columns, depth - 1, leaf)),
+            Box::new(pred(rng, columns, depth - 1, leaf)),
         ),
         1 => Pred::Or(
-            Box::new(pred(rng, columns, depth - 1)),
-            Box::new(pred(rng, columns, depth - 1)),
+            Box::new(pred(rng, columns, depth - 1, leaf)),
+            Box::new(pred(rng, columns, depth - 1, leaf)),
         ),
-        2 => Pred::Not(Box::new(pred(rng, columns, depth - 1))),
-        _ => comparison(rng, columns),
+        2 => Pred::Not(Box::new(pred(rng, columns, depth - 1, leaf))),
+        _ => leaf(rng, columns),
+    }
+}
+
+/// Two expressions of up to three levels compared; one in four is a plain comparison, so
+/// that strings and the existing leaves still mix in.
+fn arithmetic(rng: &mut Rng, columns: &[(String, Column)]) -> Pred {
+    if rng.below(4) == 0 {
+        return comparison(rng, columns);
+    }
+    let numeric: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
+    let any_op = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+    let depth = rng.below(4);
+    let left = expr(rng, &numeric, depth);
+    let depth = rng.below(2);
+    let right = expr(rng, &numeric, depth);
+    Pred::compare(left, *rng.pick(&any_op), right)
+}
+
+fn expr(rng: &mut Rng, numeric: &[&(String, Column)], depth: usize) -> Expr {
+    if depth == 0 || rng.below(4) == 0 {
+        return match rng.below(3) {
+            0 => Expr::Literal(number(rng, numeric)),
+            _ => Expr::column(&rng.pick(numeric).0),
+        };
+    }
+    let op = *rng.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div]);
+    Expr::arith(op, expr(rng, numeric, depth - 1), expr(rng, numeric, depth - 1))
+}
+
+/// Small numbers, which keep products in range; zero, for division; and values from the
+/// data, which keep comparisons from being all true or all false.
+fn number(rng: &mut Rng, numeric: &[&(String, Column)]) -> Literal {
+    let (_, column) = rng.pick(numeric);
+    let row = (!column.is_empty()).then(|| rng.below(column.len()));
+    match (column, rng.below(4)) {
+        (Column::I64(_), 0) => Literal::I64(rng.below(5) as i64 - 2),
+        (Column::I64(v), _) => Literal::I64(row.map_or(0, |r| v[r])),
+        (Column::F64(_), 0) => Literal::F64((rng.below(9) as f64 - 4.0) / 2.0),
+        (Column::F64(v), _) => Literal::F64(row.map_or(0.0, |r| v[r])),
+        (Column::Dict(_), _) => unreachable!("only numeric columns are passed"),
     }
 }
 
