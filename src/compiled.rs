@@ -25,7 +25,7 @@ use std::hash::Hash;
 
 use crate::{Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
-use groups::COUNT;
+use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
 use probing::ProbingLoop;
 use row::Row;
@@ -166,6 +166,18 @@ impl Codes {
                 })
             }
             Some(key) => {
+                // Without a last run, the groups the sample suggests, if the loop looks up
+                // every row that passes and at least 4 pass for each: a table filled thinly
+                // costs more to clear than it saves where few do. None where it cannot tell,
+                // and no estimate where too few rows pass to fill the first table.
+                let expected = expected.or_else(|| {
+                    let passing = sample::passing_and_changing(table, plan).0 * table.rows() as f64;
+                    if keeps_current || passing < 4.0 * FIRST_GROUPS as f64 {
+                        return None;
+                    }
+                    let groups = sample::groups(key);
+                    (passing >= 4.0 * groups && groups.is_finite()).then(|| groups.ceil() as usize)
+                });
                 let found = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;

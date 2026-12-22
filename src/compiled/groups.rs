@@ -9,6 +9,9 @@ use crate::hash::hash;
 /// A power of two. A starting point, not tuned.
 const FIRST_SLOTS: usize = 2048;
 
+/// The groups the first table holds before it grows.
+pub const FIRST_GROUPS: usize = FIRST_SLOTS / 8;
+
 /// While the table is smaller than this, 1.5 MB, at most an eighth of its slots are
 /// taken, so that few keys are out of their first slot. From there on memory matters
 /// more and the limit is a half.

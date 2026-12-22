@@ -45,9 +45,10 @@ and strings that do not fit start another.
   Rust only for a row that passes the filter and has another key than the last one that
   did. It is
   used when a sample shows at most 12% of such rows, or if rows that fail are skipped,
-  at most a fifth among those that pass. Given the number of groups to expect, as `Auto`
-  is by the last run, the table starts at a size they fill to an eighth, or a quarter
-  from 6 MB, and need not grow.
+  at most a fifth among those that pass. Given the number of groups to expect, by the last
+  run in `Auto`, or else by the sample where at least 4 rows pass for each group, the
+  table starts at a size they fill to an eighth, or a quarter from 6 MB, and need not
+  grow.
 
 A plan with more than 64 different aggregates returns `Error::Unsupported`.
 
