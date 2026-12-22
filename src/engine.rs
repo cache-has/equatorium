@@ -68,6 +68,8 @@ struct History {
     scanned: usize,
     /// Found by the last run.
     groups: Option<usize>,
+    /// The share of rows that passed in the last run.
+    passing: Option<f64>,
 }
 
 impl Engine {
@@ -95,7 +97,7 @@ impl Engine {
     }
 
     fn compile(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        let result = self.codes.borrow_mut().execute(table, plan)?;
+        let (result, _) = self.codes.borrow_mut().execute(table, plan)?;
         Ok(Execution { result, backend: Compiled.name() })
     }
 
@@ -108,13 +110,15 @@ impl Engine {
         let history = history.entry((row.shape, row.columns, plan.keys.clone())).or_default();
         history.scanned = history.scanned.saturating_add(table.rows());
         let hot = history.scanned >= HOT_ROWS;
-        let execution = if hot && beats_interpreting(table, plan, history.groups) {
-            self.compile(table, plan)
-        } else {
-            interpret(table, plan)
-        }?;
-        history.groups = Some(execution.result.rows.len());
-        Ok(execution)
+        let ((result, passed), backend) =
+            if hot && beats_interpreting(table, plan, history.groups, history.passing) {
+                (self.codes.borrow_mut().execute(table, plan)?, Compiled.name())
+            } else {
+                (Vectorised.run(table, plan)?, Vectorised.name())
+            };
+        history.groups = Some(result.rows.len());
+        history.passing = Some(passed as f64 / table.rows() as f64);
+        Ok(Execution { result, backend })
     }
 }
 

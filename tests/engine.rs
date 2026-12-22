@@ -74,6 +74,23 @@ fn auto_interprets_where_the_loop_is_slower() {
     assert_eq!(chosen(40, sum(4_000, 50, None)), ["vectorised"; 40]);
 }
 
+/// Under 20,000 rows an array is worth filling only if many rows pass, which `Auto`
+/// knows from the runs it interpreted. The query is hot from the seventh run.
+#[test]
+fn auto_compiles_a_small_table_if_most_rows_passed_before() {
+    let mut expected = ["vectorised"; 8];
+    expected[6..].fill("compiled");
+    assert_eq!(chosen(8, sum(16_000, 90, Some("few"))), expected);
+    assert_eq!(chosen(8, sum(16_000, 90, Some("string"))), expected);
+    assert_eq!(chosen(8, sum(16_000, 30, Some("few"))), ["vectorised"; 8]);
+    // Compiled runs count the rows that pass too, so a change of literal is seen.
+    let engine = Engine::new().unwrap();
+    let run = |(table, plan): (Table, Plan)| engine.execute(&table, &plan, Mode::Auto).unwrap();
+    let backends =
+        [90, 90, 90, 90, 90, 90, 90, 1, 1].map(|pass| run(sum(16_000, pass, Some("few"))).backend);
+    assert_eq!(backends[6..], ["compiled", "compiled", "vectorised"]);
+}
+
 #[test]
 fn auto_compiles_a_first_run_with_few_groups() {
     assert_eq!(chosen(1, sum(200_000, 50, Some("few"))), ["compiled"]);

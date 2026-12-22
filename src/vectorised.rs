@@ -25,7 +25,15 @@ impl Backend for Vectorised {
     }
 
     fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+        Ok(self.run(table, plan)?.0)
+    }
+}
+
+impl Vectorised {
+    /// Also returns how many rows passed the filter, which `Engine` keeps for its choice.
+    pub(crate) fn run(&self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
         let mut aggregation = Aggregation::new(table, plan);
+        let mut passed = 0;
         for start in (0..table.rows()).step_by(BATCH_ROWS) {
             let batch = Batch { table, rows: start..table.rows().min(start + BATCH_ROWS) };
             let all = Selection::All(batch.rows.len() as u32);
@@ -33,9 +41,10 @@ impl Backend for Vectorised {
                 Some(pred) => select(&batch, pred, &all),
                 None => all,
             };
+            passed += selected.len();
             aggregation.consume(&batch, &selected)?;
         }
-        Ok(aggregation.finish(table))
+        Ok((aggregation.finish(table), passed))
     }
 }
 

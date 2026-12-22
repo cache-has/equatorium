@@ -45,7 +45,7 @@ impl Backend for Compiled {
     }
 
     fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        Codes::default().execute(table, plan)
+        Ok(Codes::default().execute(table, plan)?.0)
     }
 }
 
@@ -95,8 +95,8 @@ impl Loop {
 }
 
 impl Codes {
-    /// Compiles only what is not there yet.
-    pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+    /// Compiles only what is not there yet. Also returns how many rows passed the filter.
+    pub fn execute(&mut self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
         self.execute_with(table, plan, None)
     }
 
@@ -105,7 +105,7 @@ impl Codes {
         table: &Table,
         plan: &Plan,
         forced: Option<Loop>,
-    ) -> Result<ResultSet, Error> {
+    ) -> Result<(ResultSet, usize), Error> {
         let mut row = supported(plan)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
@@ -158,9 +158,11 @@ impl Codes {
             Error::Overflow(format!("sum({})", table.name(row.column_of(state))))
         })?;
         let count = groups.len() / group_words;
-        Ok(ResultSet::from_groups(table, plan, count, &keys, |group, result| {
+        let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
+        let result = ResultSet::from_groups(table, plan, count, &keys, |group, result| {
             result.extend(row.results(&groups[group * group_words..][..group_words]));
-        }))
+        });
+        Ok((result, passed))
     }
 
     fn in_registers(
@@ -205,11 +207,19 @@ pub fn supported(plan: &Plan) -> Result<Row, Error> {
 
 /// Whether the generated loop is likely to beat `Vectorised` once it has been compiled.
 /// `groups` is how many an earlier run found, if there was one. Else it is estimated.
+/// `passing` is the share of rows that passed in an earlier interpreted run, if any.
 ///
 /// Per row it nearly always does. What can cost more is what it starts with: filling an
 /// array, or adding each group to the hash table, which rows that pass must earn back.
-/// The numbers were fitted to timings like those of `benches/auto.rs`.
-pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> bool {
+/// The numbers were fitted to timings like those of `benches/auto.rs`. Under 20,000 rows
+/// an array pays only if many rows pass; sampling to find out cost more than it saved, so
+/// that is judged from an earlier run or not at all.
+pub fn beats_interpreting(
+    table: &Table,
+    plan: &Plan,
+    groups: Option<usize>,
+    passing: Option<f64>,
+) -> bool {
     let rows = table.rows();
     if supported(plan).is_err() {
         return false;
@@ -218,8 +228,11 @@ pub fn beats_interpreting(table: &Table, plan: &Plan, groups: Option<usize>) -> 
         return rows >= 5_000;
     }
     let key = Key::new(table, &plan.keys);
-    if rows < 20_000 || indexes_array(&key) {
-        return rows >= 20_000;
+    if indexes_array(&key) {
+        return rows >= 20_000 || passing.is_some_and(|share| share * rows as f64 >= 8_000.0);
+    }
+    if rows < 20_000 {
+        return false;
     }
     let groups = groups.map_or_else(|| sample::groups(&key), |groups| groups as f64);
     sample::passing_share(table, plan) * rows as f64 >= 16.0 * groups + 10_000.0
@@ -316,8 +329,8 @@ mod tests {
                     {
                         // Without a filter there is nothing to skip.
                         let skips = skips && filter.is_some();
-                        let found =
-                            codes.execute_with(&table, &plan, Some(Loop { skips, keeps_current }));
+                        let forced = Some(Loop { skips, keeps_current });
+                        let found = codes.execute_with(&table, &plan, forced).map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,
