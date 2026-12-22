@@ -65,6 +65,21 @@ impl Groups {
         &self.keys.words
     }
 
+    pub(super) fn key(&self, group: usize) -> &[i64] {
+        self.keys.get(group)
+    }
+
+    /// The groups in the order of their keys, if the array holds them: its index orders
+    /// keys as a result does, digits from the smallest value and codes in string order.
+    pub(super) fn in_key_order(&self) -> Option<Vec<usize>> {
+        match &self.lookup {
+            Lookup::Array { groups, .. } => {
+                Some(groups.iter().copied().filter(|&group| group != EMPTY).collect())
+            }
+            Lookup::Hash(_) => None,
+        }
+    }
+
     /// The group number of each of `rows` rows, adding groups not seen before.
     /// `parts` holds one vector per key column.
     pub(super) fn assign(&mut self, parts: &[Vec<i64>], rows: usize) -> Vec<usize> {

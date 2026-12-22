@@ -1,6 +1,8 @@
 //! Grouping and aggregation. Each selected row is first given a group number;
 //! each aggregate then runs its own loop over group numbers and values.
 
+use std::borrow::Cow;
+
 use super::{Batch, Groups, Selection};
 use crate::{BoundAgg, Column, Error, NumType, Plan, ResultSet, Table, Value};
 
@@ -34,6 +36,9 @@ impl<'a> Aggregation<'a> {
         Self { plan, groups: Groups::new(table, &plan.keys), states }
     }
 
+    // Inlined into the loop over batches, it made that loop 1 to 5% slower at a million
+    // rows, with any number of groups.
+    #[inline(never)]
     pub(super) fn consume(&mut self, batch: &Batch, selected: &Selection) -> Result<(), Error> {
         let group_of = self.assign_groups(batch, selected);
         for (states, agg) in self.states.iter_mut().zip(&self.plan.aggs) {
@@ -59,7 +64,15 @@ impl<'a> Aggregation<'a> {
 
     pub(super) fn finish(self, table: &Table) -> ResultSet {
         let Self { plan, groups, states } = self;
-        ResultSet::from_groups(table, plan, groups.len(), groups.keys(), |group, row| {
+        // Groups are numbered as they are first seen; handed over in the order of their
+        // keys, they need no sorting.
+        let order = groups.in_key_order();
+        let keys: Cow<[i64]> = match &order {
+            Some(order) => order.iter().flat_map(|&group| groups.key(group)).copied().collect(),
+            None => Cow::Borrowed(groups.keys()),
+        };
+        ResultSet::from_groups(table, plan, groups.len(), &keys, |i, row| {
+            let group = order.as_ref().map_or(i, |order| order[i]);
             row.extend(states.iter().map(|states| match states {
                 States::I64(v) => Value::I64(v[group]),
                 States::F64(v) => Value::F64(v[group]),
