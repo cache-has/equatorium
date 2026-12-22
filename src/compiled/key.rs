@@ -92,7 +92,7 @@ impl<'t> Key<'t> {
             words.push(Word::Digits(digits));
         }
         // A lone integer too wide for the array is hashed as it is: as a digit it cost the
-        // generated loop 4 to 9% (block `integer-digits`).
+        // generated loop 4 to 9%.
         if let [Word::Digits(digits)] = &words[..]
             && let [Digit { place, column: DigitColumn::Integer(values, _), base }] = digits[..]
             && base > MAX_ARRAY_ENTRIES
