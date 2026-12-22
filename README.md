@@ -35,10 +35,12 @@ and strings that do not fit start another.
   in registers until it changes, and is used when a sample of the rows
   shows at most a fifth of neighbours in different groups, as in a sorted column.
 - Any other key has its groups in a hash table.
-  There are again two loops. One looks up every row's group in generated code
-  and updates it in the table; it returns to Rust only when the table must grow. The other
-  keeps the current group in registers, and calls a lookup written in Rust only for a
-  row that passes the filter and has another key than the last one that did. It is
+  There are again two loops. One looks up the group of each row that passes in generated
+  code and updates it in the table; for each batch of rows it first collects those that
+  pass, without a branch, as `Vectorised` does. It returns to Rust only when the table must
+  grow. The other keeps the current group in registers, and calls a lookup written in
+  Rust only for a row that passes the filter and has another key than the last one that
+  did. It is
   used when a sample shows at most 12% of such rows, or if rows that fail are skipped,
   at most a fifth among those that pass. Given the number of groups to expect, as `Auto`
   is by the last run, the table starts at a size they fill to an eighth, or a quarter

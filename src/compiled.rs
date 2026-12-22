@@ -70,6 +70,9 @@ struct Loop {
     /// not every row updates its group in the array or hash table. No matter without a
     /// group-by.
     keeps_current: bool,
+    /// Whether the hash table's loop collects the rows that pass first. Only if it neither
+    /// skips nor keeps the current group.
+    split: bool,
 }
 
 impl Loop {
@@ -90,7 +93,9 @@ impl Loop {
             Some(key) if indexes_array(key) => sample::mostly_stays_in_group(key),
             Some(key) => sample::seldom_switches(table, plan, key, skips),
         };
-        Self { skips, keeps_current }
+        // Collecting the rows that pass first was faster at every share timed but 90%,
+        // where it lost at most 1%.
+        Self { skips, keeps_current, split: true }
     }
 }
 
@@ -116,8 +121,11 @@ impl Codes {
         let mut row = supported(plan)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
-        let Loop { skips, keeps_current } = forced.unwrap_or_else(choose);
-        row.shape.skips = skips;
+        let Loop { skips, keeps_current, split } = forced.unwrap_or_else(choose);
+        // Only the probing loop collects rows first, and then it has no rows to skip.
+        let split = split && !keeps_current && key.as_ref().is_some_and(|key| !indexes_array(key));
+        row.shape.skips = skips && !split;
+        row.shape.split = split;
         let group_words = row.shape.group_words();
         // The key columns, and the count and states, of each group with a row that
         // passed.
@@ -421,19 +429,25 @@ mod tests {
                     query = aggregates.iter().cloned().fold(query, Query::aggregate);
                     let plan = bind(&table, &query).unwrap();
                     let expected = Reference.execute(&table, &plan);
-                    for (skips, keeps_current) in
-                        [(false, false), (false, true), (true, false), (true, true)]
-                    {
+                    let loops = [
+                        (false, false, false),
+                        (false, true, false),
+                        (true, false, false),
+                        (true, true, false),
+                        (false, false, true),
+                    ];
+                    for (skips, keeps_current, split) in loops {
                         // Without a filter there is nothing to skip.
                         let skips = skips && filter.is_some();
-                        let forced = Some(Loop { skips, keeps_current });
+                        let forced = Some(Loop { skips, keeps_current, split });
                         let found =
                             codes.execute_with(&table, &plan, forced, None).map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,
                         };
-                        assert!(agrees, "skips {skips}, keeps {keeps_current}: {query:?}");
+                        let form = format!("skips {skips}, keeps {keeps_current}, split {split}");
+                        assert!(agrees, "{form}: {query:?}");
                     }
                 }
             }

@@ -27,6 +27,9 @@ pub struct RowShape {
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
     /// guess, and saves finding the group and updating it.
     pub skips: bool,
+    /// Whether the loop of a hash table first collects the rows of a batch that pass,
+    /// without a branch, and then looks up only those.
+    pub split: bool,
 }
 
 impl Row {
@@ -36,7 +39,7 @@ impl Row {
         let (condition, literals) = Condition::new(plan, &mut columns);
         let (states, outputs) = states(plan, &mut columns)?;
         let Columns { in_table, kinds } = columns;
-        let shape = RowShape { kinds, condition, states, skips: false };
+        let shape = RowShape { kinds, condition, states, skips: false, split: false };
         Some(Self { shape, columns: in_table, literals, outputs })
     }
 
@@ -103,6 +106,11 @@ impl<'a> RowCode<'a> {
     /// The count and states of a group with no rows yet.
     pub fn zeros(&self) -> Vec<ir::Value> {
         self.states.zeros()
+    }
+
+    /// A row that is known to pass, as the filter was evaluated before.
+    pub fn passed(&self, at: ir::Value) -> FilteredRow {
+        FilteredRow { at, passes: None, values: vec![None; self.columns.len()] }
     }
 
     /// Evaluates the filter for the row whose 8-byte values are `at` bytes into their
