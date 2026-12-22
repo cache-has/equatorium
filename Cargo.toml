@@ -21,3 +21,7 @@ harness = false
 [[bench]]
 name = "auto"
 harness = false
+
+[[bench]]
+name = "expressions"
+harness = false
