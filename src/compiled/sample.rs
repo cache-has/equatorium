@@ -82,7 +82,7 @@ pub fn mostly_stays_in_group(key: &Key) -> bool {
         let Some(mut current) = stretch.next() else { continue };
         pairs += stretch.len();
         for row in stretch {
-            changes += usize::from(key.at(row).ne(key.at(current)));
+            changes += usize::from(key.differs(row, current));
             current = row;
         }
     }
@@ -104,7 +104,7 @@ pub fn seldom_switches(table: &Table, plan: &Plan, key: &Key, skips: bool) -> bo
         rows += stretch.len();
         let Some(mut current) = stretch.next() else { continue };
         for row in stretch {
-            let differs = key.at(row).ne(key.at(current));
+            let differs = key.differs(row, current);
             if (differs || skips) && passes(table, plan.filter.as_ref(), row) {
                 passing += 1;
                 switches += usize::from(differs);
@@ -125,7 +125,7 @@ pub fn groups(key: &Key) -> f64 {
     // Neighbours with one key count once. As hashes, which are equal for equal keys.
     let mut scattered = vec![];
     for stretch in stretches(key.rows()) {
-        let differs = |row: &usize| *row == stretch.start || key.at(*row).ne(key.at(*row - 1));
+        let differs = |row: &usize| *row == stretch.start || key.differs(*row, *row - 1);
         pairs += stretch.len().saturating_sub(1);
         changes += stretch.clone().skip(1).filter(differs).count();
         scattered.extend(stretch.clone().take(8).filter(differs).map(|row| hash(key.at(row))));

@@ -130,6 +130,15 @@ impl<'t> Key<'t> {
         (0..self.width()).map(move |word| self.word_at(word, row))
     }
 
+    /// Whether two rows have different keys, as comparing their `at` would say, without
+    /// making the words: the samples ask this of thousands of neighbours a query.
+    pub fn differs(&self, a: usize, b: usize) -> bool {
+        self.words.iter().any(|word| match word {
+            Word::Integer(_, values) => values[a] != values[b],
+            Word::Digits(digits) => digits.iter().any(|digit| digit.at(a) != digit.at(b)),
+        })
+    }
+
     pub fn word_at(&self, word: usize, row: usize) -> i64 {
         match &self.words[word] {
             Word::Integer(_, values) => values[row],
