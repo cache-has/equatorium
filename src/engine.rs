@@ -3,8 +3,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::compiled::{Codes, RowShape, beats_interpreting, supported};
-use crate::{Backend, Compiled, Error, Plan, ResultSet, Table, Vectorised};
+use crate::compiled::{Codes, beats_interpreting, supported};
+use crate::hash::mix;
+use crate::{Backend, BoundAgg, BoundPred, Compiled, Error, Plan, ResultSet, Table, Vectorised};
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
 /// about what it takes to earn back the compiling, by the grid in `benches/grid.rs`.
@@ -54,13 +55,10 @@ pub struct Engine {
     /// From the environment. Wins over the mode of every query.
     mode: Option<Mode>,
     codes: RefCell<Codes>,
-    /// Queries that differ in the table share the entry too. That can only make a choice
-    /// worse, not a result.
-    history: RefCell<HashMap<Query, History>>,
+    /// By `fingerprint`. Queries that differ in the table or only in literals share the
+    /// entry. That can only make a choice worse, not a result.
+    history: RefCell<HashMap<u64, History>>,
 }
-
-/// The filter and aggregates, the columns they read, and the group-by columns.
-type Query = (RowShape, Vec<usize>, Vec<usize>);
 
 /// Of the runs in which the engine chose.
 #[derive(Default)]
@@ -102,12 +100,15 @@ impl Engine {
     }
 
     fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        let Ok(row) = supported(plan) else { return interpret(table, plan) };
+        // An aggregate takes at most one state, so up to 64 of them are always supported.
+        if plan.aggs.len() > 64 && supported(plan).is_err() {
+            return interpret(table, plan);
+        }
         let mut history = self.history.borrow_mut();
         if history.len() >= MAX_HISTORIES {
             history.clear();
         }
-        let history = history.entry((row.shape, row.columns, plan.keys.clone())).or_default();
+        let history = history.entry(fingerprint(plan)).or_default();
         history.scanned = history.scanned.saturating_add(table.rows());
         let hot = history.scanned >= HOT_ROWS;
         // The history may be of a larger table: no table has more groups than rows.
@@ -122,6 +123,54 @@ impl Engine {
         history.passing = Some(passed as f64 / table.rows() as f64);
         Ok(Execution { result, backend })
     }
+}
+
+/// A number for the filter without its literals, the aggregates and the group-by columns:
+/// what decides the code. Made on every query `Auto` runs, so it builds nothing. Queries
+/// that share a number share a history, which can make a choice worse, not a result.
+fn fingerprint(plan: &Plan) -> u64 {
+    fn add(hash: &mut u64, words: &[u64]) {
+        for &word in words {
+            *hash = mix(*hash ^ word);
+        }
+    }
+    fn filter(hash: &mut u64, pred: &BoundPred) {
+        match pred {
+            BoundPred::CmpI64 { col, op, .. } => add(hash, &[1, *col as u64, *op as u64]),
+            BoundPred::CmpF64 { col, op, .. } => add(hash, &[2, *col as u64, *op as u64]),
+            BoundPred::CodeEq { col, code, negated } => {
+                add(hash, &[3, *col as u64, code.is_some().into(), (*negated).into()]);
+            }
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                add(hash, &[if matches!(pred, BoundPred::And(..)) { 4 } else { 5 }]);
+                filter(hash, a);
+                filter(hash, b);
+            }
+            BoundPred::Not(a) => {
+                add(hash, &[6]);
+                filter(hash, a);
+            }
+        }
+    }
+    let mut hash = 0;
+    if let Some(pred) = &plan.filter {
+        filter(&mut hash, pred);
+    }
+    for agg in &plan.aggs {
+        let (kind, col, ty) = match *agg {
+            BoundAgg::Count => (7, 0, 0),
+            BoundAgg::Sum(col, ty) => (8, col, ty as u64),
+            BoundAgg::Min(col, ty) => (9, col, ty as u64),
+            BoundAgg::Max(col, ty) => (10, col, ty as u64),
+            BoundAgg::Avg(col, ty) => (11, col, ty as u64),
+        };
+        add(&mut hash, &[kind, col as u64, ty]);
+    }
+    add(&mut hash, &[12]);
+    for &key in &plan.keys {
+        add(&mut hash, &[key as u64]);
+    }
+    hash
 }
 
 fn interpret(table: &Table, plan: &Plan) -> Result<Execution, Error> {
