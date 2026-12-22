@@ -74,25 +74,26 @@ fn auto_interprets_where_the_loop_is_slower() {
     assert_eq!(chosen(120, sum(1_000, 10, None)), ["vectorised"; 120]);
 }
 
-/// On a small table, under 20,000 rows with an array and under 2,000 without a group-by,
+/// On a small table, under 10,000 rows with an array and under 2,000 without a group-by,
 /// the loop is worth it only if many rows pass, which `Auto` knows from earlier runs. The
-/// query is hot from the seventh run of 16,000 rows, and the 100th of 1,000.
+/// query is hot from the 13th run of 8,000 rows, and the 100th of 1,000.
 #[test]
 fn auto_compiles_a_small_table_if_most_rows_passed_before() {
-    let mut expected = ["vectorised"; 8];
-    expected[6..].fill("compiled");
-    assert_eq!(chosen(8, sum(16_000, 90, Some("few"))), expected);
-    assert_eq!(chosen(8, sum(16_000, 90, Some("string"))), expected);
-    assert_eq!(chosen(8, sum(16_000, 10, Some("few"))), ["vectorised"; 8]);
+    let mut expected = ["vectorised"; 14];
+    expected[12..].fill("compiled");
+    assert_eq!(chosen(14, sum(8_000, 90, Some("few"))), expected);
+    assert_eq!(chosen(14, sum(8_000, 90, Some("string"))), expected);
+    assert_eq!(chosen(14, sum(8_000, 10, Some("few"))), ["vectorised"; 14]);
     let mut expected = ["vectorised"; 101];
     expected[99..].fill("compiled");
     assert_eq!(chosen(101, sum(1_000, 90, None)), expected);
     // Compiled runs count the rows that pass too, so a change of literal is seen.
     let engine = Engine::new().unwrap();
     let run = |(table, plan): (Table, Plan)| engine.execute(&table, &plan, Mode::Auto).unwrap();
-    let backends =
-        [90, 90, 90, 90, 90, 90, 90, 1, 1].map(|pass| run(sum(16_000, pass, Some("few"))).backend);
-    assert_eq!(backends[6..], ["compiled", "compiled", "vectorised"]);
+    let mut passing = [90; 15];
+    passing[13..].fill(1);
+    let backends = passing.map(|pass| run(sum(8_000, pass, Some("few"))).backend);
+    assert_eq!(backends[12..], ["compiled", "compiled", "vectorised"]);
 }
 
 #[test]
