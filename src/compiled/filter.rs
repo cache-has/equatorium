@@ -8,7 +8,8 @@ use cranelift::prelude::*;
 use std::ops::Range;
 
 use super::columns::{Columns, Kind};
-use crate::{BoundPred, CmpOp, Column, Plan, Table};
+use crate::vectorised::{Batch, Values, f64s, i64s};
+use crate::{ArithOp, BoundExpr, BoundPred, CmpOp, Column, NumType, Plan, Table};
 
 /// What generated code fixes about a filter: all but the literals and the table's columns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -22,9 +23,109 @@ pub enum Condition {
         op: CmpOp,
         column: usize,
     },
+    /// Two computed numbers of one type.
+    Computed {
+        op: CmpOp,
+        ty: NumType,
+        left: Expression,
+        right: Expression,
+    },
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
     Not(Box<Condition>),
+}
+
+/// What generated code fixes about an expression: all but its literals.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Expression {
+    /// An index into the plan's `Columns`.
+    Column(usize),
+    /// The next of the literals, as `Condition::Compare` takes them.
+    Literal(NumType),
+    Arith(ArithOp, NumType, Box<Expression>, Box<Expression>),
+    ToF64(Box<Expression>),
+}
+
+impl Expression {
+    fn of(expr: &BoundExpr, columns: &mut Columns, literals: &mut Vec<i64>) -> Self {
+        match expr {
+            BoundExpr::ColumnI64(col) => Expression::Column(columns.index_of(*col, Kind::I64)),
+            BoundExpr::ColumnF64(col) => Expression::Column(columns.index_of(*col, Kind::F64)),
+            BoundExpr::LiteralI64(v) => {
+                literals.push(*v);
+                Expression::Literal(NumType::I64)
+            }
+            BoundExpr::LiteralF64(v) => {
+                literals.push(v.to_bits() as i64);
+                Expression::Literal(NumType::F64)
+            }
+            BoundExpr::Arith { op, ty, left, right } => {
+                let left = Self::of(left, columns, literals);
+                let right = Self::of(right, columns, literals);
+                Expression::Arith(*op, *ty, Box::new(left), Box::new(right))
+            }
+            BoundExpr::ToF64(inner) => {
+                Expression::ToF64(Box::new(Self::of(inner, columns, literals)))
+            }
+        }
+    }
+
+    fn emit_literals_after(
+        &self,
+        b: &mut FunctionBuilder,
+        literals: ir::Value,
+        loaded: &mut Vec<ir::Value>,
+    ) {
+        match self {
+            Expression::Column(_) => {}
+            Expression::Literal(ty) => {
+                let ty = if *ty == NumType::F64 { types::F64 } else { types::I64 };
+                let offset = (loaded.len() * size_of::<i64>()) as i32;
+                loaded.push(b.ins().load(ty, MemFlagsData::trusted(), literals, offset));
+            }
+            Expression::Arith(_, _, x, y) => {
+                x.emit_literals_after(b, literals, loaded);
+                y.emit_literals_after(b, literals, loaded);
+            }
+            Expression::ToF64(x) => x.emit_literals_after(b, literals, loaded),
+        }
+    }
+
+    /// Integer operations wrap: `bind` proved that none overflows on this table.
+    fn emit(
+        &self,
+        b: &mut FunctionBuilder,
+        value_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> ir::Value,
+        literals: &mut impl Iterator<Item = ir::Value>,
+    ) -> ir::Value {
+        match self {
+            Expression::Column(column) => value_of(b, *column),
+            Expression::Literal(_) => {
+                literals.next().expect("`emit_literals` loaded one per literal")
+            }
+            Expression::Arith(op, ty, x, y) => {
+                let x = x.emit(b, value_of, literals);
+                let y = y.emit(b, value_of, literals);
+                match (ty, op) {
+                    (NumType::I64, ArithOp::Add) => b.ins().iadd(x, y),
+                    (NumType::I64, ArithOp::Sub) => b.ins().isub(x, y),
+                    (NumType::I64, ArithOp::Mul) => b.ins().imul(x, y),
+                    (NumType::I64, ArithOp::Div) => {
+                        unreachable!("bind makes every division a float one")
+                    }
+                    (NumType::F64, ArithOp::Add) => b.ins().fadd(x, y),
+                    (NumType::F64, ArithOp::Sub) => b.ins().fsub(x, y),
+                    (NumType::F64, ArithOp::Mul) => b.ins().fmul(x, y),
+                    (NumType::F64, ArithOp::Div) => b.ins().fdiv(x, y),
+                }
+            }
+            // Rounds to nearest, ties to even, as `as` does in `bind` and the other backends.
+            Expression::ToF64(x) => {
+                let x = x.emit(b, value_of, literals);
+                b.ins().fcvt_from_sint(types::F64, x)
+            }
+        }
+    }
 }
 
 impl Condition {
@@ -62,7 +163,12 @@ impl Condition {
                 Condition::Or(Box::new(a), Box::new(Self::of(b, columns, literals)))
             }
             BoundPred::Not(a) => Condition::Not(Box::new(Self::of(a, columns, literals))),
-            BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
+            BoundPred::Compare { left, op, right } => {
+                let ty = left.ty();
+                let left = Expression::of(left, columns, literals);
+                let right = Expression::of(right, columns, literals);
+                Condition::Computed { op: *op, ty, left, right }
+            }
         }
     }
 
@@ -91,6 +197,10 @@ impl Condition {
                 y.emit_literals_after(b, literals, loaded);
             }
             Condition::Not(x) => x.emit_literals_after(b, literals, loaded),
+            Condition::Computed { left, right, .. } => {
+                left.emit_literals_after(b, literals, loaded);
+                right.emit_literals_after(b, literals, loaded);
+            }
         }
     }
 
@@ -122,6 +232,14 @@ impl Condition {
             Condition::Not(x) => {
                 let x = x.emit(b, value_of, literals);
                 b.ins().bxor_imm_u(x, 1)
+            }
+            Condition::Computed { op, ty, left, right } => {
+                let left = left.emit(b, value_of, literals);
+                let right = right.emit(b, value_of, literals);
+                match ty {
+                    NumType::F64 => b.ins().fcmp(float_condition(*op), left, right),
+                    NumType::I64 => b.ins().icmp(integer_condition(*op), left, right),
+                }
             }
         }
     }
@@ -170,7 +288,7 @@ pub fn passes(table: &Table, filter: Option<&BoundPred>, row: usize) -> bool {
         BoundPred::And(a, b) => passes(table, Some(a), row) && passes(table, Some(b), row),
         BoundPred::Or(a, b) => passes(table, Some(a), row) || passes(table, Some(b), row),
         BoundPred::Not(a) => !passes(table, Some(a), row),
-        BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
+        BoundPred::Compare { .. } => passing_bits(table, Some(pred), row..row + 1) == 1,
     }
 }
 
@@ -199,8 +317,24 @@ pub fn passing_bits(table: &Table, filter: Option<&BoundPred>, rows: Range<usize
             passing_bits(table, Some(a), rows.clone()) | passing_bits(table, Some(b), rows)
         }
         BoundPred::Not(a) => !passing_bits(table, Some(a), rows) & all,
-        BoundPred::Compare { .. } => unreachable!("`supported` refuses arithmetic"),
+        // `Vectorised`'s loops: the sample needs no third way to compute an expression.
+        BoundPred::Compare { left, op, right } => {
+            let batch = Batch { table, rows };
+            let len = batch.rows.len();
+            match left.ty() {
+                NumType::I64 => mask_compared(i64s(&batch, left), *op, i64s(&batch, right), len),
+                NumType::F64 => mask_compared(f64s(&batch, left), *op, f64s(&batch, right), len),
+            }
+        }
     }
+}
+
+fn mask_compared<T: PartialOrd + Copy>(a: Values<T>, op: CmpOp, b: Values<T>, len: usize) -> u64 {
+    let at = |values: &Values<T>, i: usize| match values {
+        Values::Scalar(x) => *x,
+        Values::Vector(v) => v[i],
+    };
+    (0..len).fold(0, |bits, i| bits | u64::from(compare(op, at(&a, i), at(&b, i))) << i)
 }
 
 fn mask<T: Copy>(values: &[T], test: impl Fn(T) -> bool) -> u64 {

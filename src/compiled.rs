@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
-use crate::{Backend, BoundPred, Error, Plan, ResultSet, Table};
+use crate::{Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -245,9 +245,6 @@ fn get_or_compile<K: Eq + Hash, V>(
 
 /// This backend covers every plan with at most 64 different aggregates, counts aside.
 pub fn supported(plan: &Plan) -> Result<Row, Error> {
-    if plan.filter.as_ref().is_some_and(BoundPred::has_arithmetic) {
-        return Err(unsupported("arithmetic in a filter"));
-    }
     Row::of(plan).ok_or_else(|| unsupported("there are over 64 different aggregates"))
 }
 
@@ -297,7 +294,9 @@ fn unsupported(what: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, bind};
+    use crate::{
+        Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Reference, bind,
+    };
 
     /// A hash table sized for the groups expected gives what one grown from the first size
     /// gives, whether the guess is far too low or far too high.
@@ -375,10 +374,37 @@ mod tests {
                 cmp("i", CmpOp::Eq, Literal::I64(3)),
                 cmp("f", CmpOp::Lt, Literal::F64(1.0)),
             ))),
+            // A computed number against a literal, a column, and another computed one.
+            Pred::compare(
+                Expr::arith(ArithOp::Mul, Expr::column("i"), Expr::column("i")),
+                CmpOp::Gt,
+                Expr::Literal(Literal::I64(30)),
+            ),
+            Pred::compare(
+                Expr::arith(ArithOp::Div, Expr::column("i"), Expr::Literal(Literal::I64(2))),
+                CmpOp::Le,
+                Expr::column("f"),
+            ),
+            both(
+                cmp("s", CmpOp::Ne, Literal::Str("a".into())),
+                Pred::compare(
+                    Expr::arith(ArithOp::Sub, Expr::column("i"), Expr::column("f")),
+                    CmpOp::Ne,
+                    Expr::arith(ArithOp::Add, Expr::column("f"), Expr::Literal(Literal::F64(1.0))),
+                ),
+            ),
         ];
         for filter in filters {
-            let query = Query::new().filter(filter).aggregate(Aggregate::Sum("i".into()));
+            let query = Query::new().filter(filter).aggregate(Aggregate::Count);
             let plan = bind(&table, &query).unwrap();
+            // `passes` of an expression is `passing_bits` of one row, so also against the oracle.
+            let all_bits = (0..rows).step_by(64).map(|start| {
+                let bits =
+                    filter::passing_bits(&table, plan.filter.as_ref(), start..rows.min(start + 64));
+                i64::from(bits.count_ones())
+            });
+            let counted = Reference.execute(&table, &plan).unwrap().rows;
+            assert_eq!(counted, [vec![crate::Value::I64(all_bits.sum())]], "{query:?}");
             for range in [0..1, 0..64, 5..21, 136..200, 199..200] {
                 let bits = filter::passing_bits(&table, plan.filter.as_ref(), range.clone());
                 for (i, row) in range.clone().enumerate() {
@@ -438,7 +464,22 @@ mod tests {
             &["wide"],
             &["string", "wide", "many"],
         ];
-        let filters = [None, Some(0), Some(3), Some(50), Some(100)];
+        let below = |limit| Some(Pred::cmp("filter", CmpOp::Lt, Literal::I64(limit)));
+        let (column, number) = (Expr::column, |v| Expr::Literal(Literal::F64(v)));
+        let tripled = Expr::arith(ArithOp::Mul, column("filter"), Expr::Literal(Literal::I64(3)));
+        let integers = Expr::arith(ArithOp::Sub, tripled, column("x"));
+        let halved = Expr::arith(ArithOp::Div, column("y"), number(2.0));
+        let floats = Expr::arith(ArithOp::Add, halved, column("x"));
+        let filters = [
+            None,
+            below(0),
+            below(3),
+            below(50),
+            below(100),
+            Some(Pred::compare(integers, CmpOp::Lt, Expr::Literal(Literal::I64(150)))),
+            // With NaN in `y`.
+            Some(Pred::compare(floats, CmpOp::Gt, number(400.5))),
+        ];
         let aggregates: [&[Aggregate]; 5] = [
             &[],
             &[Aggregate::Sum("x".into())],
@@ -454,11 +495,11 @@ mod tests {
         ];
         let mut codes = Codes::default();
         for key in keys {
-            for filter in filters {
+            for filter in &filters {
                 for aggregates in aggregates {
                     let mut query = Query::new();
-                    if let Some(limit) = filter {
-                        query = query.filter(Pred::cmp("filter", CmpOp::Lt, Literal::I64(limit)));
+                    if let Some(pred) = filter {
+                        query = query.filter(pred.clone());
                     }
                     query = key.iter().fold(query, |query, name| query.group_by(name));
                     query = aggregates.iter().cloned().fold(query, Query::aggregate);

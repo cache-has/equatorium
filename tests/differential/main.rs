@@ -66,6 +66,11 @@ fn vectorised_agrees_with_reference_on_expressions() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_expressions() {
+    assert_agrees(&Compiled, Case::expressions, SEEDS);
+}
+
+#[test]
 fn vectorised_agrees_with_reference() {
     assert_agrees(&Vectorised, Case::from_seed, SEEDS);
 }
@@ -128,16 +133,25 @@ fn vectorised_agrees_with_reference_on_sums_by_mixed_columns() {
 fn an_engine_agrees_with_reference_in_every_mode() {
     let engine = Engine::new().unwrap();
     let mut chosen = BTreeSet::new();
-    let shapes: [Generator; 4] =
-        [Case::any_filter, Case::sum_by_strings, Case::sum_by_mixed, Case::several_aggregates];
+    let shapes: [Generator; 5] = [
+        Case::any_filter,
+        Case::sum_by_strings,
+        Case::sum_by_mixed,
+        Case::several_aggregates,
+        Case::expressions,
+    ];
     for seed in SEEDS {
         for (shape, generate) in shapes.into_iter().enumerate() {
-            // Each shape takes every fourth seed, to keep the test short.
-            if seed % 4 != shape as u64 {
+            // Each shape takes every fifth seed, to keep the test short.
+            if seed % 5 != shape as u64 {
                 continue;
             }
             let Case { table, query } = generate(seed);
-            let plan = bind(&table, &query).unwrap();
+            let plan = match bind(&table, &query) {
+                Ok(plan) => plan,
+                Err(Error::Overflow(_)) => continue,
+                Err(e) => panic!("seed {seed}: {e}"),
+            };
             let expected = Reference.execute(&table, &plan).unwrap();
             // Often enough for `Auto` to learn the number of groups and to find a query of
             // a large table worth compiling. Of the others it would take too many runs.

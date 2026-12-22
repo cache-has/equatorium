@@ -60,8 +60,9 @@ meeting a float is converted to one. `bind` rejects integer arithmetic that coul
 overflow on the table, from the smallest and largest value of each column, so no
 backend checks per row; it can reject a query in which no row would overflow.
 `Vectorised` computes each operator over the whole batch, a vector per operator, and
-compares the result as it would a column. For now `Compiled` returns
-`Error::Unsupported` for filters with arithmetic, and `Auto` interprets them.
+compares the result as it would a column. `Compiled` builds the expression into the
+generated loop, every operator on every row; its code depends on the operators, their
+types and the columns they read, not on the literals.
 
 All backends give the same result for a plan. Rows are sorted by the group-by columns,
 strings in the order of their bytes. A sum of `i64` that overflows on the way is an

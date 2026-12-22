@@ -9,14 +9,14 @@ use super::Batch;
 use crate::{ArithOp, BoundExpr};
 
 /// An expression's value for every row of a batch.
-pub(super) enum Values<'a, T: Clone> {
+pub(crate) enum Values<'a, T: Clone> {
     /// The same for every row: a literal, or arithmetic on literals only.
     Scalar(T),
     /// A column read in place, or computed.
     Vector(Cow<'a, [T]>),
 }
 
-pub(super) fn i64s<'a>(batch: &Batch<'a>, expr: &BoundExpr) -> Values<'a, i64> {
+pub(crate) fn i64s<'a>(batch: &Batch<'a>, expr: &BoundExpr) -> Values<'a, i64> {
     match expr {
         BoundExpr::ColumnI64(col) => Values::Vector(Cow::Borrowed(batch.i64s(*col))),
         BoundExpr::LiteralI64(v) => Values::Scalar(*v),
@@ -34,7 +34,7 @@ pub(super) fn i64s<'a>(batch: &Batch<'a>, expr: &BoundExpr) -> Values<'a, i64> {
     }
 }
 
-pub(super) fn f64s<'a>(batch: &Batch<'a>, expr: &BoundExpr) -> Values<'a, f64> {
+pub(crate) fn f64s<'a>(batch: &Batch<'a>, expr: &BoundExpr) -> Values<'a, f64> {
     match expr {
         BoundExpr::ColumnF64(col) => Values::Vector(Cow::Borrowed(batch.f64s(*col))),
         BoundExpr::LiteralF64(v) => Values::Scalar(*v),

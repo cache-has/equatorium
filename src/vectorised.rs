@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use crate::{Backend, Column, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
+pub(crate) use expr::{Values, f64s, i64s};
 use filter::{Selection, select};
 use groups::Groups;
 
@@ -51,9 +52,9 @@ impl Vectorised {
 
 /// A run of consecutive rows. The accessors return only the batch's part of a
 /// column, so a row position always counts from the start of the batch.
-struct Batch<'a> {
-    table: &'a Table,
-    rows: Range<usize>,
+pub(crate) struct Batch<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) rows: Range<usize>,
 }
 
 impl<'a> Batch<'a> {

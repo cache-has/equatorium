@@ -5,7 +5,7 @@ use crate::{
     Aggregate, ArithOp, CmpOp, Column, DataType, Error, Expr, Literal, Pred, Query, Table,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumType {
     I64,
     F64,
@@ -40,17 +40,6 @@ pub enum BoundPred {
     And(Box<BoundPred>, Box<BoundPred>),
     Or(Box<BoundPred>, Box<BoundPred>),
     Not(Box<BoundPred>),
-}
-
-impl BoundPred {
-    pub(crate) fn has_arithmetic(&self) -> bool {
-        match self {
-            BoundPred::Compare { .. } => true,
-            BoundPred::And(a, b) | BoundPred::Or(a, b) => a.has_arithmetic() || b.has_arithmetic(),
-            BoundPred::Not(a) => a.has_arithmetic(),
-            _ => false,
-        }
-    }
 }
 
 /// A number computed per row. Both operands of `Arith` have its type: `bind` writes

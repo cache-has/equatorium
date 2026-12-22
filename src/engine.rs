@@ -103,8 +103,7 @@ impl Engine {
 
     fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
         // An aggregate takes at most one state, so up to 64 of them are always supported.
-        let arithmetic = plan.filter.as_ref().is_some_and(BoundPred::has_arithmetic);
-        if (plan.aggs.len() > 64 || arithmetic) && supported(plan).is_err() {
+        if plan.aggs.len() > 64 && supported(plan).is_err() {
             return interpret(table, plan);
         }
         let mut history = self.history.borrow_mut();
