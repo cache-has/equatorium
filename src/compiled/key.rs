@@ -1,12 +1,19 @@
 //! What the generated loops group by: one or more numbers per row, the words of its key.
 
 use std::mem::offset_of;
+use std::ops::Range;
 
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
 use super::MAX_ARRAY_ENTRIES;
 use crate::{Column, DictColumn, Table};
+
+/// A bit for each of at most 64 pairs of neighbours, set if they differ.
+fn neighbours_differ<T: PartialEq>(values: &[T]) -> u64 {
+    let pairs = values.windows(2).enumerate();
+    pairs.fold(0, |differ, (i, pair)| differ | u64::from(pair[0] != pair[1]) << i)
+}
 
 pub struct Key<'t> {
     words: Vec<Word<'t>>,
@@ -128,6 +135,35 @@ impl<'t> Key<'t> {
     /// The same words that the code from `emit` computes.
     pub fn at(&self, row: usize) -> impl Iterator<Item = i64> {
         (0..self.width()).map(move |word| self.word_at(word, row))
+    }
+
+    /// How many rows of `rows`, but the first, have another key than the row before. A
+    /// column at a time over 64 neighbours, which the processor compares several at once.
+    pub fn changes(&self, rows: Range<usize>) -> usize {
+        let mut changes = 0;
+        let mut start = rows.start;
+        while start + 1 < rows.end {
+            let end = rows.end.min(start + 65);
+            let mut differ = 0;
+            for word in &self.words {
+                match word {
+                    Word::Integer(_, values) => differ |= neighbours_differ(&values[start..end]),
+                    Word::Digits(digits) => {
+                        for digit in digits {
+                            differ |= match digit.column {
+                                DigitColumn::Code(d) => neighbours_differ(&d.codes()[start..end]),
+                                DigitColumn::Integer(values, _) => {
+                                    neighbours_differ(&values[start..end])
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+            changes += differ.count_ones() as usize;
+            start = end - 1;
+        }
+        changes
     }
 
     /// Whether two rows have different keys, as comparing their `at` would say, without

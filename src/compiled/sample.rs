@@ -78,13 +78,9 @@ fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
 /// depends on how predictable the changes are.
 pub fn mostly_stays_in_group(key: &Key) -> bool {
     let (mut pairs, mut changes) = (0, 0);
-    for mut stretch in stretches(key.rows()) {
-        let Some(mut current) = stretch.next() else { continue };
-        pairs += stretch.len();
-        for row in stretch {
-            changes += usize::from(key.differs(row, current));
-            current = row;
-        }
+    for stretch in stretches(key.rows()) {
+        pairs += stretch.len().saturating_sub(1);
+        changes += key.changes(stretch);
     }
     changes * 5 <= pairs
 }
@@ -127,7 +123,7 @@ pub fn groups(key: &Key) -> f64 {
     for stretch in stretches(key.rows()) {
         let differs = |row: &usize| *row == stretch.start || key.differs(*row, *row - 1);
         pairs += stretch.len().saturating_sub(1);
-        changes += stretch.clone().skip(1).filter(differs).count();
+        changes += key.changes(stretch.clone());
         scattered.extend(stretch.clone().take(8).filter(differs).map(|row| hash(key.at(row))));
     }
     let in_order = (changes + 1) as f64 / pairs.max(1) as f64 * key.rows() as f64;

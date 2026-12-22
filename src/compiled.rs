@@ -250,6 +250,27 @@ mod tests {
     use super::*;
     use crate::{Aggregate, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, bind};
 
+    /// The samples count changes of key a column at a time, 64 neighbours a step. A wrong
+    /// count only changes which loop runs, which no result shows.
+    #[test]
+    fn key_changes_are_counted_as_rows_differ() {
+        let rows = 300;
+        let strings = (0..rows).map(|row| ["a", "b", "c"][row / 7 % 3]);
+        let table = Table::new(vec![
+            ("s", Column::Dict(DictColumn::from_strs(strings).unwrap())),
+            ("i", Column::I64((0..rows as i64).map(|row| row / 5 % 4).collect())),
+            ("wide", Column::I64((0..rows as i64).map(|row| (row / 3 % 2) << 40).collect())),
+        ])
+        .unwrap();
+        for columns in [&[0][..], &[1], &[0, 1], &[2], &[0, 2]] {
+            let key = Key::new(&table, columns);
+            for range in [0..rows, 0..65, 0..66, 64..200, 5..6, 7..7, 1..129] {
+                let one_by_one = (range.start + 1..range.end).filter(|&r| key.differs(r, r - 1));
+                assert_eq!(key.changes(range.clone()), one_by_one.count(), "{columns:?} {range:?}");
+            }
+        }
+    }
+
     /// Which loop runs depends on a sample, so the tests of the public interface cannot
     /// tell whether they reach all of them. A query of each kind, through every loop.
     #[test]
