@@ -211,8 +211,8 @@ pub fn supported(plan: &Plan) -> Result<Row, Error> {
 ///
 /// Per row it nearly always does. What can cost more is what it starts with: filling an
 /// array, or adding each group to the hash table, which rows that pass must earn back.
-/// The numbers were fitted to timings like those of `benches/auto.rs`. Under 20,000 rows
-/// an array pays only if many rows pass; sampling to find out cost more than it saved, so
+/// The numbers were fitted to timings like those of `benches/auto.rs`. On a small table
+/// the loop pays only if many rows pass; sampling to find out cost more than it saved, so
 /// that is judged from an earlier run or not at all.
 pub fn beats_interpreting(
     table: &Table,
@@ -225,7 +225,8 @@ pub fn beats_interpreting(
         return false;
     }
     if plan.keys.is_empty() {
-        return rows >= 5_000;
+        // Interpreting costs less the fewer rows pass, the loop the same for every row.
+        return rows >= 10_000 || passing.is_some_and(|share| share >= 0.45);
     }
     let key = Key::new(table, &plan.keys);
     if indexes_array(&key) {

@@ -55,7 +55,8 @@ backend that ran. The engine keeps generated code, which depends on the shape of
 filter, the aggregates, the kinds of the group-by columns and the loop, but not on the
 table, the literals or the strings. It drops them when there are 256 of a kind. An
 engine is for one thread. `Auto` interprets until the runs of a query have scanned 100,000 rows.
-Then it compiles if the table has at least 5,000 rows, 20,000 with a group-by, and if
+Then it compiles if the table has at least 10,000 rows, or 45% of its rows passed in the
+last run, without a group-by; with one, if it has at least 20,000 rows, and if
 enough rows pass for the groups that a hash table must hold: 16 for each and 10,000
 more. The number of groups is that of the last run, or before one an estimate from a
 sample. With groups in an array it also compiles a smaller table if 6,000 of its rows
