@@ -4,40 +4,44 @@
 use std::process::Command;
 
 use equatorium::{
-    Aggregate, CmpOp, Column, DictColumn, Engine, Error, Literal, Mode, Plan, Pred, Query, Table,
-    Value, bind,
+    Aggregate, Asterism, CmpOp, Column, DictColumn, Engine, Error, Literal, Mode, Plan, Pred,
+    Query, Table, Value, bind,
 };
 
 /// `sum(x)` where `x < pass`, with `x` evenly spread over 0..100, grouped by `key`.
-fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Table, Plan) {
-    let table = Table::new(vec![
-        ("x", Column::I64((0..rows).map(|row| row * 37 % 100).collect())),
-        ("few", Column::I64((0..rows).map(|row| row % 7).collect())),
-        // As many values, over too wide a range for an array.
-        ("few, spread", Column::I64((0..rows).map(|row| row % 7 * 1_000_003).collect())),
-        ("many", Column::I64((0..rows).map(|row| row / 8).collect())),
-        ("ordered", Column::I64((0..rows).map(|row| row / 200).collect())),
-        (
-            "long tail",
-            Column::I64((0..rows).map(|row| if row % 4 == 3 { row } else { row % 10 }).collect()),
-        ),
-        // The key with rank n is as frequent as 1 / n, for a million ranks.
-        (
-            "1/rank",
-            Column::I64(
-                (0..rows)
-                    .map(|row| 1e6_f64.powf((row as f64 * 0.618_033_988_75).fract()) as i64)
-                    .collect(),
+fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Asterism, Plan) {
+    let table = Asterism::from(
+        Table::new(vec![
+            ("x", Column::I64((0..rows).map(|row| row * 37 % 100).collect())),
+            ("few", Column::I64((0..rows).map(|row| row % 7).collect())),
+            // As many values, over too wide a range for an array.
+            ("few, spread", Column::I64((0..rows).map(|row| row % 7 * 1_000_003).collect())),
+            ("many", Column::I64((0..rows).map(|row| row / 8).collect())),
+            ("ordered", Column::I64((0..rows).map(|row| row / 200).collect())),
+            (
+                "long tail",
+                Column::I64(
+                    (0..rows).map(|row| if row % 4 == 3 { row } else { row % 10 }).collect(),
+                ),
             ),
-        ),
-        (
-            "string",
-            Column::Dict(
-                DictColumn::from_strs((0..rows).map(|row| (row % 7).to_string())).unwrap(),
+            // The key with rank n is as frequent as 1 / n, for a million ranks.
+            (
+                "1/rank",
+                Column::I64(
+                    (0..rows)
+                        .map(|row| 1e6_f64.powf((row as f64 * 0.618_033_988_75).fract()) as i64)
+                        .collect(),
+                ),
             ),
-        ),
-    ])
-    .unwrap();
+            (
+                "string",
+                Column::Dict(
+                    DictColumn::from_strs((0..rows).map(|row| (row % 7).to_string())).unwrap(),
+                ),
+            ),
+        ])
+        .unwrap(),
+    );
     let mut query = Query::new()
         .filter(Pred::cmp("x", CmpOp::Lt, Literal::I64(pass)))
         .aggregate(Aggregate::Sum("x".into()));
@@ -49,7 +53,7 @@ fn sum(rows: i64, pass: i64, key: Option<&str>) -> (Table, Plan) {
 }
 
 /// The backends that a new engine chooses for `runs` runs of the same query.
-fn chosen(runs: usize, (table, plan): (Table, Plan)) -> Vec<&'static str> {
+fn chosen(runs: usize, (table, plan): (Asterism, Plan)) -> Vec<&'static str> {
     let engine = Engine::new().unwrap();
     let run = |_| engine.execute(&table, &plan, Mode::Auto).unwrap().backend;
     (0..runs).map(run).collect()
@@ -89,7 +93,7 @@ fn auto_compiles_a_small_table_if_most_rows_passed_before() {
     assert_eq!(chosen(101, sum(1_000, 90, None)), expected);
     // Compiled runs count the rows that pass too, so a change of literal is seen.
     let engine = Engine::new().unwrap();
-    let run = |(table, plan): (Table, Plan)| engine.execute(&table, &plan, Mode::Auto).unwrap();
+    let run = |(table, plan): (Asterism, Plan)| engine.execute(&table, &plan, Mode::Auto).unwrap();
     let mut passing = [90; 15];
     passing[13..].fill(1);
     let backends = passing.map(|pass| run(sum(8_000, pass, Some("few"))).backend);
@@ -119,7 +123,7 @@ fn only_auto_runs_a_plan_that_cannot_be_compiled() {
     let query = columns
         .iter()
         .fold(Query::new(), |query, (name, _)| query.aggregate(Aggregate::Sum(name.clone())));
-    let table = Table::new(columns).unwrap();
+    let table = Asterism::from(Table::new(columns).unwrap());
     let plan = bind(&table, &query).unwrap();
     let engine = Engine::new().unwrap();
     assert_eq!(engine.execute(&table, &plan, Mode::Auto).unwrap().backend, "vectorised");
@@ -139,7 +143,7 @@ fn auto_interprets_a_plan_of_too_many_states_for_its_nulls() {
     let query = columns
         .iter()
         .fold(Query::new(), |query, (name, ..)| query.aggregate(Aggregate::Sum(name.clone())));
-    let table = Table::with_nulls(columns).unwrap();
+    let table = Asterism::from(Table::with_nulls(columns).unwrap());
     let plan = bind(&table, &query).unwrap();
     let engine = Engine::new().unwrap();
     assert_eq!(engine.execute(&table, &plan, Mode::Auto).unwrap().backend, "vectorised");
@@ -156,12 +160,14 @@ fn code_runs_again_with_other_dictionaries_and_literals() {
         // Each group is one row, and all but the first `size` rows fail.
         let strings =
             || DictColumn::from_strs((0..size * 2).map(|i| format!("{:03}", i % size))).unwrap();
-        let table = Table::new(vec![
-            ("a", Column::Dict(strings())),
-            ("b", Column::Dict(strings())),
-            ("x", Column::I64((0..size * 2).collect())),
-        ])
-        .unwrap();
+        let table = Asterism::from(
+            Table::new(vec![
+                ("a", Column::Dict(strings())),
+                ("b", Column::Dict(strings())),
+                ("x", Column::I64((0..size * 2).collect())),
+            ])
+            .unwrap(),
+        );
         let query = Query::new()
             .filter(Pred::cmp("x", CmpOp::Lt, Literal::I64(size)))
             .group_by("a")
@@ -183,7 +189,7 @@ fn code_runs_again_with_other_dictionaries_and_literals() {
 fn an_overflow_leaves_the_code_usable() {
     let engine = Engine::new().unwrap();
     let sum = |x: Vec<i64>| {
-        let table = Table::new(vec![("x", Column::I64(x))]).unwrap();
+        let table = Asterism::from(Table::new(vec![("x", Column::I64(x))]).unwrap());
         let query = Query::new()
             .filter(Pred::cmp("x", CmpOp::Gt, Literal::I64(0)))
             .aggregate(Aggregate::Sum("x".into()));
@@ -233,7 +239,7 @@ fn a_full_history_keeps_its_queries() {
     let names = ["a", "b", "c", "d"];
     let rows = 60_000;
     let columns = names.map(|name| (name, Column::I64((0..rows).map(|row| row % 9).collect())));
-    let table = Table::new(columns.to_vec()).unwrap();
+    let table = Asterism::from(Table::new(columns.to_vec()).unwrap());
     // 1,024 queries, each with other aggregates: three of a sum, minimum or maximum of
     // each column, or a count.
     let choices: Vec<Aggregate> = names
@@ -270,7 +276,7 @@ fn another_loop_for_the_same_query_is_not_a_dropped_code() {
             ("key", Column::I64((0..ROWS).map(key).collect())),
             ("x", Column::I64((0..ROWS).map(|row| row % 100).collect())),
         ];
-        Table::new(columns).unwrap()
+        Asterism::from(Table::new(columns).unwrap())
     };
     let (runs, scattered) = (table(|row| row * 16 / ROWS), table(|row| row % 16));
     let query = Query::new()

@@ -122,6 +122,27 @@ impl Table {
         self.rows
     }
 
+    /// How many columns.
+    pub fn width(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// The same table with one row more, null in every column.
+    pub(crate) fn with_null_row(&self) -> Table {
+        let columns = (0..self.width()).map(|c| {
+            let column = match &self.columns[c] {
+                Column::I64(v) => Column::I64(v.iter().copied().chain([0]).collect()),
+                Column::F64(v) => Column::F64(v.iter().copied().chain([0.0]).collect()),
+                Column::Dict(d) => {
+                    Column::Dict(d.sharing(d.codes().iter().copied().chain([0]).collect()))
+                }
+            };
+            let valid = (0..=self.rows).map(|row| row < self.rows && self.is_valid(c, row));
+            (self.names[c].clone(), column, Some(valid.collect()))
+        });
+        Table::with_nulls(columns.collect()).expect("the same columns, each one row longer")
+    }
+
     pub fn column(&self, index: usize) -> &Column {
         &self.columns[index]
     }

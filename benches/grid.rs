@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Literal, Pred, Query, Table,
+    Aggregate, Asterism, Backend, CmpOp, Column, Compiled, DictColumn, Literal, Pred, Query, Table,
     Vectorised, bind,
 };
 
@@ -126,7 +126,7 @@ fn measure(cell: &Cell, state: &mut u64) {
     );
 }
 
-fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
+fn generate(cell: &Cell, state: &mut u64) -> (Asterism, Query) {
     let Cell { shape, rows, pass_percent, order } = *cell;
     let mut percent = || Column::I64((0..rows).map(|_| (next(state) % 100) as i64).collect());
     let mut columns = vec![("filter".to_owned(), percent()), ("units".to_owned(), percent())];
@@ -167,5 +167,8 @@ fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
         query = query.group_by(&name);
         columns.push((name, column));
     }
-    (Table::new(columns).expect("columns have one length and distinct names"), query)
+    (
+        Asterism::from(Table::new(columns).expect("columns have one length and distinct names")),
+        query,
+    )
 }

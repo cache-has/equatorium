@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, ArithOp, CmpOp, Column, Engine, Expr, Literal, Mode, Pred, Query, Table, bind,
+    Aggregate, ArithOp, Asterism, CmpOp, Column, Engine, Expr, Literal, Mode, Pred, Query, Table,
+    bind,
 };
 
 const NODES: [usize; 6] = [0, 1, 2, 4, 8, 16];
@@ -89,7 +90,7 @@ fn time(
     elapsed
 }
 
-fn generate(float: bool, nodes: usize, rows: usize, state: &mut u64) -> (Table, Query) {
+fn generate(float: bool, nodes: usize, rows: usize, state: &mut u64) -> (Asterism, Query) {
     let names = ["c0", "c1", "c2", "c3"];
     let ops: &[ArithOp] = if float {
         &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div]
@@ -140,8 +141,10 @@ fn generate(float: bool, nodes: usize, rows: usize, state: &mut u64) -> (Table, 
             columns.into_iter().map(|c| Column::I64(c.into_iter().map(|v| v as i64).collect()));
         (Literal::I64(median as i64), columns.collect())
     };
-    let table = Table::new(names.into_iter().zip(table_columns).collect())
-        .expect("columns have one length and distinct names");
+    let table = Asterism::from(
+        Table::new(names.into_iter().zip(table_columns).collect())
+            .expect("columns have one length and distinct names"),
+    );
     let query = Query::new()
         .filter(Pred::compare(chain, CmpOp::Gt, Expr::Literal(literal)))
         .aggregate(Aggregate::Sum(names[0].to_owned()));

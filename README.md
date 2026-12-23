@@ -8,8 +8,8 @@ let query = Query::new()
     .filter(Pred::cmp("year", CmpOp::Eq, Literal::I64(2025)))
     .group_by("region")
     .aggregate(Aggregate::Sum("units".into()));
-let plan = bind(&table, &query)?;
-let result = Vectorised.execute(&table, &plan)?;
+let plan = bind(&asterism, &query)?;
+let result = Vectorised.execute(&asterism, &plan)?;
 ```
 
 There are three backends. `Reference` runs a row at a time and is the correctness
@@ -87,6 +87,17 @@ A null row holds 0, which changes no sum; minima and maxima skip it. A null key 
 a number no value of its column takes, the one after the largest where there is room, and
 sorts after every value. In generated code a column with nulls reads a bit per row, and
 whether a column has nulls is part of the code's shape.
+
+A query runs over an `Asterism`: a fact table and the dimension tables its foreign keys
+refer to, one level deep (`Asterism::new`; a `Table` alone converts with
+`Asterism::from`). A dimension's attribute is named `dimension.attribute`, and is
+filtered, grouped and aggregated as a fact column is. A dimension's keys, integers or
+strings, must be unique and not null; strings are matched by their text, so the two
+dictionaries need not agree. A fact row whose foreign key is null, or names a member the
+dimension lacks, keeps its measures, and that dimension's attributes are null for it, so a
+total is the same whatever dimension it is grouped by. Only `Reference` reads dimensions
+so far: `Vectorised`, `Compiled` and `Engine` return `Error::Unsupported` for a plan that
+does.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

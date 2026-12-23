@@ -15,7 +15,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::{next, summary};
-use equatorium::{Aggregate, CmpOp, Column, Engine, Literal, Mode, Pred, Query, Table, bind};
+use equatorium::{
+    Aggregate, Asterism, CmpOp, Column, Engine, Literal, Mode, Pred, Query, Table, bind,
+};
 
 const ROWS: usize = 1 << 20;
 /// Of every 64 rows, how many are null.
@@ -35,12 +37,14 @@ fn main() {
             let k = if shape == "hash" { k.iter().map(|&k| k * 1_000_003).collect() } else { k };
             let mut valid =
                 || (nulls > 0).then(|| (0..ROWS).map(|_| next(&mut state) % 64 >= nulls).collect());
-            let table = Table::with_nulls(vec![
-                ("f", Column::I64(f), valid()),
-                ("k", Column::I64(k), valid()),
-                ("v", Column::I64(v), valid()),
-            ])
-            .expect("columns have one length and distinct names");
+            let table = Asterism::from(
+                Table::with_nulls(vec![
+                    ("f", Column::I64(f), valid()),
+                    ("k", Column::I64(k), valid()),
+                    ("v", Column::I64(v), valid()),
+                ])
+                .expect("columns have one length and distinct names"),
+            );
             let mut query = Query::new()
                 .filter(Pred::cmp("f", CmpOp::Lt, Literal::I64(50)))
                 .aggregate(Aggregate::Sum("v".into()));

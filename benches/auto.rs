@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, CmpOp, Column, DictColumn, Engine, Literal, Mode, Pred, Query, Table, bind,
+    Aggregate, Asterism, CmpOp, Column, DictColumn, Engine, Literal, Mode, Pred, Query, Table, bind,
 };
 
 const MODES: [Mode; 3] = [Mode::Interpret, Mode::Compile, Mode::Auto];
@@ -93,7 +93,7 @@ fn measure(cell: &Cell, state: &mut u64) {
     );
 }
 
-fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
+fn generate(cell: &Cell, state: &mut u64) -> (Asterism, Query) {
     let rows = cell.rows;
     let mut random = |n: u64| (0..rows).map(|_| (next(state) % n) as i64).collect::<Vec<_>>();
     let mut columns = vec![("filter".to_owned(), Column::I64(random(100)))];
@@ -124,5 +124,8 @@ fn generate(cell: &Cell, state: &mut u64) -> (Table, Query) {
         query = query.group_by(&name);
         columns.push((name, column));
     }
-    (Table::new(columns).expect("columns have one length and distinct names"), query)
+    (
+        Asterism::from(Table::new(columns).expect("columns have one length and distinct names")),
+        query,
+    )
 }

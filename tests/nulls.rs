@@ -2,29 +2,31 @@
 //! are checked against it by the differential harness, and here where a case is rare.
 
 use equatorium::{
-    Aggregate, ArithOp, Backend, CmpOp, Column, Compiled, DictColumn, Error, Expr, Literal, Pred,
-    Query, Reference, ResultSet, Table, Value, Vectorised, bind,
+    Aggregate, ArithOp, Asterism, Backend, CmpOp, Column, Compiled, DictColumn, Error, Expr,
+    Literal, Pred, Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
 /// Rows 0 to 5. `a` is null in rows 1 and 4, `b` in row 2.
-fn table() -> Table {
-    Table::with_nulls(vec![
-        (
-            "a",
-            Column::I64(vec![1, 2, 3, 4, 5, 6]),
-            Some(vec![true, false, true, true, false, true]),
-        ),
-        (
-            "b",
-            Column::I64(vec![10, 20, 30, 40, 50, 60]),
-            Some(vec![true, true, false, true, true, true]),
-        ),
-        ("f", Column::F64(vec![f64::NAN, 1.0, 2.0, 3.0, 4.0, 5.0]), None),
-    ])
-    .unwrap()
+fn table() -> Asterism {
+    Asterism::from(
+        Table::with_nulls(vec![
+            (
+                "a",
+                Column::I64(vec![1, 2, 3, 4, 5, 6]),
+                Some(vec![true, false, true, true, false, true]),
+            ),
+            (
+                "b",
+                Column::I64(vec![10, 20, 30, 40, 50, 60]),
+                Some(vec![true, true, false, true, true, true]),
+            ),
+            ("f", Column::F64(vec![f64::NAN, 1.0, 2.0, 3.0, 4.0, 5.0]), None),
+        ])
+        .unwrap(),
+    )
 }
 
-fn run(table: &Table, query: Query) -> Result<ResultSet, Error> {
+fn run(table: &Asterism, query: Query) -> Result<ResultSet, Error> {
     Reference.execute(table, &bind(table, &query)?)
 }
 
@@ -89,12 +91,14 @@ fn aggregates_skip_nulls_and_count_counts_rows() {
 
 #[test]
 fn a_group_without_values_has_null_aggregates() {
-    let table = Table::with_nulls(vec![
-        ("k", Column::I64(vec![1, 1, 2]), None),
-        ("v", Column::I64(vec![5, 7, 9]), Some(vec![false, false, true])),
-        ("x", Column::F64(vec![0.5, 1.5, 2.5]), Some(vec![false, false, true])),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            ("k", Column::I64(vec![1, 1, 2]), None),
+            ("v", Column::I64(vec![5, 7, 9]), Some(vec![false, false, true])),
+            ("x", Column::F64(vec![0.5, 1.5, 2.5]), Some(vec![false, false, true])),
+        ])
+        .unwrap(),
+    );
     let query = Query::new()
         .group_by("k")
         .aggregate(Aggregate::Count)
@@ -115,11 +119,17 @@ fn a_group_without_values_has_null_aggregates() {
 #[test]
 fn null_keys_form_one_group_after_every_value() {
     let regions = DictColumn::from_strs(["west", "east", "", "west", "east"]).unwrap();
-    let table = Table::with_nulls(vec![
-        ("region", Column::Dict(regions), Some(vec![true, false, true, false, true])),
-        ("year", Column::I64(vec![-5, 3, 3, -5, 9]), Some(vec![false, true, true, false, true])),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            ("region", Column::Dict(regions), Some(vec![true, false, true, false, true])),
+            (
+                "year",
+                Column::I64(vec![-5, 3, 3, -5, 9]),
+                Some(vec![false, true, true, false, true]),
+            ),
+        ])
+        .unwrap(),
+    );
     let by = |key: &str| run(&table, Query::new().group_by(key).aggregate(Aggregate::Count));
     let s = |text: &str| Value::Str(text.into());
     // A null is not the empty string, and code 0 in a null row is not the first string.
@@ -133,11 +143,13 @@ fn null_keys_form_one_group_after_every_value() {
 
 #[test]
 fn nan_is_a_value_and_null_is_not() {
-    let table = Table::with_nulls(vec![
-        ("k", Column::I64(vec![1, 1, 2]), None),
-        ("f", Column::F64(vec![f64::NAN, 0.0, 0.0]), Some(vec![true, false, false])),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            ("k", Column::I64(vec![1, 1, 2]), None),
+            ("f", Column::F64(vec![f64::NAN, 0.0, 0.0]), Some(vec![true, false, false])),
+        ])
+        .unwrap(),
+    );
     let query = Query::new().group_by("k").aggregate(Aggregate::Min("f".into()));
     // Minima ignore NaN and are infinite for a group of nothing else; a group of no
     // values at all has a null minimum.
@@ -151,16 +163,18 @@ fn nan_is_a_value_and_null_is_not() {
 
 #[test]
 fn a_null_row_holds_zero_and_is_outside_the_range() {
-    let table = Table::with_nulls(vec![
-        ("big", Column::I64(vec![i64::MAX, 3, 4]), Some(vec![false, true, true])),
-        ("all", Column::I64(vec![1, 2, 3]), Some(vec![true; 3])),
-        ("none", Column::I64(vec![1, 2, 3]), Some(vec![false; 3])),
-    ])
-    .unwrap();
-    assert_eq!(table.range(0), Some(3..=4));
-    assert!(!table.has_nulls(1) && table.has_nulls(2));
-    assert_eq!(table.range(2), None);
-    assert_eq!(table.column(0), &Column::I64(vec![0, 3, 4]));
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            ("big", Column::I64(vec![i64::MAX, 3, 4]), Some(vec![false, true, true])),
+            ("all", Column::I64(vec![1, 2, 3]), Some(vec![true; 3])),
+            ("none", Column::I64(vec![1, 2, 3]), Some(vec![false; 3])),
+        ])
+        .unwrap(),
+    );
+    assert_eq!(table.fact().range(0), Some(3..=4));
+    assert!(!table.fact().has_nulls(1) && table.fact().has_nulls(2));
+    assert_eq!(table.fact().range(2), None);
+    assert_eq!(table.fact().column(0), &Column::I64(vec![0, 3, 4]));
     // i64::MAX in the null row would make this overflow; on the values it cannot.
     let times = Expr::arith(ArithOp::Mul, Expr::column("big"), Expr::Literal(Literal::I64(1000)));
     let filter = Pred::compare(times, CmpOp::Gt, Expr::Literal(Literal::I64(0)));
@@ -183,7 +197,7 @@ fn results_with_nulls_compare_by_their_cells() {
 }
 
 /// `Vectorised`'s result, which must be `Reference`'s.
-fn agreed(table: &Table, query: &Query) -> Vec<Vec<Value>> {
+fn agreed(table: &Asterism, query: &Query) -> Vec<Vec<Value>> {
     let plan = bind(table, query).unwrap();
     let expected = Reference.execute(table, &plan).unwrap();
     let found = Vectorised.execute(table, &plan).unwrap();
@@ -201,7 +215,7 @@ fn count_by(key: &str) -> Query {
 fn a_null_key_beside_the_largest_integer() {
     let ends = |values: Vec<i64>| {
         let valid = Some(vec![true, false, true, false, true]);
-        Table::with_nulls(vec![("k", Column::I64(values), valid)]).unwrap()
+        Asterism::from(Table::with_nulls(vec![("k", Column::I64(values), valid)]).unwrap())
     };
     let (null, one, two) = (Value::Null, Value::I64(1), Value::I64(2));
     // Before the smallest, which is free.
@@ -222,22 +236,24 @@ fn a_null_key_beside_the_largest_integer() {
 fn null_keys_in_an_array_and_in_a_hash_table() {
     let rows = 3000;
     let valid = |every: usize| Some((0..rows).map(|row| row % every != 0).collect());
-    let table = Table::with_nulls(vec![
-        // Few values: an array, the null its last digit.
-        ("narrow", Column::I64((0..rows as i64).map(|row| row % 7 - 3).collect()), valid(5)),
-        // Too many for an array.
-        ("wide", Column::I64((0..rows as i64).map(|row| row * 1_000_003).collect()), valid(3)),
-        (
-            "name",
-            Column::Dict(
-                DictColumn::from_strs((0..rows).map(|row| format!("{}", row % 11))).unwrap(),
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            // Few values: an array, the null its last digit.
+            ("narrow", Column::I64((0..rows as i64).map(|row| row % 7 - 3).collect()), valid(5)),
+            // Too many for an array.
+            ("wide", Column::I64((0..rows as i64).map(|row| row * 1_000_003).collect()), valid(3)),
+            (
+                "name",
+                Column::Dict(
+                    DictColumn::from_strs((0..rows).map(|row| format!("{}", row % 11))).unwrap(),
+                ),
+                valid(7),
             ),
-            valid(7),
-        ),
-        ("none", Column::I64(vec![7; rows]), Some(vec![false; rows])),
-        ("v", Column::I64((0..rows as i64).collect()), valid(2)),
-    ])
-    .unwrap();
+            ("none", Column::I64(vec![7; rows]), Some(vec![false; rows])),
+            ("v", Column::I64((0..rows as i64).collect()), valid(2)),
+        ])
+        .unwrap(),
+    );
     for keys in
         [&["narrow"][..], &["wide"], &["name"], &["none"], &["narrow", "name"], &["none", "wide"]]
     {
@@ -254,9 +270,11 @@ fn null_keys_in_an_array_and_in_a_hash_table() {
 
 #[test]
 fn a_global_aggregate_over_no_rows_is_one_row() {
-    let empty = Table::new(vec![("v", Column::I64(vec![])), ("f", Column::F64(vec![]))]).unwrap();
+    let empty = Asterism::from(
+        Table::new(vec![("v", Column::I64(vec![])), ("f", Column::F64(vec![]))]).unwrap(),
+    );
     let full = Table::new(vec![("v", Column::I64(vec![1, 2])), ("f", Column::F64(vec![0.5; 2]))]);
-    let full = full.unwrap();
+    let full = Asterism::from(full.unwrap());
     let none_pass = Pred::cmp("v", CmpOp::Gt, Literal::I64(5));
     let aggregates = [
         Aggregate::Count,

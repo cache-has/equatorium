@@ -3,7 +3,7 @@
 //! than a `usize` can count. Also result rows in order for keys of any range.
 
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
+    Aggregate, Asterism, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
     Reference, Table, Value, Vectorised, bind,
 };
 
@@ -12,7 +12,7 @@ fn integer_sum_overflow_across_batches_is_an_error() {
     let mut x = vec![0; 5000];
     x[0] = i64::MAX;
     x[4999] = 1;
-    let table = Table::new(vec![("x", Column::I64(x))]).unwrap();
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(x))]).unwrap());
     let sum = Query::new().aggregate(Aggregate::Sum("x".into()));
 
     let plan = bind(&table, &sum).unwrap();
@@ -29,12 +29,14 @@ fn groups_keep_their_rows_as_the_hash_table_grows() {
     // Every key comes round twice, the second time after the table has grown.
     // `high` has no low bits set, and `low` alone does not identify a group.
     let ids = || (0..2 * GROUPS).map(|row| row % GROUPS);
-    let table = Table::new(vec![
-        ("high", Column::I64(ids().map(|id| (id / 2) << 20).collect())),
-        ("low", Column::I64(ids().map(|id| id % 2).collect())),
-        ("row", Column::I64((0..2 * GROUPS).collect())),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::new(vec![
+            ("high", Column::I64(ids().map(|id| (id / 2) << 20).collect())),
+            ("low", Column::I64(ids().map(|id| id % 2).collect())),
+            ("row", Column::I64((0..2 * GROUPS).collect())),
+        ])
+        .unwrap(),
+    );
     let query = Query::new()
         .group_by("high")
         .group_by("low")
@@ -52,8 +54,9 @@ fn groups_keep_their_rows_as_the_hash_table_grows() {
 fn a_key_domain_too_large_to_count_still_groups() {
     // Six keys of 2^11 values: 2^66 possible keys, which wraps to 0 in 64 bits.
     let names: Vec<String> = (0..2048).map(|id| format!("{id:04}")).collect();
-    let table =
-        Table::new(vec![("s", Column::Dict(DictColumn::from_strs(&names).unwrap()))]).unwrap();
+    let table = Asterism::from(
+        Table::new(vec![("s", Column::Dict(DictColumn::from_strs(&names).unwrap()))]).unwrap(),
+    );
     let query = (0..6).fold(Query::new(), |q, _| q.group_by("s")).aggregate(Aggregate::Count);
     let plan = bind(&table, &query).unwrap();
 
@@ -95,7 +98,7 @@ fn rows_are_in_order_whatever_the_range_of_the_keys() {
             (0..125).map(|row| columns[column][row * 48 % 125 / place % 5]).collect()
         };
         let table = Table::new((0..3).map(|i| (format!("k{i}"), Column::I64(key(i)))).collect());
-        let table = table.unwrap();
+        let table = Asterism::from(table.unwrap());
         let query = Query::new().group_by("k0").group_by("k1").group_by("k2");
         let plan = bind(&table, &query.aggregate(Aggregate::Count)).unwrap();
         let expected = Reference.execute(&table, &plan).unwrap();

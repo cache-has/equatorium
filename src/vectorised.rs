@@ -10,7 +10,7 @@ mod groups;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::{Backend, Column, Error, Plan, ResultSet, Table};
+use crate::{Asterism, Backend, Column, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
 pub(crate) use expr::{Values, f64s, i64s};
 use filter::{Selection, select};
@@ -27,8 +27,8 @@ impl Backend for Vectorised {
         "vectorised"
     }
 
-    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        Ok(self.run(table, plan)?.0)
+    fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
+        Ok(self.run(asterism.fact_only(plan)?, plan)?.0)
     }
 }
 

@@ -19,7 +19,8 @@ use std::time::Instant;
 
 use common::next;
 use equatorium::{
-    Aggregate, ArithOp, CmpOp, Column, Engine, Expr, Literal, Mode, Plan, Pred, Query, Table, bind,
+    Aggregate, ArithOp, Asterism, CmpOp, Column, Engine, Expr, Literal, Mode, Plan, Pred, Query,
+    Table, bind,
 };
 
 const SHAPES: [usize; 7] = [64, 128, 256, 257, 320, 512, 1024];
@@ -35,9 +36,10 @@ fn main() {
         let columns: Vec<Vec<i64>> = (0..NAMES.len())
             .map(|_| (0..rows).map(|_| (next(&mut state) % 1000) as i64).collect())
             .collect();
-        let table =
+        let table = Asterism::from(
             Table::new(NAMES.into_iter().zip(columns.iter().cloned().map(Column::I64)).collect())
-                .expect("columns have one length and distinct names");
+                .expect("columns have one length and distinct names"),
+        );
         let mut shapes = distinct_shapes();
         for i in (1..shapes.len()).rev() {
             shapes.swap(i, (next(&mut state) % (i as u64 + 1)) as usize);
@@ -91,7 +93,7 @@ fn distinct_shapes() -> Vec<usize> {
         .collect()
 }
 
-fn plan(table: &Table, columns: &[Vec<i64>], shape: usize, state: &mut u64) -> Plan {
+fn plan(table: &Asterism, columns: &[Vec<i64>], shape: usize, state: &mut u64) -> Plan {
     let step = |i: usize| {
         let op = if shape >> i & 1 == 0 { ArithOp::Add } else { ArithOp::Sub };
         (op, shape >> (4 + 2 * i) & 3)

@@ -1,21 +1,24 @@
 use equatorium::{
-    Aggregate, ArithOp, Backend, BoundExpr, BoundPred, CmpOp, Column, DictColumn, Error, Expr,
-    Literal, Plan, Pred, Query, Reference, ResultSet, Table, Value, Vectorised, bind,
+    Aggregate, ArithOp, Asterism, Backend, BoundExpr, BoundPred, CmpOp, Column, DictColumn, Error,
+    Expr, Literal, Plan, Pred, Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
-fn sales() -> Table {
-    Table::new(vec![
-        (
-            "region",
-            Column::Dict(
-                DictColumn::from_strs(["west", "east", "west", "east", "north", "west"]).unwrap(),
+fn sales() -> Asterism {
+    Asterism::from(
+        Table::new(vec![
+            (
+                "region",
+                Column::Dict(
+                    DictColumn::from_strs(["west", "east", "west", "east", "north", "west"])
+                        .unwrap(),
+                ),
             ),
-        ),
-        ("year", Column::I64(vec![2024, 2024, 2025, 2025, 2025, 2025])),
-        ("units", Column::I64(vec![10, 20, 30, 40, 50, 60])),
-        ("price", Column::F64(vec![1.5, 2.0, 2.5, 3.0, 3.5, 4.0])),
-    ])
-    .unwrap()
+            ("year", Column::I64(vec![2024, 2024, 2025, 2025, 2025, 2025])),
+            ("units", Column::I64(vec![10, 20, 30, 40, 50, 60])),
+            ("price", Column::F64(vec![1.5, 2.0, 2.5, 3.0, 3.5, 4.0])),
+        ])
+        .unwrap(),
+    )
 }
 
 fn run(query: Query) -> ResultSet {
@@ -127,7 +130,7 @@ fn bind_rejects_what_it_cannot_type() {
 
 #[test]
 fn integer_sum_overflow_is_an_error() {
-    let table = Table::new(vec![("x", Column::I64(vec![i64::MAX, 1]))]).unwrap();
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(vec![i64::MAX, 1]))]).unwrap());
     let plan = bind(&table, &Query::new().aggregate(Aggregate::Sum("x".into()))).unwrap();
     assert!(matches!(Reference.execute(&table, &plan), Err(Error::Overflow(_))));
 }
@@ -144,11 +147,13 @@ fn table_rejects_ragged_and_duplicate_columns() {
 fn string_keys_from_different_dictionaries_compare_as_strings() {
     // "aaa" is filtered out, so `Reference`'s own dictionary numbers "east" 0 where the
     // table's, which `Vectorised` shares, numbers it 1.
-    let table = Table::new(vec![
-        ("region", Column::Dict(DictColumn::from_strs(["aaa", "east", "west"]).unwrap())),
-        ("units", Column::I64(vec![0, 1, 1])),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::new(vec![
+            ("region", Column::Dict(DictColumn::from_strs(["aaa", "east", "west"]).unwrap())),
+            ("units", Column::I64(vec![0, 1, 1])),
+        ])
+        .unwrap(),
+    );
     let query = Query::new()
         .filter(Pred::cmp("units", CmpOp::Gt, Literal::I64(0)))
         .group_by("region")
@@ -187,7 +192,7 @@ fn arith(op: ArithOp, a: Expr, b: Expr) -> Expr {
 }
 
 /// How many rows of `table` pass `pred`.
-fn count(table: &Table, pred: Pred) -> Result<i64, Error> {
+fn count(table: &Asterism, pred: Pred) -> Result<i64, Error> {
     let plan = bind(table, &Query::new().filter(pred).aggregate(Aggregate::Count))?;
     let result = Reference.execute(table, &plan)?;
     Ok(result.rows().first().map_or(0, |row| match row[0] {
@@ -221,7 +226,9 @@ fn arithmetic_in_a_filter() {
 
 #[test]
 fn bind_rejects_integer_arithmetic_that_could_overflow() {
-    let table = Table::new(vec![("x", Column::I64(vec![i64::MAX - 1, 0, i64::MIN + 1]))]).unwrap();
+    let table = Asterism::from(
+        Table::new(vec![("x", Column::I64(vec![i64::MAX - 1, 0, i64::MIN + 1]))]).unwrap(),
+    );
     let test = |e: Expr| Pred::compare(e, CmpOp::Ne, int(0));
     // Ends exactly at the limit, so it binds.
     assert_eq!(count(&table, test(arith(ArithOp::Add, col("x"), int(1)))), Ok(3));
@@ -239,14 +246,14 @@ fn bind_rejects_integer_arithmetic_that_could_overflow() {
     // The same in floats cannot overflow.
     assert_eq!(count(&table, test(arith(ArithOp::Mul, col("x"), float(2.0)))), Ok(2));
     // Nothing to overflow on an empty table.
-    let empty = Table::new(vec![("x", Column::I64(vec![]))]).unwrap();
+    let empty = Asterism::from(Table::new(vec![("x", Column::I64(vec![]))]).unwrap());
     assert_eq!(count(&empty, test(arith(ArithOp::Mul, col("x"), int(i64::MAX)))), Ok(0));
 }
 
 /// If `bind`'s proof were wrong, `Reference` would say so rather than wrap.
 #[test]
 fn reference_checks_integer_arithmetic() {
-    let table = Table::new(vec![("x", Column::I64(vec![i64::MAX]))]).unwrap();
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(vec![i64::MAX]))]).unwrap());
     let plus_one = BoundExpr::Arith {
         op: ArithOp::Add,
         ty: equatorium::NumType::I64,
@@ -269,7 +276,7 @@ fn reference_checks_integer_arithmetic() {
 #[test]
 fn integers_beyond_two_to_the_53_round_to_even() {
     let big = (1_i64 << 53) + 1;
-    let table = Table::new(vec![("x", Column::I64(vec![big]))]).unwrap();
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(vec![big]))]).unwrap());
     // 2^53 + 1 is halfway between two floats and goes to the even one, 2^53.
     let pred = Pred::cmp("x", CmpOp::Eq, Literal::F64((1_i64 << 53) as f64));
     assert_eq!(count(&table, pred), Ok(1));
@@ -279,11 +286,13 @@ fn integers_beyond_two_to_the_53_round_to_even() {
 
 #[test]
 fn division_by_zero_and_nan_follow_floats() {
-    let table = Table::new(vec![
-        ("x", Column::I64(vec![0, 5, -5])),
-        ("f", Column::F64(vec![f64::INFINITY, 1.0, f64::NEG_INFINITY])),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::new(vec![
+            ("x", Column::I64(vec![0, 5, -5])),
+            ("f", Column::F64(vec![f64::INFINITY, 1.0, f64::NEG_INFINITY])),
+        ])
+        .unwrap(),
+    );
     let per_zero = || arith(ArithOp::Div, col("x"), int(0));
     // inf, NaN for 0 / 0, and -inf.
     assert_eq!(count(&table, Pred::compare(per_zero(), CmpOp::Gt, float(1e300))), Ok(1));

@@ -1,10 +1,11 @@
 //! Equatorium: an analytical query engine with more than one way to run a query.
 //!
-//! A query is bound against a table into a [`Plan`]; every backend executes the
+//! A query is bound against an [`Asterism`] into a [`Plan`]; every backend executes the
 //! same plan. [`Reference`] is the slow, obviously-correct backend that the
 //! others are tested against; [`Vectorised`] interprets the plan a batch of rows
 //! at a time; [`Compiled`] turns a plan into machine code. [`Engine`] chooses between the last two, as told or by itself.
 
+mod asterism;
 mod column;
 mod compiled;
 mod engine;
@@ -17,6 +18,7 @@ mod result;
 mod table;
 mod vectorised;
 
+pub use asterism::Asterism;
 pub use column::{Column, DataType, DictColumn};
 pub use compiled::Compiled;
 pub use engine::{Engine, Execution, Mode};
@@ -30,5 +32,5 @@ pub use vectorised::Vectorised;
 
 pub trait Backend {
     fn name(&self) -> &'static str;
-    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error>;
+    fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error>;
 }

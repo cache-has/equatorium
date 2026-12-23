@@ -2,7 +2,7 @@
 //! once, so that no backend has to make a type decision per row.
 
 use crate::{
-    Aggregate, ArithOp, CmpOp, Column, DataType, Error, Expr, Literal, Pred, Query, Table,
+    Aggregate, ArithOp, Asterism, CmpOp, Column, DataType, Error, Expr, Literal, Pred, Query,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +146,7 @@ pub enum BoundAgg {
     Avg(usize, NumType),
 }
 
+/// Columns are numbered across the asterism, as [`Asterism::index_of`] gives them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub filter: Option<BoundPred>,
@@ -156,7 +157,7 @@ pub struct Plan {
     pub output: Vec<String>,
 }
 
-pub fn bind(table: &Table, query: &Query) -> Result<Plan, Error> {
+pub fn bind(table: &Asterism, query: &Query) -> Result<Plan, Error> {
     let filter = query.filter.as_ref().map(|p| bind_pred(table, p)).transpose()?;
 
     let mut keys = Vec::with_capacity(query.group_by.len());
@@ -198,7 +199,7 @@ pub fn bind(table: &Table, query: &Query) -> Result<Plan, Error> {
     Ok(Plan { filter, keys, aggs, output })
 }
 
-fn numeric(table: &Table, name: &str, func: &str) -> Result<(usize, NumType), Error> {
+fn numeric(table: &Asterism, name: &str, func: &str) -> Result<(usize, NumType), Error> {
     let col = table.index_of(name)?;
     match table.column(col).data_type() {
         DataType::I64 => Ok((col, NumType::I64)),
@@ -207,7 +208,7 @@ fn numeric(table: &Table, name: &str, func: &str) -> Result<(usize, NumType), Er
     }
 }
 
-fn bind_pred(table: &Table, pred: &Pred) -> Result<BoundPred, Error> {
+fn bind_pred(table: &Asterism, pred: &Pred) -> Result<BoundPred, Error> {
     Ok(match pred {
         Pred::And(a, b) => {
             BoundPred::And(Box::new(bind_pred(table, a)?), Box::new(bind_pred(table, b)?))
@@ -220,7 +221,7 @@ fn bind_pred(table: &Table, pred: &Pred) -> Result<BoundPred, Error> {
     })
 }
 
-fn bind_cmp(table: &Table, left: &Expr, op: CmpOp, right: &Expr) -> Result<BoundPred, Error> {
+fn bind_cmp(table: &Asterism, left: &Expr, op: CmpOp, right: &Expr) -> Result<BoundPred, Error> {
     if let (Expr::Column(name), Expr::Literal(Literal::Str(s)))
     | (Expr::Literal(Literal::Str(s)), Expr::Column(name)) = (left, right)
     {
@@ -279,7 +280,7 @@ fn to_f64(expr: BoundExpr) -> BoundExpr {
 /// table: `None` for a float, and for an integer if the table has no rows. Interval
 /// arithmetic on the ranges `Table::new` keeps, so that no integer operation in any
 /// backend can overflow and none has to check.
-fn bind_expr(table: &Table, expr: &Expr) -> Result<(BoundExpr, Option<(i64, i64)>), Error> {
+fn bind_expr(table: &Asterism, expr: &Expr) -> Result<(BoundExpr, Option<(i64, i64)>), Error> {
     Ok(match expr {
         Expr::Column(name) => {
             let col = table.index_of(name)?;

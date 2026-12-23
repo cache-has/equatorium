@@ -2,14 +2,14 @@
 //! sums that overflow, and plans it does not support.
 
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
+    Aggregate, Asterism, Backend, CmpOp, Column, Compiled, DictColumn, Error, Literal, Pred, Query,
     Reference, Table, Value, Vectorised, bind,
 };
 
 #[test]
 fn integer_sum_overflow_is_an_error() {
     let sum_where = |x: Vec<i64>, op, literal| {
-        let table = Table::new(vec![("x", Column::I64(x))]).unwrap();
+        let table = Asterism::from(Table::new(vec![("x", Column::I64(x))]).unwrap());
         let query = Query::new()
             .filter(Pred::cmp("x", op, Literal::I64(literal)))
             .aggregate(Aggregate::Sum("x".into()));
@@ -29,7 +29,7 @@ fn integer_sum_overflow_is_an_error() {
 
 #[test]
 fn a_sum_of_zero_is_not_an_empty_result() {
-    let table = Table::new(vec![("x", Column::I64(vec![-1, 1, 9]))]).unwrap();
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(vec![-1, 1, 9]))]).unwrap());
     let query = Query::new()
         .filter(Pred::cmp("x", CmpOp::Lt, Literal::I64(9)))
         .aggregate(Aggregate::Sum("x".into()));
@@ -39,11 +39,13 @@ fn a_sum_of_zero_is_not_an_empty_result() {
 
 /// `sum(x)` grouped by `k`, over the rows where `x` is not 5.
 fn grouped_sum(rows: &[(&str, i64)]) -> Result<Vec<Vec<Value>>, Error> {
-    let table = Table::new(vec![
-        ("k", Column::Dict(DictColumn::from_strs(rows.iter().map(|(k, _)| k)).unwrap())),
-        ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::new(vec![
+            ("k", Column::Dict(DictColumn::from_strs(rows.iter().map(|(k, _)| k)).unwrap())),
+            ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
+        ])
+        .unwrap(),
+    );
     let query = Query::new()
         .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
         .group_by("k")
@@ -117,7 +119,7 @@ fn sum_by_strings(rows: &[(Vec<String>, i64)]) -> Result<Vec<Vec<Value>>, Error>
             columns.push((format!("k{i}"), Column::Dict(key)));
             query = query.group_by(&format!("k{i}"));
         }
-        let table = Table::new(columns).unwrap();
+        let table = Asterism::from(Table::new(columns).unwrap());
         Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
     };
     let failing = vec![(rows[rows.len() - 1].0.clone(), 5); 20 * rows.len()];
@@ -187,11 +189,13 @@ fn sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
 }
 
 fn run_sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
-    let table = Table::new(vec![
-        ("k", Column::I64(rows.iter().map(|&(k, _)| k).collect())),
-        ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
-    ])
-    .unwrap();
+    let table = Asterism::from(
+        Table::new(vec![
+            ("k", Column::I64(rows.iter().map(|&(k, _)| k).collect())),
+            ("x", Column::I64(rows.iter().map(|&(_, x)| x).collect())),
+        ])
+        .unwrap(),
+    );
     let query = Query::new()
         .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
         .group_by("k")
@@ -244,7 +248,7 @@ fn sum_by_integers<const N: usize>(rows: &[([i64; N], i64)]) -> Result<Vec<Vec<V
             columns.push((format!("k{i}"), Column::I64(rows.iter().map(|r| r.0[i]).collect())));
             query = query.group_by(&format!("k{i}"));
         }
-        let table = Table::new(columns).unwrap();
+        let table = Asterism::from(Table::new(columns).unwrap());
         Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
     };
     let failing = vec![(rows[rows.len() - 1].0, 5); 20 * rows.len()];
@@ -300,7 +304,7 @@ fn a_key_of_zeros_is_a_key() {
 /// `sum(x)` where `x` is not 5, grouped by `keys`, from `Compiled` and `Vectorised`, each
 /// checked against `Reference`.
 fn agrees_with_reference(columns: Vec<(&str, Column)>, keys: &[&str]) -> Vec<Vec<Value>> {
-    let table = Table::new(columns).unwrap();
+    let table = Asterism::from(Table::new(columns).unwrap());
     let query = keys.iter().fold(
         Query::new()
             .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
@@ -368,16 +372,18 @@ fn aggregates(
 ) -> Result<Vec<Vec<Value>>, Error> {
     let run = |rows: &[(i64, i64, i64)], key: &str| {
         let keys = rows.iter().map(|row| row.0);
-        let table = Table::new(vec![
-            ("integer", Column::I64(keys.clone().collect())),
-            (
-                "string",
-                Column::Dict(DictColumn::from_strs(keys.map(|k| format!("{k:04}"))).unwrap()),
-            ),
-            ("x", Column::I64(rows.iter().map(|row| row.1).collect())),
-            ("y", Column::I64(rows.iter().map(|row| row.2).collect())),
-        ])
-        .unwrap();
+        let table = Asterism::from(
+            Table::new(vec![
+                ("integer", Column::I64(keys.clone().collect())),
+                (
+                    "string",
+                    Column::Dict(DictColumn::from_strs(keys.map(|k| format!("{k:04}"))).unwrap()),
+                ),
+                ("x", Column::I64(rows.iter().map(|row| row.1).collect())),
+                ("y", Column::I64(rows.iter().map(|row| row.2).collect())),
+            ])
+            .unwrap(),
+        );
         let filter = Pred::cmp("x", CmpOp::Ne, Literal::I64(5));
         let query = aggregates
             .iter()
@@ -461,7 +467,7 @@ fn there_may_be_64_different_sums_minima_and_maxima() {
             |i| Column::I64(if i + 1 == count { vec![1, i64::MAX, 1, 1] } else { vec![1; 4] });
         let mut columns: Vec<_> = (0..count).map(|i| (name(i), column(i))).collect();
         columns.push(("key".into(), Column::I64(vec![1, 2, 1, 2])));
-        let table = Table::new(columns).unwrap();
+        let table = Asterism::from(Table::new(columns).unwrap());
         let query =
             (0..count).fold(Query::new().group_by("key"), |q, i| q.aggregate(sum(&name(i))));
         Compiled.execute(&table, &bind(&table, &query).unwrap())
@@ -480,7 +486,8 @@ fn a_query_without_aggregates_lists_its_groups() {
 /// Which of the rows 0, 1, 2 and so on pass, as the sum of their powers of two.
 fn passing(column: Column, filter: Pred) -> i64 {
     let powers = (0..column.len()).map(|row| 1 << row).collect();
-    let table = Table::new(vec![("c", column), ("power", Column::I64(powers))]).unwrap();
+    let table =
+        Asterism::from(Table::new(vec![("c", column), ("power", Column::I64(powers))]).unwrap());
     let query = Query::new().filter(filter).aggregate(Aggregate::Sum("power".into()));
     let result = Compiled.execute(&table, &bind(&table, &query).unwrap()).unwrap();
     // A sum of no rows is null; without a group-by there is always the one row.
@@ -557,15 +564,17 @@ fn floats_aggregate_as_in_the_reference() {
         values.resize(rows.len() + failing, -infinity);
         passes.resize(rows.len() + failing, 0);
         let strings = DictColumn::from_strs(keys.iter().map(|key| key.to_string())).unwrap();
-        let table = Table::new(vec![
-            ("passes", Column::I64(passes)),
-            ("integer", Column::I64(keys)),
-            ("string", Column::Dict(strings)),
-            ("x", Column::F64(values)),
-            // Not a float each, so an average must convert every value before adding.
-            ("odd", Column::I64(vec![(1 << 53) + 1; rows.len() + failing])),
-        ])
-        .unwrap();
+        let table = Asterism::from(
+            Table::new(vec![
+                ("passes", Column::I64(passes)),
+                ("integer", Column::I64(keys)),
+                ("string", Column::Dict(strings)),
+                ("x", Column::F64(values)),
+                // Not a float each, so an average must convert every value before adding.
+                ("odd", Column::I64(vec![(1 << 53) + 1; rows.len() + failing])),
+            ])
+            .unwrap(),
+        );
         for key in ["integer", "string"] {
             let query = Query::new()
                 .filter(Pred::cmp("passes", CmpOp::Eq, Literal::I64(1)))

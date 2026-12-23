@@ -73,12 +73,12 @@ impl Values {
 /// agree produce equal result sets regardless of the order their hash tables iterate in.
 ///
 /// ```
-/// use equatorium::{Aggregate, Backend, Column, DictColumn, Query, Reference, Table, Value, bind};
+/// use equatorium::{Aggregate, Asterism, Backend, Column, DictColumn, Query, Reference, Table, Value, bind};
 ///
-/// let table = Table::new(vec![
+/// let table = Asterism::from(Table::new(vec![
 ///     ("fruit", Column::Dict(DictColumn::from_strs(["pear", "fig", "pear"])?)),
 ///     ("units", Column::I64(vec![3, 4, 5])),
-/// ])?;
+/// ])?);
 /// let query = Query::new().group_by("fruit").aggregate(Aggregate::Sum("units".into()));
 /// let result = Reference.execute(&table, &bind(&table, &query)?)?;
 /// drop(table);

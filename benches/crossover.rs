@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, Compiled, DictColumn, Literal, Pred, Query, Table,
+    Aggregate, Asterism, Backend, CmpOp, Column, Compiled, DictColumn, Literal, Pred, Query, Table,
     Vectorised, bind,
 };
 
@@ -135,7 +135,7 @@ fn measure(
         let full = table(filter, keys, state);
         let setup = table(vec![0; groups], one_each, state);
         let plan = bind(&full, &query).expect("the query names existing columns");
-        let cases: [(&dyn Backend, &Table); 5] = [
+        let cases: [(&dyn Backend, &Asterism); 5] = [
             (&Vectorised, &full),
             (&Compiled, &full),
             (&Compiled, &empty),
@@ -190,8 +190,14 @@ fn show([median, p10, p90]: [f64; 3]) -> String {
     format!("{:>26}", format!("{median:.1} ({p10:.1} to {p90:.1})"))
 }
 
-fn table(filter: Vec<i64>, keys: Column, state: &mut u64) -> Table {
+fn table(filter: Vec<i64>, keys: Column, state: &mut u64) -> Asterism {
     let units = filter.iter().map(|_| (next(state) % 1000) as i64).collect();
-    Table::new(vec![("filter", Column::I64(filter)), ("key", keys), ("units", Column::I64(units))])
-        .expect("columns have one length and distinct names")
+    Asterism::from(
+        Table::new(vec![
+            ("filter", Column::I64(filter)),
+            ("key", keys),
+            ("units", Column::I64(units)),
+        ])
+        .expect("columns have one length and distinct names"),
+    )
 }

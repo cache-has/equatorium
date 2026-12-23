@@ -1,0 +1,206 @@
+//! A fact table and the dimensions its foreign keys refer to: a star, one level deep.
+
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+
+use crate::{Column, DataType, Error, Plan, Table};
+
+/// The queryable model: a fact table, and for each foreign key of it a dimension table
+/// with one row per member. A query names a fact column by its name and a dimension's
+/// attribute as `dimension.attribute`; the engine follows the keys.
+///
+/// The columns are numbered once, across the tables: the fact table's first, then each
+/// dimension's in turn. A plan refers to them by that number.
+///
+/// A fact row whose foreign key is null, or holds a key its dimension lacks, keeps its
+/// measures, and that dimension's attributes are null for it, so a total is the same
+/// whatever dimension it is grouped by.
+///
+/// ```
+/// use equatorium::{Aggregate, Asterism, Backend, Column, DictColumn, Query, Reference, Table, Value, bind};
+///
+/// let sales = Table::new(vec![
+///     ("store", Column::I64(vec![1, 2, 1, 9])),
+///     ("units", Column::I64(vec![5, 7, 3, 4])),
+/// ])?;
+/// let stores = Table::new(vec![
+///     ("id", Column::I64(vec![1, 2])),
+///     ("region", Column::Dict(DictColumn::from_strs(["north", "south"])?)),
+/// ])?;
+/// let asterism = Asterism::new(sales, vec![("store", stores, "id", "store")])?;
+/// let query = Query::new().group_by("store.region").aggregate(Aggregate::Sum("units".into()));
+/// let result = Reference.execute(&asterism, &bind(&asterism, &query)?)?;
+/// assert_eq!(result.rows(), [
+///     vec![Value::Str("north".into()), Value::I64(8)],
+///     vec![Value::Str("south".into()), Value::I64(7)],
+///     // Store 9 is not in the dimension.
+///     vec![Value::Null, Value::I64(4)],
+/// ]);
+/// # Ok::<(), equatorium::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asterism {
+    fact: Table,
+    dimensions: Vec<Dimension>,
+    /// Of every column, by its number: the fact table's names, then `dimension.attribute`.
+    names: Vec<String>,
+    /// Of every column, by its number: the dimension it is in (`None` for the fact table)
+    /// and its index there.
+    sources: Vec<(Option<usize>, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Dimension {
+    name: String,
+    /// With one row more, all null, if some fact row has no member here: a missing
+    /// member's attributes are that row's.
+    pub(crate) table: Table,
+    /// Its column of keys, each unique and not null.
+    pub(crate) key: usize,
+    /// The fact table's column that refers to `key`.
+    pub(crate) foreign_key: usize,
+}
+
+/// A key of either type, compared by value: string keys are matched by their strings, so
+/// the two tables' dictionaries need not agree.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum KeyValue<'a> {
+    I64(i64),
+    Str(&'a str),
+}
+
+impl<'a> KeyValue<'a> {
+    /// `None` for a null.
+    pub(crate) fn at(table: &'a Table, column: usize, row: usize) -> Option<Self> {
+        table.is_valid(column, row).then(|| match table.column(column) {
+            Column::I64(v) => KeyValue::I64(v[row]),
+            Column::Dict(d) => KeyValue::Str(&d.values()[d.codes()[row] as usize]),
+            Column::F64(_) => unreachable!("Asterism::new refuses float keys"),
+        })
+    }
+}
+
+impl From<Table> for Asterism {
+    /// A table alone: an asterism with no dimensions.
+    fn from(fact: Table) -> Self {
+        Self::new::<String>(fact, vec![]).expect("a table without dimensions has nothing to check")
+    }
+}
+
+impl Asterism {
+    /// Each dimension is `(name, table, key, foreign_key)`: its table's column of keys and
+    /// the fact table's column that refers to it, both integers or both strings. The keys
+    /// of a dimension must be unique and not null.
+    pub fn new<N: Into<String>>(
+        fact: Table,
+        dimensions: Vec<(N, Table, &str, &str)>,
+    ) -> Result<Self, Error> {
+        let mut names: Vec<String> = (0..fact.width()).map(|c| fact.name(c).to_owned()).collect();
+        let mut sources: Vec<_> = (0..fact.width()).map(|c| (None, c)).collect();
+        let mut built = Vec::with_capacity(dimensions.len());
+        for (d, (name, table, key, foreign_key)) in dimensions.into_iter().enumerate() {
+            let name = name.into();
+            if built.iter().any(|d: &Dimension| d.name == name) {
+                return Err(Error::DuplicateDimension(name));
+            }
+            let (key, foreign_key) = (table.index_of(key)?, fact.index_of(foreign_key)?);
+            let types = (table.column(key).data_type(), fact.column(foreign_key).data_type());
+            if types.0 != types.1 || types.0 == DataType::F64 {
+                return Err(Error::TypeMismatch(format!(
+                    "dimension `{name}` has a key of {:?}, its foreign key is {:?}",
+                    types.0, types.1
+                )));
+            }
+            let mut members = HashMap::with_capacity(table.rows());
+            for row in 0..table.rows() {
+                let value = KeyValue::at(&table, key, row).ok_or_else(|| {
+                    Error::InvalidKey(format!("dimension `{name}` has a null key at row {row}"))
+                })?;
+                if members.insert(value, row).is_some() {
+                    return Err(Error::InvalidKey(format!(
+                        "dimension `{name}` has the key of row {row} twice"
+                    )));
+                }
+            }
+            let missing = (0..fact.rows()).any(|row| {
+                KeyValue::at(&fact, foreign_key, row).is_none_or(|v| !members.contains_key(&v))
+            });
+            let table = if missing { table.with_null_row() } else { table };
+            for c in 0..table.width() {
+                names.push(format!("{name}.{}", table.name(c)));
+                sources.push((Some(d), c));
+            }
+            built.push(Dimension { name, table, key, foreign_key });
+        }
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].contains(name) {
+                return Err(Error::DuplicateColumn(name.clone()));
+            }
+        }
+        Ok(Self { fact, dimensions: built, names, sources })
+    }
+
+    pub fn fact(&self) -> &Table {
+        &self.fact
+    }
+
+    pub(crate) fn dimensions(&self) -> &[Dimension] {
+        &self.dimensions
+    }
+
+    /// A dimension's table, by its name. It has one row more than it was given, null in
+    /// every column, if some fact row has no member in it: that row's attributes are a
+    /// missing member's.
+    pub fn dimension(&self, name: &str) -> Option<&Table> {
+        self.dimensions.iter().find(|d| d.name == name).map(|d| &d.table)
+    }
+
+    /// The table a column is in, `None` for the fact table, and its index there.
+    pub(crate) fn source(&self, column: usize) -> (Option<usize>, usize) {
+        self.sources[column]
+    }
+
+    fn table(&self, column: usize) -> (&Table, usize) {
+        match self.sources[column] {
+            (None, c) => (&self.fact, c),
+            (Some(d), c) => (&self.dimensions[d].table, c),
+        }
+    }
+
+    pub(crate) fn column(&self, index: usize) -> &Column {
+        let (table, c) = self.table(index);
+        table.column(c)
+    }
+
+    /// The range of an integer column in its own table: for a dimension's attribute, over
+    /// its members, whether any fact row refers to them or not.
+    pub(crate) fn range(&self, index: usize) -> Option<RangeInclusive<i64>> {
+        let (table, c) = self.table(index);
+        table.range(c)
+    }
+
+    pub fn name(&self, index: usize) -> &str {
+        &self.names[index]
+    }
+
+    pub fn index_of(&self, name: &str) -> Result<usize, Error> {
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| Error::UnknownColumn(name.to_owned()))
+    }
+
+    /// The fact table, if the plan reads no dimension: until a backend reads through the
+    /// keys, it runs only such plans.
+    pub(crate) fn fact_only(&self, plan: &Plan) -> Result<&Table, Error> {
+        let mut columns = plan.keys.clone();
+        columns.extend(plan.aggs.iter().filter_map(|agg| agg.column()));
+        if let Some(filter) = &plan.filter {
+            filter.columns(&mut columns);
+        }
+        if columns.iter().any(|&c| self.sources[c].0.is_some()) {
+            return Err(Error::Unsupported("a plan that reads a dimension".into()));
+        }
+        Ok(&self.fact)
+    }
+}

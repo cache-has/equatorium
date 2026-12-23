@@ -25,7 +25,7 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 use std::time::{Duration, Instant};
 
-use crate::{Backend, Error, Plan, ResultSet, Table};
+use crate::{Asterism, Backend, Error, Plan, ResultSet, Table};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -46,8 +46,8 @@ impl Backend for Compiled {
         "compiled"
     }
 
-    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
-        Ok(Codes::default().execute(table, plan, None)?.0)
+    fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
+        Ok(Codes::default().execute(asterism.fact_only(plan)?, plan, None)?.0)
     }
 }
 
@@ -322,7 +322,8 @@ fn unsupported(what: &str) -> Error {
 mod tests {
     use super::*;
     use crate::{
-        Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Reference, bind,
+        Aggregate, ArithOp, Asterism, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query,
+        Reference, bind,
     };
 
     /// With more shapes than fit, taken in turn, some code stays: all of it was dropped
@@ -330,7 +331,7 @@ mod tests {
     #[test]
     fn a_full_cache_keeps_some_code() {
         let table = Table::new(vec![("a", Column::I64((0..100).map(|row| row % 9).collect()))]);
-        let table = table.unwrap();
+        let table = Asterism::from(table.unwrap());
         let ops = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div];
         // 300 shapes: chains of five operators on one column, which no renaming can make
         // the same.
@@ -351,7 +352,7 @@ mod tests {
                 .iter()
                 .filter(|plan| {
                     let before = codes.compiling;
-                    codes.execute(&table, plan, None).unwrap();
+                    codes.execute(table.fact(), plan, None).unwrap();
                     codes.compiling > before
                 })
                 .count()
@@ -367,11 +368,13 @@ mod tests {
     #[test]
     fn a_table_sized_for_the_wrong_number_of_groups_still_groups() {
         let rows = 5000;
-        let table = Table::new(vec![
-            ("k", Column::I64((0..rows).map(|row| row * 7919 % 3001 * 1_000_003).collect())),
-            ("x", Column::I64((0..rows).collect())),
-        ])
-        .unwrap();
+        let table = Asterism::from(
+            Table::new(vec![
+                ("k", Column::I64((0..rows).map(|row| row * 7919 % 3001 * 1_000_003).collect())),
+                ("x", Column::I64((0..rows).collect())),
+            ])
+            .unwrap(),
+        );
         let query = Query::new()
             .filter(Pred::cmp("x", CmpOp::Ge, Literal::I64(100)))
             .group_by("k")
@@ -380,7 +383,7 @@ mod tests {
         let expected = Reference.execute(&table, &plan).unwrap();
         // 300 fits a table larger than the first, which must then grow.
         for groups in [None, Some(0), Some(300), Some(3001), Some(1 << 16)] {
-            let (found, passed) = Codes::default().execute(&table, &plan, groups).unwrap();
+            let (found, passed) = Codes::default().execute(table.fact(), &plan, groups).unwrap();
             assert_eq!(found, expected, "{groups:?}");
             assert_eq!(passed, rows as usize - 100, "{groups:?}");
         }
@@ -411,17 +414,20 @@ mod tests {
     #[test]
     fn passing_bits_are_passes_row_by_row() {
         let rows = 200;
-        let table = Table::new(vec![
-            ("i", Column::I64((0..rows as i64).map(|row| row * 37 % 11).collect())),
-            ("f", Column::F64((0..rows).map(|row| (row % 13) as f64 / 2.0).collect())),
-            (
-                "s",
-                Column::Dict(
-                    DictColumn::from_strs((0..rows).map(|row| ["a", "b", "c"][row % 3])).unwrap(),
+        let table = Asterism::from(
+            Table::new(vec![
+                ("i", Column::I64((0..rows as i64).map(|row| row * 37 % 11).collect())),
+                ("f", Column::F64((0..rows).map(|row| (row % 13) as f64 / 2.0).collect())),
+                (
+                    "s",
+                    Column::Dict(
+                        DictColumn::from_strs((0..rows).map(|row| ["a", "b", "c"][row % 3]))
+                            .unwrap(),
+                    ),
                 ),
-            ),
-        ])
-        .unwrap();
+            ])
+            .unwrap(),
+        );
         let cmp = Pred::cmp;
         let both = |a, b| Pred::And(Box::new(a), Box::new(b));
         let either = |a, b| Pred::Or(Box::new(a), Box::new(b));
@@ -463,16 +469,19 @@ mod tests {
             let plan = bind(&table, &query).unwrap();
             // `passes` of an expression is `passing_bits` of one row, so also against the oracle.
             let all_bits = (0..rows).step_by(64).map(|start| {
-                let bits =
-                    filter::passing_bits(&table, plan.filter.as_ref(), start..rows.min(start + 64));
+                let bits = filter::passing_bits(
+                    table.fact(),
+                    plan.filter.as_ref(),
+                    start..rows.min(start + 64),
+                );
                 i64::from(bits.count_ones())
             });
             let counted = Reference.execute(&table, &plan).unwrap().rows();
             assert_eq!(counted, [vec![crate::Value::I64(all_bits.sum())]], "{query:?}");
             for range in [0..1, 0..64, 5..21, 136..200, 199..200] {
-                let bits = filter::passing_bits(&table, plan.filter.as_ref(), range.clone());
+                let bits = filter::passing_bits(table.fact(), plan.filter.as_ref(), range.clone());
                 for (i, row) in range.clone().enumerate() {
-                    let expected = filter::passes(&table, plan.filter.as_ref(), row);
+                    let expected = filter::passes(table.fact(), plan.filter.as_ref(), row);
                     assert_eq!(bits >> i & 1 == 1, expected, "{range:?} row {row}");
                 }
                 let beyond = bits.checked_shr(range.len() as u32).unwrap_or(0);
@@ -526,8 +535,8 @@ mod tests {
             (name, column, Some(valid.collect()))
         });
         let tables = [
-            Table::new(columns.clone()).unwrap(),
-            Table::with_nulls(with_nulls.collect()).unwrap(),
+            Asterism::from(Table::new(columns.clone()).unwrap()),
+            Asterism::from(Table::with_nulls(with_nulls.collect()).unwrap()),
         ];
         let keys: [&[&str]; 9] = [
             &[],
@@ -597,14 +606,15 @@ mod tests {
                         // Without a filter there is nothing to skip.
                         let skips = skips && filter.is_some();
                         let forced = Some(Loop { skips, keeps_current, split });
-                        let found =
-                            codes.execute_with(table, &plan, forced, None).map(|found| found.0);
+                        let found = codes
+                            .execute_with(table.fact(), &plan, forced, None)
+                            .map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,
                         };
                         let form = format!("skips {skips}, keeps {keeps_current}, split {split}");
-                        let nulls = table.any_nulls();
+                        let nulls = table.fact().any_nulls();
                         assert!(agrees, "{form}, nulls {nulls}: {query:?}");
                     }
                 }

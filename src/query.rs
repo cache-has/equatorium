@@ -130,12 +130,12 @@ impl Pred {
     ///
     /// ```
     /// use equatorium::{ArithOp, CmpOp, Column, Expr, Literal, Pred, Query, Reference, Backend, Value, bind};
-    /// use equatorium::{Aggregate, Table};
+    /// use equatorium::{Aggregate, Asterism, Table};
     ///
-    /// let table = Table::new(vec![
+    /// let table = Asterism::from(Table::new(vec![
     ///     ("price", Column::F64(vec![2.5, 10.0, 4.0])),
     ///     ("units", Column::I64(vec![100, 200, 3])),
-    /// ])?;
+    /// ])?);
     /// let revenue = Expr::arith(ArithOp::Mul, Expr::column("price"), Expr::column("units"));
     /// let large = Pred::compare(revenue, CmpOp::Gt, Expr::Literal(Literal::I64(1000)));
     /// let plan = bind(&table, &Query::new().filter(large).aggregate(Aggregate::Count))?;

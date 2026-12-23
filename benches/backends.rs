@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, Backend, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference, Table,
-    Vectorised, bind,
+    Aggregate, Asterism, Backend, CmpOp, Column, DictColumn, Literal, Pred, Query, Reference,
+    Table, Vectorised, bind,
 };
 
 const ROWS: usize = 65_536;
@@ -58,16 +58,18 @@ fn main() {
     println!("median ratio {:.1}", reference / vectorised);
 }
 
-fn table(state: &mut u64) -> Table {
+fn table(state: &mut u64) -> Asterism {
     let mut below = |n: u64| next(state) % n;
     let filter = (0..ROWS).map(|_| below(1000) as i64).collect();
     let region =
         DictColumn::from_strs((0..ROWS).map(|_| format!("region {}", below(REGIONS)))).unwrap();
     let units = (0..ROWS).map(|_| below(1000) as i64).collect();
-    Table::new(vec![
-        ("filter", Column::I64(filter)),
-        ("region", Column::Dict(region)),
-        ("units", Column::I64(units)),
-    ])
-    .expect("columns have one length and distinct names")
+    Asterism::from(
+        Table::new(vec![
+            ("filter", Column::I64(filter)),
+            ("region", Column::Dict(region)),
+            ("units", Column::I64(units)),
+        ])
+        .expect("columns have one length and distinct names"),
+    )
 }

@@ -3,7 +3,7 @@
 //! so any error from a backend is a disagreement.
 
 use equatorium::{
-    Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Table,
+    Aggregate, ArithOp, Asterism, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Table,
 };
 
 /// Columns beyond this magnitude are never summed or averaged. Over the largest
@@ -12,7 +12,7 @@ use equatorium::{
 const MAX_SUMMABLE: u64 = 1 << 36;
 
 pub struct Case {
-    pub table: Table,
+    pub table: Asterism,
     pub query: Query,
 }
 
@@ -21,7 +21,9 @@ impl Case {
         let mut rng = Rng(seed);
         let columns = columns(&mut rng);
         let query = query(&mut rng, &columns);
-        let table = Table::new(columns).expect("columns have one length and distinct names");
+        let table = Asterism::from(
+            Table::new(columns).expect("columns have one length and distinct names"),
+        );
         Self { table, query }
     }
 
@@ -77,7 +79,9 @@ impl Case {
             query = query.group_by(&name);
             columns.push((name, key));
         }
-        let table = Table::new(columns).expect("columns have one length and distinct names");
+        let table = Asterism::from(
+            Table::new(columns).expect("columns have one length and distinct names"),
+        );
         Self { table, query }
     }
 
@@ -110,32 +114,94 @@ impl Case {
                 columns.push((format!("e{i}"), edge_column(&mut rng, rows)));
             }
         }
-        let mut query = Query::new();
-        if rng.below(8) > 0 {
-            let depth = rng.below(4);
-            query = query.filter(pred(&mut rng, &columns, depth, leaf));
-        }
-        let keys: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::F64(_))).collect();
-        for _ in 0..rng.below(4) {
-            query = query.group_by(&rng.pick(&keys).0);
-        }
-        let numeric: Vec<_> =
-            columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
-        for _ in 0..1 + rng.below(5) {
-            let (name, column) = *rng.pick(&numeric);
-            let aggregate = if rng.below(4) == 0 && is_summable(column) {
-                Aggregate::Avg(name.clone())
-            } else {
-                count_sum_min_or_max(&mut rng, name, column)
-            };
-            query = query.aggregate(aggregate);
-        }
+        let query = any_query(&mut rng, &columns, leaf);
         let columns = columns.into_iter().map(|(name, column)| {
             let valid = nulls.then(|| validity(&mut rng, column.len())).flatten();
             (name, column, valid)
         });
-        let table = Table::with_nulls(columns.collect())
-            .expect("columns have one length and distinct names");
+        let table = Asterism::from(
+            Table::with_nulls(columns.collect())
+                .expect("columns have one length and distinct names"),
+        );
+        Self { table, query }
+    }
+
+    /// A fact table of `nulls`'s columns, and one to three dimensions of 0 to 10,000
+    /// members, keyed by integers or strings, with nulls in their attributes. A foreign key
+    /// misses its dimension in none, all or some of the rows, and has nulls as any column.
+    /// The query is `nulls`'s, over the fact table's columns and every dimension's.
+    pub fn star(seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let mut fact = columns(&mut rng);
+        let rows = fact[0].1.len();
+        // Every column a query may name, with the values of its own table.
+        let mut named = fact.clone();
+        let mut dimensions = vec![];
+        for d in 0..1 + rng.below(3) {
+            let members = match rng.below(6) {
+                0 => rng.below(2),
+                1 => 2 + rng.below(30),
+                _ => 1 + rng.below(10_000),
+            };
+            // Member k has key k, as an integer or a string; a foreign key past the last
+            // member misses. Strings sort otherwise than their numbers, so the dictionaries
+            // of the two tables disagree.
+            let strings = rng.below(2) == 0;
+            let (base, stride) = (rng.below(2000) as i64 - 1000, *rng.pick(&[1, 7, 1 << 20]));
+            let keys = |ks: Vec<usize>| match strings {
+                true => {
+                    Column::Dict(DictColumn::from_strs(ks.iter().map(|k| format!("m{k}"))).unwrap())
+                }
+                false => Column::I64(ks.iter().map(|&k| base + k as i64 * stride).collect()),
+            };
+            let mut order: Vec<usize> = (0..members).collect();
+            for i in (1..members).rev() {
+                order.swap(i, rng.below(i + 1));
+            }
+            let misses = match rng.below(4) {
+                0 => 0,
+                1 => 64,
+                _ => 1 + rng.below(63),
+            };
+            let foreign: Vec<usize> = (0..rows)
+                .map(|_| match members == 0 || rng.below(64) < misses {
+                    true => members + rng.below(members + 1),
+                    false => rng.below(members),
+                })
+                .collect();
+            let mut table = vec![("key".to_owned(), keys(order))];
+            for i in 0..1 + rng.below(3) {
+                table.push(match rng.below(3) {
+                    0 => (format!("i{i}"), i64_column(&mut rng, members)),
+                    1 => (format!("f{i}"), f64_column(&mut rng, members)),
+                    _ => (format!("s{i}"), str_column(&mut rng, members)),
+                });
+            }
+            let name = format!("d{d}");
+            named.extend(table.iter().map(|(c, column)| (format!("{name}.{c}"), column.clone())));
+            let table = table.into_iter().enumerate().map(|(i, (c, column))| {
+                let valid = if i == 0 { None } else { validity(&mut rng, members) };
+                (c, column, valid)
+            });
+            let table = Table::with_nulls(table.collect()).expect("columns of one length");
+            let foreign_key = format!("fk{d}");
+            let foreign = keys(foreign);
+            named.push((foreign_key.clone(), foreign.clone()));
+            fact.push((foreign_key.clone(), foreign));
+            dimensions.push((name, table, foreign_key));
+        }
+        let query = any_query(&mut rng, &named, arithmetic);
+        let fact = fact.into_iter().map(|(name, column)| {
+            let valid = validity(&mut rng, column.len());
+            (name, column, valid)
+        });
+        let fact =
+            Table::with_nulls(fact.collect()).expect("columns have one length and distinct names");
+        let dimensions = dimensions
+            .iter()
+            .map(|(name, table, fk)| (name.clone(), table.clone(), "key", fk.as_str()));
+        let table =
+            Asterism::new(fact, dimensions.collect()).expect("keys are unique and of one type");
         Self { table, query }
     }
 
@@ -168,9 +234,35 @@ impl Case {
         }
         let first = rng.below(columns.len());
         columns.rotate_left(first);
-        let table = Table::new(columns).expect("columns have one length and distinct names");
+        let table = Asterism::from(
+            Table::new(columns).expect("columns have one length and distinct names"),
+        );
         Self { table, query }
     }
+}
+
+/// Any filter of up to three levels or none, up to three keys and one to five aggregates.
+fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf) -> Query {
+    let mut query = Query::new();
+    if rng.below(8) > 0 {
+        let depth = rng.below(4);
+        query = query.filter(pred(rng, columns, depth, leaf));
+    }
+    let keys: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::F64(_))).collect();
+    for _ in 0..rng.below(4) {
+        query = query.group_by(&rng.pick(&keys).0);
+    }
+    let numeric: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
+    for _ in 0..1 + rng.below(5) {
+        let (name, column) = *rng.pick(&numeric);
+        let aggregate = if rng.below(4) == 0 && is_summable(column) {
+            Aggregate::Avg(name.clone())
+        } else {
+            count_sum_min_or_max(rng, name, column)
+        };
+        query = query.aggregate(aggregate);
+    }
+    query
 }
 
 fn count_sum_min_or_max(rng: &mut Rng, name: &str, column: &Column) -> Aggregate {

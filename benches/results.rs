@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use common::{next, summary};
 use equatorium::{
-    Aggregate, CmpOp, Column, DictColumn, Engine, Literal, Mode, Pred, Query, Table, bind,
+    Aggregate, Asterism, CmpOp, Column, DictColumn, Engine, Literal, Mode, Pred, Query, Table, bind,
 };
 
 const ROWS: usize = 1 << 20;
@@ -34,12 +34,20 @@ fn main() {
             } else {
                 Column::I64(draws.iter().map(|&draw| draw as i64 * 1_000_003).collect())
             };
-            let table = Table::new(vec![
-                ("k", key),
-                ("f", Column::I64((0..ROWS).map(|_| (next(&mut state) % 100) as i64).collect())),
-                ("x", Column::I64((0..ROWS).map(|_| (next(&mut state) % 1000) as i64).collect())),
-            ])
-            .expect("columns have one length and distinct names");
+            let table = Asterism::from(
+                Table::new(vec![
+                    ("k", key),
+                    (
+                        "f",
+                        Column::I64((0..ROWS).map(|_| (next(&mut state) % 100) as i64).collect()),
+                    ),
+                    (
+                        "x",
+                        Column::I64((0..ROWS).map(|_| (next(&mut state) % 1000) as i64).collect()),
+                    ),
+                ])
+                .expect("columns have one length and distinct names"),
+            );
             let query = Query::new()
                 .filter(Pred::cmp("f", CmpOp::Lt, Literal::I64(50)))
                 .group_by("k")

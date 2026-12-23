@@ -78,7 +78,7 @@ impl DictColumn {
     }
 }
 
-/// No nulls in v1: every slot holds a value.
+/// Every slot holds a value: which rows are null is kept beside the column, by `Table`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Column {
     I64(Vec<i64>),

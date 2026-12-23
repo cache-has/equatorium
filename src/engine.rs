@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
 use crate::{
-    Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Table, Vectorised,
+    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Table,
+    Vectorised,
 };
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
@@ -38,9 +39,9 @@ pub struct Execution {
 /// that differs only in its table, literal or dictionaries.
 ///
 /// ```
-/// use equatorium::{Aggregate, CmpOp, Column, Engine, Literal, Mode, Pred, Query, Table, bind};
+/// use equatorium::{Aggregate, Asterism, CmpOp, Column, Engine, Literal, Mode, Pred, Query, Table, bind};
 ///
-/// let table = Table::new(vec![("units", Column::I64((0..1000).collect()))])?;
+/// let table = Asterism::from(Table::new(vec![("units", Column::I64((0..1000).collect()))])?);
 /// let query = Query::new()
 ///     .filter(Pred::cmp("units", CmpOp::Lt, Literal::I64(500)))
 ///     .aggregate(Aggregate::Sum("units".into()));
@@ -117,7 +118,15 @@ impl Engine {
         Ok(Self { mode, codes: RefCell::default(), history: RefCell::default() })
     }
 
-    pub fn execute(&self, table: &Table, plan: &Plan, mode: Mode) -> Result<Execution, Error> {
+    /// A plan that reads a dimension is [`Error::Unsupported`] in every mode, until the
+    /// fast backends read through keys.
+    pub fn execute(
+        &self,
+        asterism: &Asterism,
+        plan: &Plan,
+        mode: Mode,
+    ) -> Result<Execution, Error> {
+        let table = asterism.fact_only(plan)?;
         match self.mode.unwrap_or(mode) {
             Mode::Interpret => interpret(table, plan),
             Mode::Compile => self.compile(table, plan),
@@ -253,7 +262,7 @@ fn fingerprint(plan: &Plan) -> u64 {
 }
 
 fn interpret(table: &Table, plan: &Plan) -> Result<Execution, Error> {
-    Ok(Execution { result: Vectorised.execute(table, plan)?, backend: Vectorised.name() })
+    Ok(Execution { result: Vectorised.run(table, plan)?.0, backend: Vectorised.name() })
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ pub fn check(
 
     // On its own thread, so that a kernel that panics or never returns still
     // reports its seed. A stuck thread cannot be stopped; it ends with the process.
-    let rows = table.rows();
+    let rows = table.fact().rows();
     let (sender, receiver) = channel();
     thread::spawn({
         let plan = plan.clone();

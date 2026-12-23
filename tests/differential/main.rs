@@ -7,8 +7,8 @@ mod harness;
 use std::collections::{BTreeSet, HashMap};
 
 use equatorium::{
-    Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine, Error,
-    Expr, Literal, Mode, NumType, Plan, Pred, Reference, ResultSet, Table, Value, Vectorised, bind,
+    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine,
+    Error, Expr, Literal, Mode, NumType, Plan, Pred, Reference, ResultSet, Value, Vectorised, bind,
 };
 use generate::Case;
 use harness::{Generator, assert_agrees, check};
@@ -17,7 +17,7 @@ const SEEDS: std::ops::Range<u64> = 0..2000;
 
 struct Broken {
     name: &'static str,
-    run: fn(&Table, &Plan) -> Result<ResultSet, Error>,
+    run: fn(&Asterism, &Plan) -> Result<ResultSet, Error>,
 }
 
 impl Backend for Broken {
@@ -25,14 +25,14 @@ impl Backend for Broken {
         self.name
     }
 
-    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+    fn execute(&self, table: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
         (self.run)(table, plan)
     }
 }
 
 /// Runs `Reference` with every comparison in the filter rewritten by `edit`.
 fn with_filter_edit(
-    table: &Table,
+    table: &Asterism,
     plan: &Plan,
     edit: fn(&mut BoundPred),
 ) -> Result<ResultSet, Error> {
@@ -166,7 +166,7 @@ fn an_engine_agrees_with_reference_in_every_mode() {
             let expected = Reference.execute(&table, &plan).unwrap();
             // Often enough for `Auto` to learn the number of groups and to find a query of
             // a large table worth compiling. Of the others it would take too many runs.
-            let runs = if table.rows() >= 20_000 { 5 } else { 1 };
+            let runs = if table.fact().rows() >= 20_000 { 5 } else { 1 };
             let auto = std::iter::repeat_n(Mode::Auto, runs);
             for mode in [Mode::Interpret, Mode::Compile].into_iter().chain(auto) {
                 let found = engine.execute(&table, &plan, mode).unwrap();
@@ -232,7 +232,7 @@ fn broken_backends_are_caught() {
         Broken {
             name: "fails on an empty table",
             run: |table, plan| {
-                if table.rows() == 0 {
+                if table.fact().rows() == 0 {
                     return Err(Error::Overflow("nothing".into()));
                 }
                 Reference.execute(table, plan)
@@ -298,7 +298,7 @@ fn is_skewed(column: &Column) -> bool {
 /// Agreement only means something for shapes the generator really produces.
 #[test]
 fn generated_cases_cover_the_edges() {
-    fn note(pred: &Pred, table: &Table, seen: &mut BTreeSet<String>) {
+    fn note(pred: &Pred, table: &Asterism, seen: &mut BTreeSet<String>) {
         match pred {
             Pred::And(a, b) => {
                 seen.insert("and".into());
@@ -315,7 +315,7 @@ fn generated_cases_cover_the_edges() {
                 note(a, table, seen);
             }
             Pred::Cmp { left: Expr::Column(column), op, right: Expr::Literal(value) } => {
-                let kind = match (value, table.column(table.index_of(column).unwrap())) {
+                let kind = match (value, table.fact().column(table.index_of(column).unwrap())) {
                     (Literal::I64(_), _) => "i64",
                     (Literal::F64(_), _) => "f64",
                     (Literal::Str(s), Column::Dict(d)) if d.code_of(s).is_some() => "present str",
@@ -338,22 +338,23 @@ fn generated_cases_cover_the_edges() {
         seen.insert(format!("{} keys", plan.keys.len()));
         seen.insert(format!("{} aggregates", plan.aggs.len()));
         // Dictionary sizes bound how many keys are possible; an integer column does not.
-        let possible_keys = plan.keys.iter().try_fold(1, |n, &col| match table.column(col) {
-            Column::Dict(d) => Some(n * d.values().len()),
-            _ => None,
-        });
+        let possible_keys =
+            plan.keys.iter().try_fold(1, |n, &col| match table.fact().column(col) {
+                Column::Dict(d) => Some(n * d.values().len()),
+                _ => None,
+            });
         let several = plan.keys.len() > 1;
-        let large = table.rows() > 8000;
+        let large = table.fact().rows() > 8000;
         let skewed_key = |wanted: fn(&Column) -> bool| {
-            plan.keys.iter().map(|&col| table.column(col)).any(|c| wanted(c) && is_skewed(c))
+            plan.keys.iter().map(|&col| table.fact().column(col)).any(|c| wanted(c) && is_skewed(c))
         };
         let edges = [
             ("integer key", possible_keys.is_none()),
             ("few possible keys", several && possible_keys.is_some_and(|n| n > 1 && n < 1000)),
             ("many possible keys", several && possible_keys.is_some_and(|n| n > 100_000)),
             ("possible key never seen", possible_keys.is_some_and(|n| n < 1000 && groups < n)),
-            ("empty table", table.rows() == 0),
-            ("thousands of rows", table.rows() > 2000),
+            ("empty table", table.fact().rows() == 0),
+            ("thousands of rows", table.fact().rows() > 2000),
             ("large table, integer key", large && possible_keys.is_none()),
             (
                 "large table, few possible keys",
@@ -363,9 +364,12 @@ fn generated_cases_cover_the_edges() {
             ("skewed string key", skewed_key(|c| matches!(c, Column::Dict(_)))),
             // So many that groups are still arriving long after the first batch.
             ("skewed key, thousands of groups", groups > 2000 && skewed_key(|_| true)),
-            ("filter matches nothing", table.rows() > 0 && groups == 0),
+            ("filter matches nothing", table.fact().rows() > 0 && groups == 0),
             ("keys but a single group", !plan.keys.is_empty() && groups == 1),
-            ("nearly unique groups", table.rows() > 1000 && groups * 10 > table.rows() * 9),
+            (
+                "nearly unique groups",
+                table.fact().rows() > 1000 && groups * 10 > table.fact().rows() * 9,
+            ),
         ];
         seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| name.to_string()));
     }
@@ -413,10 +417,12 @@ fn generated_filtered_sums_cover_the_edges() {
         let Some(BoundPred::CmpI64 { col, op, value }) = plan.filter else {
             panic!("seed {seed}: not a single i64 comparison: {plan:?}")
         };
-        let Column::I64(values) = table.column(col) else { unreachable!("bind checked this") };
+        let Column::I64(values) = table.fact().column(col) else {
+            unreachable!("bind checked this")
+        };
         // The sum is null where no row passes, there being no nulls.
         let some_pass = Reference.execute(&table, &plan).unwrap().rows()[0][0] != Value::Null;
-        let rows = table.rows();
+        let rows = table.fact().rows();
         // Separates `<` from `<=`, and each from the other operators.
         if values.contains(&value) && values.iter().any(|&v| v < value) {
             seen.insert(format!("{op:?} with a stored literal"));
@@ -449,10 +455,10 @@ fn generated_grouped_sums_cover_the_edges() {
         else {
             panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
         };
-        let Column::Dict(key) = table.column(*key) else {
+        let Column::Dict(key) = table.fact().column(*key) else {
             panic!("seed {seed}: the key is not a string column")
         };
-        let rows = table.rows();
+        let rows = table.fact().rows();
         let possible = key.values().len();
         let found = Reference.execute(&table, &plan).unwrap().rows().len();
         let changes = key.codes().windows(2).filter(|w| w[0] != w[1]).count();
@@ -491,7 +497,8 @@ fn generated_sums_by_integer_cover_the_edges() {
         else {
             panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
         };
-        let (Column::I64(filter), Column::I64(keys)) = (table.column(*col), table.column(*key))
+        let (Column::I64(filter), Column::I64(keys)) =
+            (table.fact().column(*col), table.fact().column(*key))
         else {
             panic!("seed {seed}: the key is not an integer column")
         };
@@ -541,7 +548,8 @@ fn generated_sums_by_integer_cover_the_edges() {
         let switches = passing.windows(2).filter(|w| w[0] != w[1]).count();
         let (in_registers, in_table) = (switches * 20 <= rows, switches * 5 > rows);
         // `Compiled` and `Vectorised` have at most 4096 array entries.
-        let range = table.range(*key).map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
+        let range =
+            table.fact().range(*key).map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
         let lookup = if range <= 4096 { "array" } else { "hash table" };
         for (name, _) in edges.iter().filter(|(_, hit)| *hit) {
             if in_registers {
@@ -565,12 +573,12 @@ fn generated_sums_by_strings_cover_the_edges() {
         let keys: Vec<&DictColumn> = plan
             .keys
             .iter()
-            .map(|&col| match table.column(col) {
+            .map(|&col| match table.fact().column(col) {
                 Column::Dict(d) => d,
                 _ => panic!("seed {seed}: a key is not a string column"),
             })
             .collect();
-        let rows = table.rows();
+        let rows = table.fact().rows();
         let sizes: Vec<usize> = keys.iter().map(|d| d.values().len()).collect();
         let possible: f64 = sizes.iter().map(|&n| n as f64).product();
         let found = Reference.execute(&table, &plan).unwrap().rows().len();
@@ -601,16 +609,18 @@ fn generated_sums_by_strings_cover_the_edges() {
 /// with its base, a string's the size of its dictionary and an integer's its range. A
 /// string starts a new word where the product would pass 2^64; an integer that does not
 /// fit is a word of its own, `None`, as is a lone integer too wide for the array.
-fn key_words(table: &Table, keys: &[usize]) -> Vec<Option<Vec<(bool, u128)>>> {
+fn key_words(table: &Asterism, keys: &[usize]) -> Vec<Option<Vec<(bool, u128)>>> {
     let mut words = vec![];
     let mut digits: Vec<(bool, u128)> = vec![];
     for &col in keys {
         let product: u128 = digits.iter().map(|&(_, base)| base).product();
         let fits = |base: u128| product.checked_mul(base).is_some_and(|n| n <= 1 << 64);
-        match table.column(col) {
+        match table.fact().column(col) {
             Column::I64(_) => {
-                let base =
-                    table.range(col).map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
+                let base = table
+                    .fact()
+                    .range(col)
+                    .map_or(0, |r| u128::from(r.end().abs_diff(*r.start())) + 1);
                 if fits(base) {
                     digits.push((true, base));
                 } else {
@@ -647,8 +657,8 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
         let Case { table, query } = Case::sum_by_mixed(seed);
         let plan = bind(&table, &query).unwrap();
         let found = Reference.execute(&table, &plan).unwrap().rows();
-        let rows = table.rows();
-        let is_integer = |col: &usize| matches!(table.column(*col), Column::I64(_));
+        let rows = table.fact().rows();
+        let is_integer = |col: &usize| matches!(table.fact().column(*col), Column::I64(_));
         let integers = plan.keys.iter().filter(|col| is_integer(col)).count();
         let strings = plan.keys.len() - integers;
         let key = key_words(&table, &plan.keys);
@@ -661,7 +671,7 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
         let integer_digit = digits.iter().any(|&(integer, _)| integer);
         let changes = (1..rows)
             .filter(|&r| {
-                plan.keys.iter().any(|&col| match table.column(col) {
+                plan.keys.iter().any(|&col| match table.fact().column(col) {
                     Column::I64(v) => v[r] != v[r - 1],
                     Column::Dict(d) => d.codes()[r] != d.codes()[r - 1],
                     Column::F64(_) => unreachable!("bind rejects float keys"),
@@ -719,8 +729,8 @@ fn generated_aggregates_cover_the_edges() {
         let found = Reference.execute(&table, &plan).unwrap().rows();
         let count = Plan { keys: vec![], aggs: vec![BoundAgg::Count], ..plan.clone() };
         let nothing_passes = Reference.execute(&table, &count).unwrap().rows() == [[Value::I64(0)]];
-        let is_string = |col: &usize| matches!(table.column(*col), Column::Dict(_));
-        let possible: f64 = plan.keys.iter().fold(1.0, |n, &col| match table.column(col) {
+        let is_string = |col: &usize| matches!(table.fact().column(*col), Column::Dict(_));
+        let possible: f64 = plan.keys.iter().fold(1.0, |n, &col| match table.fact().column(col) {
             Column::Dict(d) => n * d.values().len() as f64,
             _ => n,
         });
@@ -749,7 +759,7 @@ fn generated_aggregates_cover_the_edges() {
             ("five aggregates", plan.aggs.len() == 5),
             ("one column twice", (1..columns.len()).any(|i| columns[..i].contains(&columns[i]))),
             ("the filtered column", columns.contains(&filter)),
-            ("nothing passes", table.rows() > 0 && nothing_passes),
+            ("nothing passes", table.fact().rows() > 0 && nothing_passes),
             // The neutral value, which must not look like a missing one.
             ("minimum of MAX", is_result(i64::MAX, |agg| matches!(agg, BoundAgg::Min(..)))),
             ("maximum of MIN", is_result(i64::MIN, |agg| matches!(agg, BoundAgg::Max(..)))),
@@ -875,7 +885,7 @@ fn generated_expressions_cover_the_edges() {
             let count = Plan { keys: vec![], aggs: vec![BoundAgg::Count], ..plan.clone() };
             let found = Reference.execute(&table, &count).unwrap();
             if let [row] = &found.rows()[..]
-                && row[0] != Value::I64(table.rows() as i64)
+                && row[0] != Value::I64(table.fact().rows() as i64)
             {
                 seen.insert("some rows pass, some fail".to_owned());
             }
@@ -940,7 +950,7 @@ fn generated_nulls_cover_the_edges() {
         };
         bound += 1;
         let columns = plan.output.len();
-        let nullable = |col: usize| table.has_nulls(col);
+        let nullable = |col: usize| table.fact().has_nulls(col);
         if let Some(filter) = &plan.filter {
             walk(filter, &nullable, &mut seen);
         }
@@ -960,7 +970,9 @@ fn generated_nulls_cover_the_edges() {
             | BoundAgg::Max(col, _)
             | BoundAgg::Avg(col, _) => Some(col),
         })) {
-            if (0..table.rows()).all(|row| !table.is_valid(col, row)) && table.rows() > 0 {
+            if (0..table.fact().rows()).all(|row| !table.fact().is_valid(col, row))
+                && table.fact().rows() > 0
+            {
                 seen.insert("a column read that is all null".to_owned());
             }
         }
@@ -969,4 +981,134 @@ fn generated_nulls_cover_the_edges() {
     // Comparisons, arithmetic, and, or and not over nullable columns; null keys and null
     // aggregates in results; a key or aggregate column of nothing but nulls.
     assert_eq!(seen.len(), 8, "only generated: {seen:#?}");
+}
+
+/// What the backends are checked on over several tables. `Reference` runs every case.
+#[test]
+fn generated_stars_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    let mut bound = 0;
+    for seed in SEEDS {
+        let Case { table, query } = Case::star(seed);
+        let fact = table.fact();
+        for d in 0.. {
+            let Ok(foreign_key) = fact.index_of(&format!("fk{d}")) else { break };
+            let dimension = table.dimension(&format!("d{d}")).expect("each foreign key has one");
+            let key = dimension.index_of("key").expect("each dimension has a key");
+            let text = |d: &DictColumn, code: u32| d.values()[code as usize].clone();
+            let (members, foreign): (BTreeSet<String>, Vec<String>) =
+                match (dimension.column(key), fact.column(foreign_key)) {
+                    (Column::I64(keys), Column::I64(foreign)) => {
+                        let members = (0..dimension.rows())
+                            .filter(|&row| dimension.is_valid(key, row))
+                            .map(|row| keys[row].to_string());
+                        (members.collect(), foreign.iter().map(i64::to_string).collect())
+                    }
+                    (Column::Dict(keys), Column::Dict(foreign)) => {
+                        let members = (0..dimension.rows())
+                            .filter(|&row| dimension.is_valid(key, row))
+                            .map(|row| text(keys, keys.codes()[row]));
+                        let foreign = foreign.codes().iter().map(|&code| text(foreign, code));
+                        (members.collect(), foreign.collect())
+                    }
+                    _ => panic!("seed {seed}: a key and its foreign key of two types"),
+                };
+            seen.insert(format!("{:?} keys", fact.column(foreign_key).data_type()));
+            let valid = |row: usize| fact.is_valid(foreign_key, row);
+            let found =
+                (0..fact.rows()).filter(|&row| valid(row) && members.contains(&foreign[row]));
+            let found = found.count();
+            seen.insert(match found {
+                _ if fact.rows() == 0 => "no fact rows".to_owned(),
+                0 => "every fact row misses".to_owned(),
+                found if found == fact.rows() => "no fact row misses".to_owned(),
+                _ => "some fact rows miss".to_owned(),
+            });
+            if fact.has_nulls(foreign_key) {
+                seen.insert("a null foreign key".to_owned());
+            }
+            if members.is_empty() {
+                seen.insert("an empty dimension".to_owned());
+            }
+        }
+        let plan = match bind(&table, &query) {
+            Ok(plan) => plan,
+            Err(Error::Overflow(_)) => continue,
+            Err(e) => panic!("seed {seed}: {e}"),
+        };
+        bound += 1;
+        let dimension = |col: usize| table.name(col).split_once('.').map(|(d, _)| d.to_owned());
+        let mut read = vec![];
+        if let Some(filter) = &plan.filter {
+            let mut columns = vec![];
+            columns_of(filter, &mut columns);
+            if columns.iter().any(|&col| dimension(col).is_some()) {
+                seen.insert("an attribute in a filter".to_owned());
+            }
+            read.extend(columns);
+        }
+        let aggregated = plan.aggs.iter().filter_map(|agg| match *agg {
+            BoundAgg::Count => None,
+            BoundAgg::Sum(col, _)
+            | BoundAgg::Min(col, _)
+            | BoundAgg::Max(col, _)
+            | BoundAgg::Avg(col, _) => Some(col),
+        });
+        let aggregated: Vec<usize> = aggregated.collect();
+        if aggregated.iter().any(|&col| dimension(col).is_some()) {
+            seen.insert("an attribute aggregated".to_owned());
+        }
+        if plan.keys.iter().any(|&col| dimension(col).is_some()) {
+            seen.insert("an attribute as a key".to_owned());
+        }
+        read.extend(aggregated.iter().chain(&plan.keys));
+        if read.iter().any(|&col| table.name(col).ends_with(".key")) {
+            seen.insert("a dimension's key read".to_owned());
+        }
+        let dimensions: BTreeSet<String> = read.iter().filter_map(|&col| dimension(col)).collect();
+        if dimensions.len() > 1 {
+            seen.insert("two dimensions in one query".to_owned());
+        }
+        let result = Reference
+            .execute(&table, &plan)
+            .unwrap_or_else(|e| panic!("seed {seed}: reference failed: {e}"));
+        for (i, &col) in plan.keys.iter().enumerate() {
+            if dimension(col).is_some() && result.validity(i).is_some() {
+                seen.insert("a null attribute key in a result".to_owned());
+            }
+        }
+    }
+    assert!(bound * 2 >= SEEDS.end as usize, "only {bound} of {} bind", SEEDS.end);
+    // Integer and string keys; no fact rows, and none, every or some missing their member;
+    // a null foreign key; an empty dimension; an attribute in a filter, aggregated and as a
+    // key; a dimension's key read; two dimensions in one query; a null attribute key.
+    assert_eq!(seen.len(), 14, "only generated: {seen:#?}");
+}
+
+fn columns_of(pred: &BoundPred, columns: &mut Vec<usize>) {
+    fn expr(node: &BoundExpr, columns: &mut Vec<usize>) {
+        match node {
+            BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => columns.push(*col),
+            BoundExpr::Arith { left, right, .. } => {
+                expr(left, columns);
+                expr(right, columns);
+            }
+            BoundExpr::ToF64(inner) => expr(inner, columns),
+            BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => {}
+        }
+    }
+    match pred {
+        BoundPred::CmpI64 { col, .. }
+        | BoundPred::CmpF64 { col, .. }
+        | BoundPred::CodeEq { col, .. } => columns.push(*col),
+        BoundPred::Compare { left, right, .. } => {
+            expr(left, columns);
+            expr(right, columns);
+        }
+        BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+            columns_of(a, columns);
+            columns_of(b, columns);
+        }
+        BoundPred::Not(a) => columns_of(a, columns),
+    }
 }

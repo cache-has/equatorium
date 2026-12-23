@@ -3,11 +3,12 @@
 //! Its job is to be obviously correct, not fast. Every other backend is tested
 //! by comparing its output to this one, so resist optimising it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::asterism::KeyValue;
 use crate::{
-    ArithOp, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Error, NumType, Plan,
-    ResultSet, Table, Value,
+    ArithOp, Asterism, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Error, NumType,
+    Plan, ResultSet, Table, Value,
 };
 
 pub struct Reference;
@@ -29,10 +30,11 @@ impl Backend for Reference {
         "reference"
     }
 
-    fn execute(&self, table: &Table, plan: &Plan) -> Result<ResultSet, Error> {
+    fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
+        let table = &Cells::new(asterism);
         let mut groups: BTreeMap<Vec<Option<i64>>, Vec<Acc>> = BTreeMap::new();
 
-        for row in 0..table.rows() {
+        for row in 0..asterism.fact().rows() {
             // Only a filter that is true passes a row; false and unknown do not.
             if let Some(pred) = &plan.filter
                 && truth(table, pred, row)? != Some(true)
@@ -54,14 +56,15 @@ impl Backend for Reference {
         let rows = groups
             .into_iter()
             .map(|(key, accs)| {
-                let keys =
-                    plan.keys.iter().zip(key).map(|(&col, part)| match (part, table.column(col)) {
+                let keys = plan.keys.iter().zip(key).map(|(&col, part)| {
+                    match (part, asterism.column(col)) {
                         (None, _) => Value::Null,
                         (Some(code), Column::Dict(d)) => {
                             Value::Str(d.values()[code as usize].clone())
                         }
                         (Some(part), _) => Value::I64(part),
-                    });
+                    }
+                });
                 keys.chain(accs.into_iter().map(finish)).collect()
             })
             .collect();
@@ -70,8 +73,42 @@ impl Backend for Reference {
     }
 }
 
+/// Where a column's value for a fact row is. A dimension's row is found through a map of
+/// its keys made per query, not through anything `Asterism` keeps, so that the join the
+/// other backends read is checked here rather than trusted.
+struct Cells<'a> {
+    asterism: &'a Asterism,
+    members: Vec<HashMap<KeyValue<'a>, usize>>,
+}
+
+impl<'a> Cells<'a> {
+    fn new(asterism: &'a Asterism) -> Self {
+        let members = asterism.dimensions().iter().map(|dimension| {
+            let table = &dimension.table;
+            (0..table.rows())
+                .filter_map(|row| Some((KeyValue::at(table, dimension.key, row)?, row)))
+                .collect()
+        });
+        Self { asterism, members: members.collect() }
+    }
+
+    /// The table, column and row that hold a column's value for a fact row: `None` if
+    /// the column is a dimension's and the fact row has no member there.
+    fn at(&self, col: usize, row: usize) -> Option<(&'a Table, usize, usize)> {
+        match self.asterism.source(col) {
+            (None, col) => Some((self.asterism.fact(), col, row)),
+            (Some(d), col) => {
+                let dimension = &self.asterism.dimensions()[d];
+                let key = KeyValue::at(self.asterism.fact(), dimension.foreign_key, row)?;
+                Some((&dimension.table, col, *self.members[d].get(&key)?))
+            }
+        }
+    }
+}
+
 /// `None` for a null: all rows whose key is null form one group.
-fn key_part(table: &Table, col: usize, row: usize) -> Option<i64> {
+fn key_part(table: &Cells, col: usize, row: usize) -> Option<i64> {
+    let (table, col, row) = table.at(col, row)?;
     if !table.is_valid(col, row) {
         return None;
     }
@@ -83,21 +120,23 @@ fn key_part(table: &Table, col: usize, row: usize) -> Option<i64> {
 }
 
 /// `None` where the row has no value.
-fn i64_at(table: &Table, col: usize, row: usize) -> Option<i64> {
+fn i64_at(table: &Cells, col: usize, row: usize) -> Option<i64> {
+    let (table, col, row) = table.at(col, row)?;
     match table.column(col) {
         Column::I64(v) => table.is_valid(col, row).then(|| v[row]),
         _ => unreachable!("bind checked this column is I64"),
     }
 }
 
-fn f64_at(table: &Table, col: usize, row: usize) -> Option<f64> {
+fn f64_at(table: &Cells, col: usize, row: usize) -> Option<f64> {
+    let (table, col, row) = table.at(col, row)?;
     match table.column(col) {
         Column::F64(v) => table.is_valid(col, row).then(|| v[row]),
         _ => unreachable!("bind checked this column is F64"),
     }
 }
 
-fn num_at(table: &Table, col: usize, ty: NumType, row: usize) -> Option<f64> {
+fn num_at(table: &Cells, col: usize, ty: NumType, row: usize) -> Option<f64> {
     match ty {
         NumType::I64 => i64_at(table, col, row).map(|v| v as f64),
         NumType::F64 => f64_at(table, col, row),
@@ -118,7 +157,7 @@ fn compare<T: PartialOrd>(op: CmpOp, a: T, b: T) -> bool {
 /// Three-valued (Codd 1979): `None` is unknown, which a comparison is when a value it
 /// reads is null. The plan is evaluated as written, `Not` and all, so that the rewrite
 /// the other backends run is checked here rather than trusted.
-fn truth(table: &Table, pred: &BoundPred, row: usize) -> Result<Option<bool>, Error> {
+fn truth(table: &Cells, pred: &BoundPred, row: usize) -> Result<Option<bool>, Error> {
     Ok(match pred {
         BoundPred::CmpI64 { col, op, value } => {
             i64_at(table, *col, row).map(|v| compare(*op, v, *value))
@@ -127,10 +166,11 @@ fn truth(table: &Table, pred: &BoundPred, row: usize) -> Result<Option<bool>, Er
             f64_at(table, *col, row).map(|v| compare(*op, v, *value))
         }
         BoundPred::CodeEq { col, code, negated } => {
-            let Column::Dict(d) = table.column(*col) else {
+            let Some((table, col, row)) = table.at(*col, row) else { return Ok(None) };
+            let Column::Dict(d) = table.column(col) else {
                 unreachable!("bind checked this column is dictionary-encoded")
             };
-            table.is_valid(*col, row).then(|| (Some(d.codes()[row]) == *code) != *negated)
+            table.is_valid(col, row).then(|| (Some(d.codes()[row]) == *code) != *negated)
         }
         BoundPred::Compare { left, op, right } => match left.ty() {
             NumType::I64 => {
@@ -160,7 +200,7 @@ fn truth(table: &Table, pred: &BoundPred, row: usize) -> Result<Option<bool>, Er
 /// `None` if a column it reads is null. Checked, though `bind` proved that no operation
 /// overflows on the rows with values: if that proof is wrong, this errors where the
 /// other backends compute, and the harness sees them disagree.
-fn eval_i64(table: &Table, expr: &BoundExpr, row: usize) -> Result<Option<i64>, Error> {
+fn eval_i64(table: &Cells, expr: &BoundExpr, row: usize) -> Result<Option<i64>, Error> {
     Ok(match expr {
         BoundExpr::ColumnI64(col) => i64_at(table, *col, row),
         BoundExpr::LiteralI64(v) => Some(*v),
@@ -180,7 +220,7 @@ fn eval_i64(table: &Table, expr: &BoundExpr, row: usize) -> Result<Option<i64>, 
     })
 }
 
-fn eval_f64(table: &Table, expr: &BoundExpr, row: usize) -> Result<Option<f64>, Error> {
+fn eval_f64(table: &Cells, expr: &BoundExpr, row: usize) -> Result<Option<f64>, Error> {
     Ok(match expr {
         BoundExpr::ColumnF64(col) => f64_at(table, *col, row),
         BoundExpr::LiteralF64(v) => Some(*v),
@@ -212,14 +252,14 @@ fn init(agg: &BoundAgg) -> Acc {
 }
 
 /// A null value is skipped: it changes neither the state nor its count of values.
-fn update(table: &Table, acc: &mut Acc, agg: &BoundAgg, row: usize) -> Result<(), Error> {
+fn update(table: &Cells, acc: &mut Acc, agg: &BoundAgg, row: usize) -> Result<(), Error> {
     match (acc, agg) {
         (Acc::Count(n), BoundAgg::Count) => *n += 1,
         (Acc::SumI64 { sum, n }, BoundAgg::Sum(col, _)) => {
             if let Some(v) = i64_at(table, *col, row) {
-                *sum = sum
-                    .checked_add(v)
-                    .ok_or_else(|| Error::Overflow(format!("sum({})", table.name(*col))))?;
+                *sum = sum.checked_add(v).ok_or_else(|| {
+                    Error::Overflow(format!("sum({})", table.asterism.name(*col)))
+                })?;
                 *n += 1;
             }
         }
