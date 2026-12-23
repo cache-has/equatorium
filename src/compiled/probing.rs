@@ -74,7 +74,7 @@ impl ProbingLoop {
         assert_eq!(key.layout(), self.layout);
         assert_eq!(key.rows(), table.rows());
         let bytes = table.rows() * size_of::<i64>();
-        let columns = addresses(table, &row.columns, &row.shape.kinds);
+        let columns = addresses(table, &row.columns, &row.shape.kinds, &row.shape.nullable);
         let key_columns = key.column_arguments();
         let mut groups = HashGroups::new(key, self.row.group_words(), expected);
         let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
@@ -84,17 +84,19 @@ impl ProbingLoop {
             let mask = groups.mask();
             let mut room = groups.room();
             let slots = groups.words_mut().as_mut_ptr();
-            // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes
-            // from each column of 8-byte values, and half as many from each column of
-            // u32 codes. `addresses` and the assertions above checked that all have
-            // that many rows, and are of the kinds that the code was generated for.
-            // There is a literal for each comparison of the shape, and `key_columns`
-            // describes each column of a key with the layout of the code. The loop
-            // starts at `at`, which is 0 or a row it returned. Slots are as wide as
-            // the code has them, and every index is masked with their number less
-            // one, a power of two less one, so it stays inside. It writes only to slots, to
-            // `room`, and if it collects rows first to `positions`, at most `BATCH_ROWS`
-            // of them, which is its length then.
+            // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
+            // column of 8-byte values, and half as many from each column of u32 codes.
+            // `addresses` and the assertions above checked that all have that many rows, and
+            // are of the kinds that the code was generated for. For each column that the shape
+            // or the layout has with nulls, it reads the word of each row's bit from a validity
+            // of a bit per row: `addresses` checked those of the row's columns, and a key's
+            // come from its table, whose validity has a bit for every row. There is a literal
+            // for each comparison of the shape, and `key_columns` describes each column of a
+            // key with the layout of the code. The loop starts at `at`, which is 0 or a row it
+            // returned. Slots are as wide as the code has them, and every index is masked with
+            // their number less one, a power of two less one, so it stays inside. It writes
+            // only to slots, to `room`, and if it collects rows first to `positions`, at most
+            // `BATCH_ROWS` of them, which is its length then.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
                 let (key_columns, positions) = (key_columns.as_ptr(), positions.as_mut_ptr());

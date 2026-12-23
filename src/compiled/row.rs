@@ -6,7 +6,7 @@ use cranelift::prelude::*;
 use super::aggregates::{Output, State, StateCode, results, states};
 use super::columns::{Columns, Kind, LoadedColumns};
 use super::filter::Condition;
-use crate::{Plan, Value as ResultValue};
+use crate::{Plan, Table, Value as ResultValue};
 
 /// The filter and aggregates of a plan.
 pub struct Row {
@@ -22,6 +22,8 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowShape {
     pub kinds: Vec<Kind>,
+    /// For each of the columns, whether it has nulls.
+    pub nullable: Vec<bool>,
     condition: Condition,
     states: Vec<State>,
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
@@ -35,12 +37,13 @@ pub struct RowShape {
 
 impl Row {
     /// `None` if there are too many different aggregates.
-    pub fn of(plan: &Plan) -> Option<Self> {
+    pub fn of(plan: &Plan, table: &Table) -> Option<Self> {
         let mut columns = Columns::default();
-        let (condition, literals) = Condition::new(plan, &mut columns);
-        let (states, outputs) = states(plan, &mut columns)?;
+        let (condition, literals) = Condition::new(plan, table, &mut columns);
+        let (states, outputs) = states(plan, table, &mut columns)?;
         let Columns { in_table, kinds } = columns;
-        let shape = RowShape { kinds, condition, states, skips: false, split: false };
+        let nullable = in_table.iter().map(|&col| table.has_nulls(col)).collect();
+        let shape = RowShape { kinds, nullable, condition, states, skips: false, split: false };
         Some(Self { shape, columns: in_table, literals, outputs })
     }
 
@@ -100,6 +103,15 @@ pub struct FilteredRow {
     pub passes: Option<ir::Value>,
     /// Of the columns that the filter read.
     values: Vec<Option<ir::Value>>,
+    /// Whether they have values, of those the filter asked.
+    valid: Vec<Option<Option<ir::Value>>>,
+}
+
+impl FilteredRow {
+    /// A row of which nothing has been read yet.
+    fn unread(at: ir::Value, columns: usize) -> Self {
+        FilteredRow { at, passes: None, values: vec![None; columns], valid: vec![None; columns] }
+    }
 }
 
 impl<'a> RowCode<'a> {
@@ -114,7 +126,7 @@ impl<'a> RowCode<'a> {
     ) -> Self {
         Self {
             condition: &shape.condition,
-            columns: LoadedColumns::new(b, &shape.kinds, columns),
+            columns: LoadedColumns::new(b, &shape.kinds, &shape.nullable, columns),
             literals: shape.condition.emit_literals(b, literals),
             states: StateCode::new(b, &shape.states, one_group),
             skips: shape.skips,
@@ -198,7 +210,7 @@ impl<'a> RowCode<'a> {
         let place = b.ins().iadd(positions, offset);
         let at = b.ins().load(pointer, memory, place, 0);
         let after = b.ins().iadd_imm_s(position, 1);
-        let row = FilteredRow { at, passes: None, values: vec![None; self.columns.len()] };
+        let row = FilteredRow::unread(at, self.columns.len());
         Collected { row, at, go_on: take, after, states, at_done }
     }
 
@@ -212,21 +224,25 @@ impl<'a> RowCode<'a> {
         arguments: &[ir::BlockArg],
     ) -> FilteredRow {
         if *self.condition == Condition::Always {
-            return FilteredRow { at, passes: None, values: vec![None; self.columns.len()] };
+            return FilteredRow::unread(at, self.columns.len());
         }
         let mut values = vec![None; self.columns.len()];
         let mut value_of = |b: &mut FunctionBuilder, column: usize| {
             *values[column].get_or_insert_with(|| self.columns.emit_value(b, column, at))
         };
+        let mut valid = vec![None; self.columns.len()];
+        let mut valid_of = |b: &mut FunctionBuilder, column: usize| {
+            *valid[column].get_or_insert_with(|| self.columns.emit_valid(b, column, at))
+        };
         let mut literals = self.literals.iter().copied();
-        let passes = self.condition.emit(b, &mut value_of, &mut literals);
+        let passes = self.condition.emit(b, &mut value_of, &mut valid_of, &mut literals);
         if !self.skips {
-            return FilteredRow { at, passes: Some(passes), values };
+            return FilteredRow { at, passes: Some(passes), values, valid };
         }
         let passed = b.create_block();
         b.ins().brif(passes, passed, &[], head, arguments);
         b.switch_to_block(passed);
-        FilteredRow { at, passes: None, values }
+        FilteredRow { at, passes: None, values, valid }
     }
 
     /// The count and states of a group after the row, and which sums overflowed, if there
@@ -242,6 +258,9 @@ impl<'a> RowCode<'a> {
         let value_of = |b: &mut FunctionBuilder, column: usize| {
             row.values[column].unwrap_or_else(|| self.columns.emit_value(b, column, row.at))
         };
-        self.states.update(b, row.passes, value_of, old)
+        let valid_of = |b: &mut FunctionBuilder, column: usize| {
+            row.valid[column].unwrap_or_else(|| self.columns.emit_valid(b, column, row.at))
+        };
+        self.states.update(b, row.passes, value_of, valid_of, old)
     }
 }

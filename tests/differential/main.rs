@@ -71,6 +71,11 @@ fn vectorised_agrees_with_reference_on_nulls() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_nulls() {
+    assert_agrees(&Compiled, Case::nulls, SEEDS);
+}
+
+#[test]
 fn compiled_agrees_with_reference_on_expressions() {
     assert_agrees(&Compiled, Case::expressions, SEEDS);
 }
@@ -138,17 +143,18 @@ fn vectorised_agrees_with_reference_on_sums_by_mixed_columns() {
 fn an_engine_agrees_with_reference_in_every_mode() {
     let engine = Engine::new().unwrap();
     let mut chosen = BTreeSet::new();
-    let shapes: [Generator; 5] = [
+    let shapes: [Generator; 6] = [
         Case::any_filter,
         Case::sum_by_strings,
         Case::sum_by_mixed,
         Case::several_aggregates,
         Case::expressions,
+        Case::nulls,
     ];
     for seed in SEEDS {
         for (shape, generate) in shapes.into_iter().enumerate() {
-            // Each shape takes every fifth seed, to keep the test short.
-            if seed % 5 != shape as u64 {
+            // Each shape takes every sixth seed, to keep the test short.
+            if seed % 6 != shape as u64 {
                 continue;
             }
             let Case { table, query } = generate(seed);

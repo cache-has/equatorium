@@ -131,12 +131,9 @@ impl Engine {
     }
 
     fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        // An aggregate takes at most one state, so up to 64 of them are always supported.
-        if plan.aggs.len() > 64 && supported(plan).is_err() {
-            return interpret(table, plan);
-        }
-        // The compiled backend does not run a table with nulls yet.
-        if table.any_nulls() {
+        // An aggregate takes at most two states, its own and a count of its column's values
+        // where the column has nulls, so up to 32 of them are always supported.
+        if plan.aggs.len() > 32 && supported(plan, table).is_err() {
             return interpret(table, plan);
         }
         let mut history = self.history.borrow_mut();

@@ -33,10 +33,18 @@ impl Columns {
     }
 }
 
-/// The addresses that `LoadedColumns::new` expects. Checks what generated code for these
-/// kinds relies on: each column is of its kind and has as many rows as the table.
-pub fn addresses(table: &Table, columns: &[usize], kinds: &[Kind]) -> Vec<*const u8> {
+/// The addresses that `LoadedColumns::new` expects: of each column, then of the validity
+/// of each that `nullable` marks. Checks what generated code for these kinds relies on:
+/// each column is of its kind and has as many rows as the table, and has a validity, a bit
+/// for each row, where it is marked.
+pub fn addresses(
+    table: &Table,
+    columns: &[usize],
+    kinds: &[Kind],
+    nullable: &[bool],
+) -> Vec<*const u8> {
     assert_eq!(columns.len(), kinds.len());
+    assert_eq!(columns.len(), nullable.len());
     let address = |(&col, kind): (&usize, &Kind)| {
         let column = table.column(col);
         assert_eq!(column.len(), table.rows());
@@ -47,23 +55,72 @@ pub fn addresses(table: &Table, columns: &[usize], kinds: &[Kind]) -> Vec<*const
             _ => unreachable!("the plan was bound to a table with other column types"),
         }
     };
-    columns.iter().zip(kinds).map(address).collect()
+    let validity =
+        columns.iter().zip(nullable).filter(|&(_, &nullable)| nullable).map(|(&col, _)| {
+            let words = table.validity_words(col).expect("the column has nulls, as the shape says");
+            assert_eq!(words.len(), table.rows().div_ceil(64));
+            words.as_ptr().cast()
+        });
+    columns.iter().zip(kinds).map(address).chain(validity).collect()
+}
+
+/// In generated code: 1 if the row whose 8-byte values are `at` bytes into their columns
+/// has a value, as an `i8`, from the validity at `words`.
+pub fn emit_valid(b: &mut FunctionBuilder, words: ir::Value, at: ir::Value) -> ir::Value {
+    let row = b.ins().ushr_imm_u(at, 3);
+    // The word of 64 rows, 8 bytes each: `row / 64 * 8`.
+    let word_at = b.ins().ushr_imm_u(at, 9);
+    let word_at = b.ins().ishl_imm_u(word_at, 3);
+    let address = b.ins().iadd(words, word_at);
+    let word = b.ins().load(types::I64, MemFlagsData::trusted(), address, 0);
+    let place = b.ins().band_imm_u(row, 63);
+    let bit = b.ins().ushr(word, place);
+    let bit = b.ins().band_imm_u(bit, 1);
+    b.ins().ireduce(types::I8, bit)
 }
 
 /// In generated code: the address and kind of each column.
 pub struct LoadedColumns<'a> {
     addresses: Vec<ir::Value>,
     kinds: &'a [Kind],
+    /// Of the validity of each column that has nulls.
+    validity: Vec<Option<ir::Value>>,
 }
 
 impl<'a> LoadedColumns<'a> {
     /// Before the loop: loads the addresses from the list at `addresses`.
-    pub fn new(b: &mut FunctionBuilder, kinds: &'a [Kind], addresses: ir::Value) -> Self {
+    pub fn new(
+        b: &mut FunctionBuilder,
+        kinds: &'a [Kind],
+        nullable: &[bool],
+        addresses: ir::Value,
+    ) -> Self {
         let pointer = b.func.dfg.value_type(addresses);
-        let offsets = (0..kinds.len()).map(|i| (i * size_of::<*const u8>()) as i32);
-        let addresses =
-            offsets.map(|offset| b.ins().load(pointer, MemFlagsData::trusted(), addresses, offset));
-        Self { addresses: addresses.collect(), kinds }
+        let mut load = |i: usize| {
+            let offset = (i * size_of::<*const u8>()) as i32;
+            b.ins().load(pointer, MemFlagsData::trusted(), addresses, offset)
+        };
+        let columns = (0..kinds.len()).map(&mut load).collect();
+        let mut next = kinds.len();
+        let validity = (nullable.iter())
+            .map(|&nullable| {
+                nullable.then(|| {
+                    next += 1;
+                    load(next - 1)
+                })
+            })
+            .collect();
+        Self { addresses: columns, kinds, validity }
+    }
+
+    /// 1 if the row has a value in the column, as an `i8`; `None` if the column has no nulls.
+    pub fn emit_valid(
+        &self,
+        b: &mut FunctionBuilder,
+        column: usize,
+        at: ir::Value,
+    ) -> Option<ir::Value> {
+        self.validity[column].map(|words| emit_valid(b, words, at))
     }
 
     pub fn len(&self) -> usize {

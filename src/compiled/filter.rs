@@ -130,13 +130,57 @@ impl Expression {
 
 impl Condition {
     /// Also the literals, from left to right: a float as its bits, a string as its code.
-    pub fn new(plan: &Plan, columns: &mut Columns) -> (Self, Vec<i64>) {
+    /// On a table with nulls, from the filter with its `Not`s on the comparisons
+    /// (`BoundPred::with_not_at_comparisons`): a comparison, or its negation, then passes a
+    /// row only if every column it reads has a value there.
+    pub fn new(plan: &Plan, table: &Table, columns: &mut Columns) -> (Self, Vec<i64>) {
         let mut literals = vec![];
         let condition = match &plan.filter {
             None => Condition::Always,
+            Some(pred) if table.any_nulls() => {
+                Self::of(&pred.with_not_at_comparisons(), columns, &mut literals)
+            }
             Some(pred) => Self::of(pred, columns, &mut literals),
         };
         (condition, literals)
+    }
+
+    /// The columns a comparison reads.
+    fn compared(&self, columns: &mut Vec<usize>) {
+        fn expr(node: &Expression, columns: &mut Vec<usize>) {
+            match node {
+                Expression::Column(column) => columns.push(*column),
+                Expression::Literal(_) => {}
+                Expression::Arith(_, _, x, y) => {
+                    expr(x, columns);
+                    expr(y, columns);
+                }
+                Expression::ToF64(x) => expr(x, columns),
+            }
+        }
+        match self {
+            Condition::Compare { column, .. } => columns.push(*column),
+            Condition::Computed { left, right, .. } => {
+                expr(left, columns);
+                expr(right, columns);
+            }
+            _ => unreachable!("only a comparison is asked"),
+        }
+    }
+
+    /// `holds` where every column the comparison reads has a value, else 0.
+    fn where_valid(
+        &self,
+        b: &mut FunctionBuilder,
+        holds: ir::Value,
+        valid_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> Option<ir::Value>,
+    ) -> ir::Value {
+        let mut columns = vec![];
+        self.compared(&mut columns);
+        columns.into_iter().fold(holds, |holds, column| match valid_of(b, column) {
+            Some(valid) => b.ins().band(holds, valid),
+            None => holds,
+        })
     }
 
     fn of(pred: &BoundPred, columns: &mut Columns, literals: &mut Vec<i64>) -> Self {
@@ -204,15 +248,53 @@ impl Condition {
         }
     }
 
-    /// 1 if the row passes, else 0, as an `i8`. `value_of` gives the value of a column.
+    /// 1 if the row passes, else 0, as an `i8`. `value_of` gives the value of a column,
+    /// `valid_of` whether it has one, if it can be null.
     pub fn emit(
+        &self,
+        b: &mut FunctionBuilder,
+        value_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> ir::Value,
+        valid_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> Option<ir::Value>,
+        literals: &mut impl Iterator<Item = ir::Value>,
+    ) -> ir::Value {
+        match self {
+            Condition::Always => b.ins().iconst(types::I8, 1),
+            Condition::Compare { .. } | Condition::Computed { .. } => {
+                let holds = self.emit_comparison(b, value_of, literals);
+                self.where_valid(b, holds, valid_of)
+            }
+            Condition::And(x, y) => {
+                let [x, y] = [x, y].map(|side| side.emit(b, value_of, valid_of, literals));
+                b.ins().band(x, y)
+            }
+            Condition::Or(x, y) => {
+                let [x, y] = [x, y].map(|side| side.emit(b, value_of, valid_of, literals));
+                b.ins().bor(x, y)
+            }
+            // A negated comparison passes where it has values and does not hold. Above a
+            // join `Not` is only on a table without nulls (`Condition::new`).
+            Condition::Not(x)
+                if matches!(**x, Condition::Compare { .. } | Condition::Computed { .. }) =>
+            {
+                let holds = x.emit_comparison(b, value_of, literals);
+                let fails = b.ins().bxor_imm_u(holds, 1);
+                x.where_valid(b, fails, valid_of)
+            }
+            Condition::Not(x) => {
+                let x = x.emit(b, value_of, valid_of, literals);
+                b.ins().bxor_imm_u(x, 1)
+            }
+        }
+    }
+
+    /// 1 if a comparison holds on the values, as an `i8`, whether or not they are null.
+    fn emit_comparison(
         &self,
         b: &mut FunctionBuilder,
         value_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> ir::Value,
         literals: &mut impl Iterator<Item = ir::Value>,
     ) -> ir::Value {
         match self {
-            Condition::Always => b.ins().iconst(types::I8, 1),
             Condition::Compare { kind, op, column } => {
                 let value = value_of(b, *column);
                 let literal = literals.next().expect("`emit_literals` loaded one per comparison");
@@ -220,18 +302,6 @@ impl Condition {
                     Kind::F64 => b.ins().fcmp(float_condition(*op), value, literal),
                     Kind::I64 | Kind::Code => b.ins().icmp(integer_condition(*op), value, literal),
                 }
-            }
-            Condition::And(x, y) => {
-                let [x, y] = [x, y].map(|side| side.emit(b, value_of, literals));
-                b.ins().band(x, y)
-            }
-            Condition::Or(x, y) => {
-                let [x, y] = [x, y].map(|side| side.emit(b, value_of, literals));
-                b.ins().bor(x, y)
-            }
-            Condition::Not(x) => {
-                let x = x.emit(b, value_of, literals);
-                b.ins().bxor_imm_u(x, 1)
             }
             Condition::Computed { op, ty, left, right } => {
                 let left = left.emit(b, value_of, literals);
@@ -241,6 +311,7 @@ impl Condition {
                     NumType::I64 => b.ins().icmp(integer_condition(*op), left, right),
                 }
             }
+            _ => unreachable!("only a comparison is emitted here"),
         }
     }
 }

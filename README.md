@@ -18,8 +18,9 @@ row positions, each selected row gets a group number, then each aggregate loops
 over the selected values. Group numbers come from an array when the group-by
 columns have few possible combinations, and from a hash table otherwise. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparisons and the aggregates built into
-the instructions. It covers every plan with at most 64 different sums, minima, maxima
-and averages. There are two ways to filter. One evaluates the filter without a branch
+the instructions. It covers every plan whose sums, minima, maxima and averages need at
+most 64 states: one for each different aggregate, and one counting the values of each
+column with nulls. There are two ways to filter. One evaluates the filter without a branch
 and then does the same for every row, where one that fails changes nothing. The other
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
@@ -52,7 +53,7 @@ and strings that do not fit start another.
   table starts at a size they fill to an eighth, a quarter from 6 MB, or a half from
   24 MB, and need not grow.
 
-A plan with more than 64 different aggregates returns `Error::Unsupported`.
+A plan whose aggregates need more than 64 states returns `Error::Unsupported`.
 
 A filter compares numbers computed with `+`, `-`, `*` and `/` from columns and
 literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer
@@ -76,11 +77,14 @@ a value. A comparison that reads a null is unknown, and `And`, `Or` and `Not` fo
 three-valued logic; a row passes only if the filter is true. Sums, minima, maxima and
 averages skip nulls, and are null for a group with no values; `Count` counts rows. Rows
 whose key is null form one group, after every value. NaN is a value, not a null.
-`Vectorised` moves every `Not` onto the comparisons first (De Morgan's laws hold in
-three-valued logic), so that each comparison, negated or not, passes only rows whose
-columns have values; an aggregate counts the values of each group to know which are
-null. `Compiled` does not run a table with nulls yet: it returns `Error::Unsupported`,
-and `Auto` interprets such a table.
+On a table with nulls, `Vectorised` and `Compiled` move every `Not` onto the comparisons
+first (De Morgan's laws hold in three-valued logic), so that each comparison, negated or
+not, passes only rows whose columns have values. An aggregate of a column with nulls
+counts the values of each group, to know which are null and what an average divides by.
+A null row holds 0, which changes no sum; minima and maxima skip it. A null key reads as
+a number no value of its column takes, the one after the largest where there is room, and
+sorts after every value. In generated code a column with nulls reads a bit per row, and
+whether a column has nulls is part of the code's shape.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

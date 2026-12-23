@@ -127,6 +127,26 @@ fn only_auto_runs_a_plan_that_cannot_be_compiled() {
     assert!(matches!(compiled, Err(Error::Unsupported(_))));
 }
 
+/// With nulls an aggregate can take two states, its own and a count of its column's
+/// values: 40 aggregates need 80, more than generated code has room for.
+#[test]
+fn auto_interprets_a_plan_of_too_many_states_for_its_nulls() {
+    let rows = 100_000;
+    let valid: Vec<bool> = (0..rows).map(|row| row % 3 > 0).collect();
+    let columns: Vec<_> = (0..40)
+        .map(|i| (format!("x{i}"), Column::I64(vec![1; rows]), Some(valid.clone())))
+        .collect();
+    let query = columns
+        .iter()
+        .fold(Query::new(), |query, (name, ..)| query.aggregate(Aggregate::Sum(name.clone())));
+    let table = Table::with_nulls(columns).unwrap();
+    let plan = bind(&table, &query).unwrap();
+    let engine = Engine::new().unwrap();
+    assert_eq!(engine.execute(&table, &plan, Mode::Auto).unwrap().backend, "vectorised");
+    let compiled = engine.execute(&table, &plan, Mode::Compile);
+    assert!(matches!(compiled, Err(Error::Unsupported(_))));
+}
+
 /// Code generated for a small dictionary must not keep its size: with a larger one it
 /// would write outside an array of the old length, or give two groups one number.
 #[test]

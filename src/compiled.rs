@@ -6,7 +6,8 @@
 //! it can take at most 4096 values; else in a hash table. Where neighbouring
 //! rows mostly share a group, another loop keeps the current group in registers too.
 //!
-//! It covers every plan but those with more than 64 different aggregates.
+//! It covers every plan but those whose aggregates need more than 64 states: one for each
+//! different aggregate, and one counting the values of each column with nulls.
 
 mod aggregates;
 mod codegen;
@@ -138,10 +139,7 @@ impl Codes {
         forced: Option<Loop>,
         expected: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
-        if table.any_nulls() {
-            return Err(unsupported("a table with nulls"));
-        }
-        let mut row = supported(plan)?;
+        let mut row = supported(plan, table)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
         let Loop { skips, keeps_current, split } = forced.unwrap_or_else(choose);
@@ -271,9 +269,10 @@ fn get_or_compile<'a, K: Eq + Hash, V>(
     })
 }
 
-/// This backend covers every plan with at most 64 different aggregates, counts aside.
-pub fn supported(plan: &Plan) -> Result<Row, Error> {
-    Row::of(plan).ok_or_else(|| unsupported("there are over 64 different aggregates"))
+/// This backend covers every plan whose aggregates need at most 64 states: one for each
+/// different aggregate, counts aside, and one counting the values of each column with nulls.
+pub fn supported(plan: &Plan, table: &Table) -> Result<Row, Error> {
+    Row::of(plan, table).ok_or_else(|| unsupported("the aggregates need over 64 states"))
 }
 
 /// Whether the generated loop is likely to beat `Vectorised` once it has been compiled,
@@ -495,7 +494,7 @@ mod tests {
             Column::Dict(DictColumn::from_strs(names).unwrap())
         };
         let floats = (0..rows).map(|row| if row % 50 == 7 { f64::NAN } else { row as f64 / 8.0 });
-        let table = Table::new(vec![
+        let columns = vec![
             ("filter", scattered(100)),
             ("x", scattered(1000)),
             ("y", Column::F64(floats.collect())),
@@ -516,8 +515,20 @@ mod tests {
                         .collect(),
                 ),
             ),
-        ])
-        .unwrap();
+        ];
+        // The same with nulls in every column: scattered, in runs, or all but a few rows.
+        let with_nulls = columns.iter().cloned().enumerate().map(|(i, (name, column))| {
+            let valid = (0..rows).map(|row| match i % 3 {
+                0 => (row * (i as i64 + 3)) % 7 != 0,
+                1 => row / 40 % 3 != 1,
+                _ => row % 97 == 5,
+            });
+            (name, column, Some(valid.collect()))
+        });
+        let tables = [
+            Table::new(columns.clone()).unwrap(),
+            Table::with_nulls(with_nulls.collect()).unwrap(),
+        ];
         let keys: [&[&str]; 9] = [
             &[],
             &["string"],
@@ -543,7 +554,12 @@ mod tests {
             below(100),
             Some(Pred::compare(integers, CmpOp::Lt, Expr::Literal(Literal::I64(150)))),
             // With NaN in `y`.
-            Some(Pred::compare(floats, CmpOp::Gt, number(400.5))),
+            Some(Pred::compare(floats.clone(), CmpOp::Gt, number(400.5))),
+            // Pushed down onto the comparisons where there are nulls.
+            Some(Pred::Not(Box::new(Pred::Or(
+                Box::new(Pred::cmp("filter", CmpOp::Lt, Literal::I64(50))),
+                Box::new(Pred::compare(floats, CmpOp::Lt, number(200.0))),
+            )))),
         ];
         let aggregates: [&[Aggregate]; 5] = [
             &[],
@@ -559,7 +575,7 @@ mod tests {
             &[Aggregate::Sum("x".into()), Aggregate::Sum("large".into())],
         ];
         let mut codes = Codes::default();
-        for key in keys {
+        for (table, key) in tables.iter().flat_map(|table| keys.map(|key| (table, key))) {
             for filter in &filters {
                 for aggregates in aggregates {
                     let mut query = Query::new();
@@ -568,8 +584,8 @@ mod tests {
                     }
                     query = key.iter().fold(query, |query, name| query.group_by(name));
                     query = aggregates.iter().cloned().fold(query, Query::aggregate);
-                    let plan = bind(&table, &query).unwrap();
-                    let expected = Reference.execute(&table, &plan);
+                    let plan = bind(table, &query).unwrap();
+                    let expected = Reference.execute(table, &plan);
                     let loops = [
                         (false, false, false),
                         (false, true, false),
@@ -582,13 +598,14 @@ mod tests {
                         let skips = skips && filter.is_some();
                         let forced = Some(Loop { skips, keeps_current, split });
                         let found =
-                            codes.execute_with(&table, &plan, forced, None).map(|found| found.0);
+                            codes.execute_with(table, &plan, forced, None).map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,
                         };
                         let form = format!("skips {skips}, keeps {keeps_current}, split {split}");
-                        assert!(agrees, "{form}: {query:?}");
+                        let nulls = table.any_nulls();
+                        assert!(agrees, "{form}, nulls {nulls}: {query:?}");
                     }
                 }
             }

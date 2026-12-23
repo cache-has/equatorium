@@ -2,6 +2,10 @@
 //! many rows passed, then one state per sum, minimum and maximum. An average is a sum of
 //! floats, divided by the count in the end.
 //!
+//! A column with nulls adds a state that counts its values, with which a group of none
+//! gives a null and an average divides. A null row holds 0, which changes no sum, so only
+//! minima, maxima and the counts of values look at whether a row has one.
+//!
 //! Every state starts as 0, and a row that fails adds 0 to a sum. For a minimum or
 //! maximum to have a neutral 0 too, its state is not the value but a form of it: an
 //! unsigned number that is larger the larger the value is for a maximum, or the smaller it
@@ -11,7 +15,7 @@ use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
 use super::columns::{self, Columns};
-use crate::{BoundAgg, NumType, Plan, Value as ResultValue};
+use crate::{BoundAgg, NumType, Plan, Table, Value as ResultValue};
 
 /// What generated code fixes about a state. The column is an index into the plan's
 /// `Columns`.
@@ -30,46 +34,59 @@ enum Kind {
     FloatSum(columns::Kind),
     FloatMin,
     FloatMax,
+    /// How many rows that pass have a value in the column.
+    Values,
 }
 
-/// Where the result of an aggregate comes from.
+/// Where the result of an aggregate comes from. The second number is of the state that
+/// counts the values of a column with nulls.
 pub enum Output {
     Count,
-    State(usize),
-    /// A sum, to be divided by the count.
-    Average(usize),
+    State(usize, Option<usize>),
+    /// A sum, to be divided by the count of values, or of rows if there are no nulls.
+    Average(usize, Option<usize>),
 }
 
 /// The states that the aggregates of a plan need, each once, and an output for each
 /// aggregate. `None` if there are more states than the bits that tell which overflowed.
-pub fn states(plan: &Plan, columns: &mut Columns) -> Option<(Vec<State>, Vec<Output>)> {
+pub fn states(
+    plan: &Plan,
+    table: &Table,
+    columns: &mut Columns,
+) -> Option<(Vec<State>, Vec<Output>)> {
     let mut states = vec![];
     let mut state_of = |kind, col, ty| {
         let ty = match ty {
             NumType::I64 => columns::Kind::I64,
             NumType::F64 => columns::Kind::F64,
         };
-        let state = State { kind, column: columns.index_of(col, ty) };
-        states.iter().position(|known| *known == state).unwrap_or_else(|| {
-            states.push(state);
-            states.len() - 1
-        })
+        let mut place = |state: State| {
+            states.iter().position(|known| *known == state).unwrap_or_else(|| {
+                states.push(state);
+                states.len() - 1
+            })
+        };
+        let column = columns.index_of(col, ty);
+        let values = table.has_nulls(col).then(|| place(State { kind: Kind::Values, column }));
+        (place(State { kind, column }), values)
     };
+    let state = |(state, values)| Output::State(state, values);
+    let average = |(state, values)| Output::Average(state, values);
     let outputs = plan.aggs.iter().map(|agg| match *agg {
         BoundAgg::Count => Output::Count,
-        BoundAgg::Sum(col, ty @ NumType::I64) => Output::State(state_of(Kind::Sum, col, ty)),
-        BoundAgg::Min(col, ty @ NumType::I64) => Output::State(state_of(Kind::Min, col, ty)),
-        BoundAgg::Max(col, ty @ NumType::I64) => Output::State(state_of(Kind::Max, col, ty)),
+        BoundAgg::Sum(col, ty @ NumType::I64) => state(state_of(Kind::Sum, col, ty)),
+        BoundAgg::Min(col, ty @ NumType::I64) => state(state_of(Kind::Min, col, ty)),
+        BoundAgg::Max(col, ty @ NumType::I64) => state(state_of(Kind::Max, col, ty)),
         BoundAgg::Sum(col, ty @ NumType::F64) => {
-            Output::State(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+            state(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
         }
-        BoundAgg::Min(col, ty @ NumType::F64) => Output::State(state_of(Kind::FloatMin, col, ty)),
-        BoundAgg::Max(col, ty @ NumType::F64) => Output::State(state_of(Kind::FloatMax, col, ty)),
+        BoundAgg::Min(col, ty @ NumType::F64) => state(state_of(Kind::FloatMin, col, ty)),
+        BoundAgg::Max(col, ty @ NumType::F64) => state(state_of(Kind::FloatMax, col, ty)),
         BoundAgg::Avg(col, ty @ NumType::I64) => {
-            Output::Average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
+            average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
         }
         BoundAgg::Avg(col, ty @ NumType::F64) => {
-            Output::Average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+            average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
         }
     });
     let outputs = outputs.collect();
@@ -83,10 +100,16 @@ pub fn results(
     group: &[i64],
 ) -> impl Iterator<Item = ResultValue> {
     let count = group[0];
+    let values = move |values: Option<usize>| values.map_or(count, |state| group[1 + state]);
     outputs.iter().map(move |output| match *output {
         Output::Count => ResultValue::I64(count),
-        Output::State(i) => states[i].kind.value(group[1 + i]),
-        Output::Average(i) => ResultValue::F64(f64::from_bits(group[1 + i] as u64) / count as f64),
+        Output::State(_, counted) | Output::Average(_, counted) if values(counted) == 0 => {
+            ResultValue::Null
+        }
+        Output::State(i, _) => states[i].kind.value(group[1 + i]),
+        Output::Average(i, counted) => {
+            ResultValue::F64(f64::from_bits(group[1 + i] as u64) / values(counted) as f64)
+        }
     })
 }
 
@@ -105,7 +128,7 @@ impl Kind {
     /// For a minimum or maximum, the number that its form is made with.
     fn constant(self) -> Option<i64> {
         match self {
-            Kind::Sum | Kind::FloatSum(_) => None,
+            Kind::Sum | Kind::FloatSum(_) | Kind::Values => None,
             // The bits that differ between a value and its form.
             Kind::Min => Some(i64::MAX),
             Kind::Max => Some(i64::MIN),
@@ -119,7 +142,7 @@ impl Kind {
     fn value(self, state: i64) -> ResultValue {
         let constant = self.constant().unwrap_or(0);
         match self {
-            Kind::Sum => ResultValue::I64(state),
+            Kind::Sum | Kind::Values => ResultValue::I64(state),
             Kind::Min | Kind::Max => ResultValue::I64(state ^ constant),
             Kind::FloatSum(_) => ResultValue::F64(f64::from_bits(state as u64)),
             Kind::FloatMin => ResultValue::F64(from_order(constant.wrapping_sub(state))),
@@ -184,13 +207,14 @@ impl<'a> StateCode<'a> {
     }
 
     /// The count and states after a row, which changes nothing if it fails. `passes` is
-    /// missing if every row passes. Also a number with a bit set for each state that
-    /// overflowed, if there are sums.
+    /// missing if every row passes. `valid_of` says whether a column with nulls has a value.
+    /// Also a number with a bit set for each state that overflowed, if there are sums.
     pub fn update(
         &self,
         b: &mut FunctionBuilder,
         passes: Option<ir::Value>,
         value_of: impl Fn(&mut FunctionBuilder, usize) -> ir::Value,
+        valid_of: impl Fn(&mut FunctionBuilder, usize) -> Option<ir::Value>,
         old: &[ir::Value],
     ) -> (Vec<ir::Value>, Option<ir::Value>) {
         // All ones if the row passes. Cranelift repeats a comparison before each use of
@@ -216,10 +240,29 @@ impl<'a> StateCode<'a> {
             (Some(passes), None) => b.ins().select(passes, change, self.zero),
             (None, None) => change,
         };
+        // And 0 where the column is null: for the states a null's 0 would change.
+        let keep_value = |b: &mut FunctionBuilder, change, column| {
+            let change = keep(b, change);
+            match valid_of(b, column) {
+                Some(valid) => {
+                    let one = b.ins().uextend(types::I64, valid);
+                    let mask = b.ins().ineg(one);
+                    b.ins().band(change, mask)
+                }
+                None => change,
+            }
+        };
         let states = self.states.iter().zip(&self.constants).zip(&old[1..]);
         for (i, ((state, &constant), &old)) in states.enumerate() {
-            let value = value_of(b, state.column);
             let constant = || constant.expect("a minimum or maximum has one");
+            if state.kind == Kind::Values {
+                let valid = valid_of(b, state.column).expect("only a column with nulls counts");
+                let one = b.ins().uextend(types::I64, valid);
+                let change = keep(b, one);
+                new.push(b.ins().iadd(old, change));
+                continue;
+            }
+            let value = value_of(b, state.column);
             new.push(match state.kind {
                 Kind::Sum => {
                     let change = keep(b, value);
@@ -236,7 +279,7 @@ impl<'a> StateCode<'a> {
                 }
                 Kind::Min | Kind::Max => {
                     let form = b.ins().bxor(value, constant());
-                    let change = keep(b, form);
+                    let change = keep_value(b, form, state.column);
                     b.ins().umax(old, change)
                 }
                 Kind::FloatSum(of) => {
@@ -265,9 +308,10 @@ impl<'a> StateCode<'a> {
                     // A NaN loses against every value, as with `f64::min`.
                     let is_number = b.ins().fcmp(FloatCC::Equal, value, value);
                     let form = b.ins().select(is_number, form, self.zero);
-                    let change = keep(b, form);
+                    let change = keep_value(b, form, state.column);
                     b.ins().umax(old, change)
                 }
+                Kind::Values => unreachable!("counted above"),
             });
         }
         (new, overflowed)

@@ -93,8 +93,11 @@ impl RegisterLoop {
         // SAFETY: the loop writes entry 0 of `groups`, which always exists, and the
         // entry of each number it computes. `DictColumn` gives out no code without
         // storing its value, so every code is below the size of its dictionary. `Table`
-        // is not changed after it found the range of each integer column, so every
-        // integer is inside it. So every number is below `combinations`.
+        // is not changed after it found the range of each integer column, over the rows
+        // with values, so every such integer is inside it. A null reads as its column's
+        // null number, which in a digit is the one after the largest, below the base
+        // (`Key::new`); a null row's stored 0 is never used. So every number is below
+        // `combinations`.
         let status = unsafe { self.call(table, row, key, groups.as_mut_ptr(), ptr::null_mut()) };
         if status == DONE { Ok(groups) } else { Err(overflowed_state(status)) }
     }
@@ -135,17 +138,20 @@ impl RegisterLoop {
     ) -> i64 {
         assert_eq!(row.shape, self.row);
         assert!(key.is_none_or(|key| key.rows() == table.rows()));
-        let columns = addresses(table, &row.columns, &row.shape.kinds);
+        let columns = addresses(table, &row.columns, &row.shape.kinds, &row.shape.nullable);
         let key = key.map_or(vec![], Key::column_arguments);
         let bytes = table.rows() * size_of::<i64>();
         let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
-        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
-        // column of 8-byte values, and half as many from each column of u32 codes.
-        // `addresses` and the assertion above checked that all have that many rows, and
-        // are of the kinds that the code was generated for. There is a literal for each
-        // comparison of the shape, and `key` describes each column of a key with the
-        // layout of the code. A loop that collects rows first writes at most `BATCH_ROWS`
-        // of them to `positions`, which is then that long. The caller answers for the rest.
+        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each column
+        // of 8-byte values, and half as many from each column of u32 codes. `addresses` and the
+        // assertion above checked that all have that many rows, and are of the kinds that the
+        // code was generated for. For each column that the shape or the layout has with nulls,
+        // it reads the word of each row's bit from a validity of a bit per row: `addresses`
+        // checked those of the row's columns, and a key's come from its table, whose validity
+        // has a bit for every row. There is a literal for each comparison of the shape, and
+        // `key` describes each column of a key with the layout of the code. A loop that
+        // collects rows first writes at most `BATCH_ROWS` of them to `positions`, which is then
+        // that long. The caller answers for the rest.
         unsafe {
             let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
             let positions = positions.as_mut_ptr();
