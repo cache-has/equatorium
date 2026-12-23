@@ -1,7 +1,10 @@
 //! Filters: each predicate node turns one selection into a smaller one.
 
+use std::borrow::Cow;
+
 use super::Batch;
 use super::expr::{self, Values};
+use crate::table::bit;
 use crate::{BoundPred, CmpOp, NumType};
 
 /// The rows of a batch that are still wanted. `Rows` holds ascending, distinct
@@ -37,6 +40,15 @@ impl Selection {
         Selection::Rows(out)
     }
 
+    /// The selected rows, in order.
+    pub(super) fn rows(&self) -> impl Iterator<Item = u32> + '_ {
+        let (all, rows) = match self {
+            Selection::All(n) => (0..*n, &[][..]),
+            Selection::Rows(rows) => (0..0, &rows[..]),
+        };
+        all.chain(rows.iter().copied())
+    }
+
     /// The selected values of one column, packed together.
     pub(super) fn gather<T: Copy, U>(&self, values: &[T], convert: impl Fn(T) -> U) -> Vec<U> {
         match self {
@@ -49,8 +61,39 @@ impl Selection {
 }
 
 /// The rows of `input` that pass `pred`. Type and operator are settled here,
-/// once per node and batch.
+/// once per node and batch. On a table with nulls, `pred` has its `Not`s moved onto
+/// comparisons (`BoundPred::with_not_at_comparisons`), so that a row that is unknown is
+/// one that does not pass, and a comparison or its negation sees only rows with values.
 pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Selection {
+    match pred {
+        BoundPred::And(a, b) => select(batch, b, &select(batch, a, input)),
+        BoundPred::Or(a, b) => union(select(batch, a, input), select(batch, b, input)),
+        BoundPred::Not(a) => {
+            let input = with_values(batch, a, input);
+            without(&input, &select(batch, a, &input))
+        }
+        _ => compare_leaf(batch, pred, &with_values(batch, pred, input)),
+    }
+}
+
+/// The rows of `input` where every column `pred` reads has a value.
+fn with_values<'a>(batch: &Batch, pred: &BoundPred, input: &'a Selection) -> Cow<'a, Selection> {
+    if !batch.table.any_nulls() {
+        return Cow::Borrowed(input);
+    }
+    let mut columns = Vec::new();
+    pred.columns(&mut columns);
+    let mut rows = Cow::Borrowed(input);
+    for col in columns {
+        if let Some(words) = batch.table.validity_words(col) {
+            let start = batch.rows.start;
+            rows = Cow::Owned(rows.filter(|row| bit(words, start + row as usize)));
+        }
+    }
+    rows
+}
+
+fn compare_leaf(batch: &Batch, pred: &BoundPred, input: &Selection) -> Selection {
     match pred {
         BoundPred::CmpI64 { col, op, value } => compare(batch.i64s(*col), *op, *value, input),
         BoundPred::CmpF64 { col, op, value } => compare(batch.f64s(*col), *op, *value, input),
@@ -60,9 +103,6 @@ pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Sele
         }
         BoundPred::CodeEq { code: None, negated: true, .. } => input.clone(),
         BoundPred::CodeEq { code: None, negated: false, .. } => Selection::Rows(Vec::new()),
-        BoundPred::And(a, b) => select(batch, b, &select(batch, a, input)),
-        BoundPred::Or(a, b) => union(select(batch, a, input), select(batch, b, input)),
-        BoundPred::Not(a) => without(input, &select(batch, a, input)),
         BoundPred::Compare { left, op, right } => match left.ty() {
             NumType::I64 => {
                 compare_values(expr::i64s(batch, left), *op, expr::i64s(batch, right), input)
@@ -71,6 +111,9 @@ pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Sele
                 compare_values(expr::f64s(batch, left), *op, expr::f64s(batch, right), input)
             }
         },
+        BoundPred::And(..) | BoundPred::Or(..) | BoundPred::Not(..) => {
+            unreachable!("`select` handles the joins")
+        }
     }
 }
 

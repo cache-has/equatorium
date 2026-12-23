@@ -12,6 +12,8 @@ pub struct Table {
     /// The smallest and largest of each integer column, over the rows with values. The
     /// table is never changed after `new`, so these cannot go stale.
     ranges: Vec<Option<(i64, i64)>>,
+    /// For a key column with nulls, the number its nulls take (`null_key`).
+    null_keys: Vec<Option<i64>>,
     rows: usize,
 }
 
@@ -77,8 +79,18 @@ impl Table {
                 }),
             _ => None,
         });
-        let ranges = ranges.collect();
-        Ok(Self { names, columns: cols, validity, ranges, rows: rows.unwrap_or(0) })
+        let ranges: Vec<_> = ranges.collect();
+        let null_keys = (cols.iter().zip(&validity).zip(&ranges))
+            .map(|((column, valid), &range)| {
+                let valid = valid.as_deref()?;
+                Some(match column {
+                    Column::Dict(d) => d.values().len() as i64,
+                    Column::I64(values) => free_number(values, valid, range),
+                    Column::F64(_) => return None,
+                })
+            })
+            .collect();
+        Ok(Self { names, columns: cols, validity, ranges, null_keys, rows: rows.unwrap_or(0) })
     }
 
     /// Whether a column has a row without a value.
@@ -88,6 +100,17 @@ impl Table {
 
     pub(crate) fn any_nulls(&self) -> bool {
         self.validity.iter().any(Option::is_some)
+    }
+
+    /// The validity bits of a column, 64 rows a word, if it has nulls.
+    pub(crate) fn validity_words(&self, index: usize) -> Option<&[u64]> {
+        self.validity[index].as_deref()
+    }
+
+    /// The number a null takes in a group key of this column, if it has nulls: one that no
+    /// value takes. A string's is the dictionary's size, after every code.
+    pub(crate) fn null_key(&self, index: usize) -> Option<i64> {
+        self.null_keys[index]
     }
 
     /// Whether a row of a column has a value.
@@ -140,6 +163,24 @@ impl Table {
     }
 }
 
-fn bit(words: &[u64], row: usize) -> bool {
+pub(crate) fn bit(words: &[u64], row: usize) -> bool {
     words[row / 64] >> (row % 64) & 1 == 1
+}
+
+/// A number no row with a value holds: after the largest if there is room, else before the
+/// smallest, else the first gap, which there must be, as rows are fewer than numbers.
+fn free_number(values: &[i64], valid: &[u64], range: Option<(i64, i64)>) -> i64 {
+    let Some((min, max)) = range else { return 0 };
+    if let Some(after) = max.checked_add(1) {
+        return after;
+    }
+    if let Some(before) = min.checked_sub(1) {
+        return before;
+    }
+    let mut present: Vec<i64> =
+        (0..values.len()).filter(|&row| bit(valid, row)).map(|row| values[row]).collect();
+    present.sort_unstable();
+    present.dedup();
+    let gap = present.windows(2).find(|pair| pair[1].abs_diff(pair[0]) > 1);
+    gap.map(|pair| pair[0] + 1).expect("fewer rows than numbers leave a gap")
 }

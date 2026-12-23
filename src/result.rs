@@ -157,33 +157,52 @@ impl ResultSet {
     ) -> Self {
         let n_keys = plan.keys.len();
         let key = |group: usize| &keys[group * n_keys..][..n_keys];
+        let nulls: Vec<Option<i64>> = plan.keys.iter().map(|&col| table.null_key(col)).collect();
+        // A null after every value, whatever number stands for it.
+        let rank =
+            |group: usize| key(group).iter().zip(&nulls).map(|(&n, &null)| (Some(n) == null, n));
+        let in_order = |a: usize, b: usize| rank(a).cmp(rank(b));
         // Beside each group is one number made of its first keys, as many as fit, each a digit
-        // that counts from the smallest of its column. Only a tie needs the keys themselves.
+        // that counts from the smallest of its column, a null the digit after the largest.
+        // Only a tie needs the keys themselves.
         let mut order: Vec<(u64, usize)> = (0..groups).map(|group| (0, group)).collect();
-        if !(1..groups).all(|group| key(group - 1) < key(group)) {
+        if !(1..groups).all(|group| in_order(group - 1, group).is_lt()) {
             let mut combinations = 1_u128;
-            for column in 0..n_keys {
+            for (column, &null) in nulls.iter().enumerate() {
                 let numbers = || keys[column..].iter().step_by(n_keys);
-                let (min, max) =
-                    numbers().fold((i64::MAX, i64::MIN), |(min, max), &n| (min.min(n), max.max(n)));
-                let values = u128::from(max.abs_diff(min)) + 1;
+                let (min, max) = (numbers().filter(|&&n| Some(n) != null))
+                    .fold((i64::MAX, i64::MIN), |(min, max), &n| (min.min(n), max.max(n)));
+                let present = if min <= max { u128::from(max.abs_diff(min)) + 1 } else { 0 };
+                let values = present + u128::from(null.is_some());
                 match combinations.checked_mul(values) {
                     Some(product) if product <= 1 << 64 => combinations = product,
                     _ => break,
                 }
                 for ((packed, _), &number) in order.iter_mut().zip(numbers()) {
+                    let digit =
+                        if Some(number) == null { present as u64 } else { number.abs_diff(min) };
                     // 2^64 values wrap to a factor of 0: only 0 was packed before them.
-                    *packed = packed.wrapping_mul(values as u64).wrapping_add(number.abs_diff(min));
+                    *packed = packed.wrapping_mul(values as u64).wrapping_add(digit);
                 }
             }
-            order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
+            order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| in_order(a.1, b.1)));
         }
+        let mut valid: Vec<Option<Vec<bool>>> = vec![None; plan.output.len()];
         let mut values: Vec<Values> = plan
             .keys
             .iter()
             .enumerate()
             .map(|(i, &col)| {
-                let numbers = order.iter().map(|&(_, group)| key(group)[i]);
+                let null = nulls[i];
+                if null.is_some() {
+                    let nulls = order.iter().map(|&(_, group)| Some(key(group)[i]) != null);
+                    valid[i] = Some(nulls.collect());
+                }
+                // A null's slot holds 0, which for a string is a code its dictionary has.
+                let numbers = order
+                    .iter()
+                    .map(|&(_, group)| key(group)[i])
+                    .map(|n| if Some(n) == null { 0 } else { n });
                 match table.column(col) {
                     Column::Dict(d) => {
                         Values::Str(d.sharing(numbers.map(|code| code as u32).collect()))
@@ -199,7 +218,6 @@ impl ResultSet {
             | BoundAgg::Max(_, NumType::I64) => Values::I64(Vec::with_capacity(groups)),
             _ => Values::F64(Vec::with_capacity(groups)),
         }));
-        let mut valid: Vec<Option<Vec<bool>>> = vec![None; values.len()];
         for (at, &(_, group)) in order.iter().enumerate() {
             let columns = values[n_keys..].iter_mut().zip(&mut valid[n_keys..]);
             for ((column, valid), value) in columns.zip(aggregates(group)) {

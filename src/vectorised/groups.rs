@@ -34,14 +34,25 @@ impl Groups {
     pub(super) fn new(table: &Table, key_columns: &[usize]) -> Self {
         let digits: Option<Vec<(usize, i64)>> = key_columns
             .iter()
-            .map(|&col| match table.column(col) {
-                Column::Dict(d) => Some((d.values().len(), 0)),
-                // No range means no rows, which a base of 0 says as an empty dictionary does.
-                Column::I64(_) => table.range(col).map_or(Some((0, 0)), |range| {
-                    let base = usize::try_from(range.end().abs_diff(*range.start())).ok()?;
-                    Some((base.checked_add(1)?, *range.start()))
-                }),
-                Column::F64(_) => None,
+            .map(|&col| {
+                let (base, zero) = match table.column(col) {
+                    Column::Dict(d) => (d.values().len(), 0),
+                    // No range means no values, which a base of 0 says as an empty
+                    // dictionary does.
+                    Column::I64(_) => table.range(col).map_or(Some((0, 0)), |range| {
+                        let base = usize::try_from(range.end().abs_diff(*range.start())).ok()?;
+                        Some((base.checked_add(1)?, *range.start()))
+                    })?,
+                    Column::F64(_) => return None,
+                };
+                // A null is the digit after every value, if its number is the next one.
+                match table.null_key(col) {
+                    None => Some((base, zero)),
+                    Some(null) if null == zero.checked_add(i64::try_from(base).ok()?)? => {
+                        Some((base.checked_add(1)?, zero))
+                    }
+                    Some(_) => None,
+                }
             })
             .collect();
         let array = digits.and_then(|digits| {

@@ -1,9 +1,9 @@
 //! The rules for nulls (Codd 1979), one test each, on `Reference`: the other backends
-//! are checked against it by the differential harness.
+//! are checked against it by the differential harness, and here where a case is rare.
 
 use equatorium::{
     Aggregate, ArithOp, Backend, CmpOp, Column, DictColumn, Error, Expr, Literal, Pred, Query,
-    Reference, ResultSet, Table, Value, bind,
+    Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
 /// Rows 0 to 5. `a` is null in rows 1 and 4, `b` in row 2.
@@ -180,4 +180,74 @@ fn results_with_nulls_compare_by_their_cells() {
     assert_eq!(make(vec![Value::Null]), make(vec![Value::Null]));
     assert_ne!(make(vec![Value::Null]), make(vec![Value::I64(0)]));
     assert_ne!(make(vec![Value::Str(String::new())]), make(vec![Value::Null]));
+}
+
+/// `Vectorised`'s result, which must be `Reference`'s.
+fn agreed(table: &Table, query: &Query) -> Vec<Vec<Value>> {
+    let plan = bind(table, query).unwrap();
+    let expected = Reference.execute(table, &plan).unwrap();
+    let found = Vectorised.execute(table, &plan).unwrap();
+    assert_eq!(found, expected, "{query:?}");
+    found.rows()
+}
+
+fn count_by(key: &str) -> Query {
+    Query::new().group_by(key).aggregate(Aggregate::Count)
+}
+
+/// Seed 10 of `vectorised_agrees_with_reference_on_nulls`: a key column with nulls that
+/// holds `i64::MAX` has no number after its largest for the null group.
+#[test]
+fn a_null_key_beside_the_largest_integer() {
+    let ends = |values: Vec<i64>| {
+        let valid = Some(vec![true, false, true, false, true]);
+        Table::with_nulls(vec![("k", Column::I64(values), valid)]).unwrap()
+    };
+    let (null, one, two) = (Value::Null, Value::I64(1), Value::I64(2));
+    // Before the smallest, which is free.
+    let table = ends(vec![i64::MAX, 0, 5, 0, i64::MAX]);
+    let expected = [vec![Value::I64(5), one.clone()], vec![Value::I64(i64::MAX), two.clone()]];
+    assert_eq!(
+        agreed(&table, &count_by("k")),
+        [&expected[..], &[vec![null.clone(), two.clone()]]].concat()
+    );
+    // Both ends held: a gap between values.
+    let table = ends(vec![i64::MAX, 0, i64::MIN, 0, -1]);
+    let rows = agreed(&table, &count_by("k"));
+    assert_eq!(rows.last(), Some(&vec![null, two]));
+    assert_eq!(rows[0], [Value::I64(i64::MIN), one]);
+}
+
+#[test]
+fn null_keys_in_an_array_and_in_a_hash_table() {
+    let rows = 3000;
+    let valid = |every: usize| Some((0..rows).map(|row| row % every != 0).collect());
+    let table = Table::with_nulls(vec![
+        // Few values: an array, the null its last digit.
+        ("narrow", Column::I64((0..rows as i64).map(|row| row % 7 - 3).collect()), valid(5)),
+        // Too many for an array.
+        ("wide", Column::I64((0..rows as i64).map(|row| row * 1_000_003).collect()), valid(3)),
+        (
+            "name",
+            Column::Dict(
+                DictColumn::from_strs((0..rows).map(|row| format!("{}", row % 11))).unwrap(),
+            ),
+            valid(7),
+        ),
+        ("none", Column::I64(vec![7; rows]), Some(vec![false; rows])),
+        ("v", Column::I64((0..rows as i64).collect()), valid(2)),
+    ])
+    .unwrap();
+    for keys in
+        [&["narrow"][..], &["wide"], &["name"], &["none"], &["narrow", "name"], &["none", "wide"]]
+    {
+        let query = keys.iter().fold(Query::new(), |query, key| query.group_by(key));
+        let query = query
+            .filter(Pred::Not(Box::new(Pred::cmp("v", CmpOp::Lt, Literal::I64(100)))))
+            .aggregate(Aggregate::Count)
+            .aggregate(Aggregate::Sum("v".into()))
+            .aggregate(Aggregate::Min("none".into()));
+        let rows = agreed(&table, &query);
+        assert!(rows.iter().any(|row| row[..keys.len()].contains(&Value::Null)), "{keys:?}");
+    }
 }

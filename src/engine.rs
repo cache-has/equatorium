@@ -135,6 +135,10 @@ impl Engine {
         if plan.aggs.len() > 64 && supported(plan).is_err() {
             return interpret(table, plan);
         }
+        // The compiled backend does not run a table with nulls yet.
+        if table.any_nulls() {
+            return interpret(table, plan);
+        }
         let mut history = self.history.borrow_mut();
         let fingerprint = fingerprint(plan);
         // Only a new query clears them: a known one would lose its own history too.

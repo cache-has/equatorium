@@ -42,6 +42,75 @@ pub enum BoundPred {
     Not(Box<BoundPred>),
 }
 
+impl BoundPred {
+    /// The same filter with every `Not` moved down onto a comparison, by De Morgan's laws,
+    /// which hold in three-valued logic (Codd 1979) as in two. Then unknown never needs
+    /// telling from false above a comparison: a comparison passes a row if every column
+    /// it reads has a value there and it holds, a negated one if every column has a value
+    /// and it does not. A negated comparison stays one under `Not`, so NaN is as before.
+    pub(crate) fn with_not_at_comparisons(&self) -> BoundPred {
+        fn push(pred: &BoundPred, negated: bool) -> BoundPred {
+            let both = |a, b, join: fn(Box<BoundPred>, Box<BoundPred>) -> BoundPred| {
+                join(Box::new(push(a, negated)), Box::new(push(b, negated)))
+            };
+            match (pred, negated) {
+                (BoundPred::And(a, b), false) | (BoundPred::Or(a, b), true) => {
+                    both(a, b, BoundPred::And)
+                }
+                (BoundPred::Or(a, b), false) | (BoundPred::And(a, b), true) => {
+                    both(a, b, BoundPred::Or)
+                }
+                (BoundPred::Not(a), _) => push(a, !negated),
+                (comparison, false) => comparison.clone(),
+                (comparison, true) => BoundPred::Not(Box::new(comparison.clone())),
+            }
+        }
+        push(self, false)
+    }
+
+    /// Every column the filter reads, once or more.
+    pub(crate) fn columns(&self, columns: &mut Vec<usize>) {
+        fn expr(node: &BoundExpr, columns: &mut Vec<usize>) {
+            match node {
+                BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => columns.push(*col),
+                BoundExpr::Arith { left, right, .. } => {
+                    expr(left, columns);
+                    expr(right, columns);
+                }
+                BoundExpr::ToF64(inner) => expr(inner, columns),
+                BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => {}
+            }
+        }
+        match self {
+            BoundPred::CmpI64 { col, .. }
+            | BoundPred::CmpF64 { col, .. }
+            | BoundPred::CodeEq { col, .. } => columns.push(*col),
+            BoundPred::Compare { left, right, .. } => {
+                expr(left, columns);
+                expr(right, columns);
+            }
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                a.columns(columns);
+                b.columns(columns);
+            }
+            BoundPred::Not(a) => a.columns(columns),
+        }
+    }
+}
+
+impl BoundAgg {
+    /// The column it reads; `Count` reads none.
+    pub(crate) fn column(&self) -> Option<usize> {
+        match *self {
+            BoundAgg::Count => None,
+            BoundAgg::Sum(col, _)
+            | BoundAgg::Min(col, _)
+            | BoundAgg::Max(col, _)
+            | BoundAgg::Avg(col, _) => Some(col),
+        }
+    }
+}
+
 /// A number computed per row. Both operands of `Arith` have its type: `bind` writes
 /// every conversion as `ToF64`, so no backend decides one. Integer operations cannot
 /// overflow on the table the plan was bound against: `bind` proved it from the ranges

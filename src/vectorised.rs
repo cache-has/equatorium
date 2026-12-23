@@ -7,6 +7,7 @@ mod expr;
 mod filter;
 mod groups;
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::{Backend, Column, Error, Plan, ResultSet, Table};
@@ -34,15 +35,16 @@ impl Backend for Vectorised {
 impl Vectorised {
     /// Also returns how many rows passed the filter, which `Engine` keeps for its choice.
     pub(crate) fn run(&self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
-        if table.any_nulls() {
-            return Err(Error::Unsupported("vectorised backend: a table with nulls".into()));
-        }
+        let filter = match &plan.filter {
+            Some(pred) if table.any_nulls() => Some(Cow::Owned(pred.with_not_at_comparisons())),
+            pred => pred.as_ref().map(Cow::Borrowed),
+        };
         let mut aggregation = Aggregation::new(table, plan);
         let mut passed = 0;
         for start in (0..table.rows()).step_by(BATCH_ROWS) {
             let batch = Batch { table, rows: start..table.rows().min(start + BATCH_ROWS) };
             let all = Selection::All(batch.rows.len() as u32);
-            let selected = match &plan.filter {
+            let selected = match &filter {
                 Some(pred) => select(&batch, pred, &all),
                 None => all,
             };

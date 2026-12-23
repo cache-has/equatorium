@@ -66,6 +66,11 @@ fn vectorised_agrees_with_reference_on_expressions() {
 }
 
 #[test]
+fn vectorised_agrees_with_reference_on_nulls() {
+    assert_agrees(&Vectorised, Case::nulls, SEEDS);
+}
+
+#[test]
 fn compiled_agrees_with_reference_on_expressions() {
     assert_agrees(&Compiled, Case::expressions, SEEDS);
 }
@@ -873,8 +878,7 @@ fn generated_expressions_cover_the_edges() {
     assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
 }
 
-/// Nulls only `Reference` runs so far: this shows the generator reaches what the other
-/// backends will be checked on.
+/// What the backends are checked on where there are nulls.
 #[test]
 fn generated_nulls_cover_the_edges() {
     fn reads(pred: &BoundPred, nullable: &dyn Fn(usize) -> bool) -> bool {

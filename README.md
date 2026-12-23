@@ -75,9 +75,12 @@ A column may have nulls: `Table::with_nulls` takes, beside each column, which ro
 a value. A comparison that reads a null is unknown, and `And`, `Or` and `Not` follow
 three-valued logic; a row passes only if the filter is true. Sums, minima, maxima and
 averages skip nulls, and are null for a group with no values; `Count` counts rows. Rows
-whose key is null form one group, after every value. NaN is a value, not a null. Only
-`Reference` runs a table with nulls so far; the other backends return
-`Error::Unsupported` for one.
+whose key is null form one group, after every value. NaN is a value, not a null.
+`Vectorised` moves every `Not` onto the comparisons first (De Morgan's laws hold in
+three-valued logic), so that each comparison, negated or not, passes only rows whose
+columns have values; an aggregate counts the values of each group to know which are
+null. `Compiled` does not run a table with nulls yet: it returns `Error::Unsupported`,
+and `Auto` interprets such a table.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
