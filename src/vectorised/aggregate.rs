@@ -55,16 +55,24 @@ impl<'a> Aggregation<'a> {
                 update(states, agg, batch, selected, &group_of, n_groups)?;
                 continue;
             };
-            // Nulls skipped: only the selected rows with a value, and their groups.
             let col = agg.column().expect("only an aggregate of a column has counts");
             let words = batch.table.validity_words(col).expect("counts are for nulls");
-            let start = batch.rows.start;
-            let (rows, groups): (Vec<u32>, Vec<usize>) = (selected.rows().zip(&group_of))
-                .filter(|&(row, _)| bit(words, start + row as usize))
-                .unzip();
-            update(states, agg, batch, &Selection::Rows(rows), &groups, n_groups)?;
+            let valid = selected.valid(words, batch.rows.start);
             counts.resize(n_groups, 0);
-            groups.iter().for_each(|&group| counts[group] += 1);
+            for (&group, &valid) in group_of.iter().zip(&valid) {
+                counts[group] += u64::from(valid);
+            }
+            if matches!(agg, BoundAgg::Sum(..) | BoundAgg::Avg(..)) {
+                // A null row holds 0, which adds nothing; an average divides by `counts`.
+                update(states, agg, batch, selected, &group_of, n_groups)?;
+                continue;
+            }
+            // A minimum or maximum skips nulls: only the selected rows with a value.
+            let start = batch.rows.start;
+            let rows = selected.filter(|row| bit(words, start + row as usize));
+            let groups: Vec<usize> =
+                group_of.iter().zip(&valid).filter(|(_, valid)| **valid).map(|(&g, _)| g).collect();
+            update(states, agg, batch, &rows, &groups, n_groups)?;
         }
         Ok(())
     }
@@ -83,10 +91,10 @@ impl<'a> Aggregation<'a> {
                 };
                 if let Some(words) = batch.table.validity_words(col) {
                     let null = batch.table.null_key(col).expect("a column with nulls has one");
-                    for (part, row) in parts.iter_mut().zip(selected.rows()) {
-                        if !bit(words, batch.rows.start + row as usize) {
-                            *part = null;
-                        }
+                    for (part, valid) in
+                        parts.iter_mut().zip(selected.valid(words, batch.rows.start))
+                    {
+                        *part = if valid { *part } else { null };
                     }
                 }
                 parts
@@ -110,7 +118,11 @@ impl<'a> Aggregation<'a> {
                 _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => Value::Null,
                 States::I64(v) => Value::I64(v[group]),
                 States::F64(v) => Value::F64(v[group]),
-                States::Avg(v) => Value::F64(v[group].0 / v[group].1 as f64),
+                // Its own count is of rows, nulls too, where there are any.
+                States::Avg(v) => {
+                    let n = counts.as_ref().map_or(v[group].1, |counts| counts[group]);
+                    Value::F64(v[group].0 / n as f64)
+                }
             })
         })
     }

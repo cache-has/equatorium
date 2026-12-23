@@ -25,7 +25,7 @@ impl Selection {
 
     /// Writes every row and steps past only those kept, so there is no branch to
     /// mispredict (the predicated select of the X100 paper).
-    fn filter(&self, mut keep: impl FnMut(u32) -> bool) -> Selection {
+    pub(super) fn filter(&self, mut keep: impl FnMut(u32) -> bool) -> Selection {
         let mut out = vec![0; self.len()];
         let mut kept = 0;
         let mut write = |row: u32| {
@@ -40,13 +40,14 @@ impl Selection {
         Selection::Rows(out)
     }
 
-    /// The selected rows, in order.
-    pub(super) fn rows(&self) -> impl Iterator<Item = u32> + '_ {
-        let (all, rows) = match self {
-            Selection::All(n) => (0..*n, &[][..]),
-            Selection::Rows(rows) => (0..0, &rows[..]),
-        };
-        all.chain(rows.iter().copied())
+    /// Whether each selected row has a value, from a validity of the whole table whose
+    /// batch starts at `start`.
+    pub(super) fn valid(&self, words: &[u64], start: usize) -> Vec<bool> {
+        let valid = |row: u32| bit(words, start + row as usize);
+        match self {
+            Selection::All(n) => (0..*n).map(valid).collect(),
+            Selection::Rows(rows) => rows.iter().map(|&row| valid(row)).collect(),
+        }
     }
 
     /// The selected values of one column, packed together.
