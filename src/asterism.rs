@@ -59,6 +59,9 @@ pub(crate) struct Dimension {
     pub(crate) key: usize,
     /// The fact table's column that refers to `key`.
     pub(crate) foreign_key: usize,
+    /// For each fact row, the row of `table` that is its member, the row of nulls where it
+    /// has none (Valduriez 1987, a join index): found once, as the tables never change.
+    pub(crate) positions: Vec<u32>,
 }
 
 /// A key of either type, compared by value: string keys are matched by their strings, so
@@ -122,15 +125,21 @@ impl Asterism {
                     )));
                 }
             }
-            let missing = (0..fact.rows()).any(|row| {
-                KeyValue::at(&fact, foreign_key, row).is_none_or(|v| !members.contains_key(&v))
-            });
+            // The row of nulls, if there is to be one, comes after the last member.
+            let nulls = u32::try_from(table.rows()).ok().filter(|&rows| rows < u32::MAX);
+            let nulls = nulls.ok_or_else(|| {
+                Error::Unsupported(format!("dimension `{name}` has over 2^32 - 2 members"))
+            })?;
+            let member = |row| Some(*members.get(&KeyValue::at(&fact, foreign_key, row)?)? as u32);
+            let positions: Vec<u32> =
+                (0..fact.rows()).map(|row| member(row).unwrap_or(nulls)).collect();
+            let missing = positions.contains(&nulls);
             let table = if missing { table.with_null_row() } else { table };
             for c in 0..table.width() {
                 names.push(format!("{name}.{}", table.name(c)));
                 sources.push((Some(d), c));
             }
-            built.push(Dimension { name, table, key, foreign_key });
+            built.push(Dimension { name, table, key, foreign_key, positions });
         }
         for (i, name) in names.iter().enumerate() {
             if names[..i].contains(name) {
@@ -160,11 +169,25 @@ impl Asterism {
         self.sources[column]
     }
 
-    fn table(&self, column: usize) -> (&Table, usize) {
+    pub(crate) fn table(&self, column: usize) -> (&Table, usize) {
         match self.sources[column] {
             (None, c) => (&self.fact, c),
             (Some(d), c) => (&self.dimensions[d].table, c),
         }
+    }
+
+    pub(crate) fn has_nulls(&self, index: usize) -> bool {
+        let (table, c) = self.table(index);
+        table.has_nulls(c)
+    }
+
+    pub(crate) fn any_nulls(&self) -> bool {
+        self.fact.any_nulls() || self.dimensions.iter().any(|d| d.table.any_nulls())
+    }
+
+    pub(crate) fn null_key(&self, index: usize) -> Option<i64> {
+        let (table, c) = self.table(index);
+        table.null_key(c)
     }
 
     pub(crate) fn column(&self, index: usize) -> &Column {
@@ -190,15 +213,22 @@ impl Asterism {
             .ok_or_else(|| Error::UnknownColumn(name.to_owned()))
     }
 
-    /// The fact table, if the plan reads no dimension: until a backend reads through the
-    /// keys, it runs only such plans.
-    pub(crate) fn fact_only(&self, plan: &Plan) -> Result<&Table, Error> {
+    /// The dimensions' columns a plan reads, each once, in order.
+    pub(crate) fn read_through_keys(&self, plan: &Plan) -> Vec<usize> {
         let mut columns = plan.keys.clone();
         columns.extend(plan.aggs.iter().filter_map(|agg| agg.column()));
         if let Some(filter) = &plan.filter {
             filter.columns(&mut columns);
         }
-        if columns.iter().any(|&c| self.sources[c].0.is_some()) {
+        columns.retain(|&c| self.sources[c].0.is_some());
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    /// The fact table, if the plan reads no dimension: `Compiled` runs only such plans.
+    pub(crate) fn fact_only(&self, plan: &Plan) -> Result<&Table, Error> {
+        if !self.read_through_keys(plan).is_empty() {
             return Err(Error::Unsupported("a plan that reads a dimension".into()));
         }
         Ok(&self.fact)

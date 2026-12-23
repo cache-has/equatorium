@@ -390,7 +390,7 @@ pub fn passing_bits(table: &Table, filter: Option<&BoundPred>, rows: Range<usize
         BoundPred::Not(a) => !passing_bits(table, Some(a), rows) & all,
         // `Vectorised`'s loops: the sample needs no third way to compute an expression.
         BoundPred::Compare { left, op, right } => {
-            let batch = Batch { table, rows };
+            let batch = Batch { table, rows, gathered: &[] };
             let len = batch.rows.len();
             match left.ty() {
                 NumType::I64 => mask_compared(i64s(&batch, left), *op, i64s(&batch, right), len),

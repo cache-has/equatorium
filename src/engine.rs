@@ -118,19 +118,18 @@ impl Engine {
         Ok(Self { mode, codes: RefCell::default(), history: RefCell::default() })
     }
 
-    /// A plan that reads a dimension is [`Error::Unsupported`] in every mode, until the
-    /// fast backends read through keys.
+    /// A plan that reads a dimension is [`Error::Unsupported`] in `Mode::Compile`, and
+    /// interpreted in `Mode::Auto`, until generated code reads through keys.
     pub fn execute(
         &self,
         asterism: &Asterism,
         plan: &Plan,
         mode: Mode,
     ) -> Result<Execution, Error> {
-        let table = asterism.fact_only(plan)?;
-        match self.mode.unwrap_or(mode) {
-            Mode::Interpret => interpret(table, plan),
-            Mode::Compile => self.compile(table, plan),
-            Mode::Auto => self.choose(table, plan),
+        match (self.mode.unwrap_or(mode), asterism.fact_only(plan)) {
+            (Mode::Interpret, _) | (Mode::Auto, Err(_)) => interpret(asterism, plan),
+            (Mode::Compile, table) => self.compile(table?, plan),
+            (Mode::Auto, Ok(_)) => self.choose(asterism, plan),
         }
     }
 
@@ -139,11 +138,12 @@ impl Engine {
         Ok(Execution { result, backend: Compiled.name() })
     }
 
-    fn choose(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
+    fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
+        let table = asterism.fact();
         // An aggregate takes at most two states, its own and a count of its column's values
         // where the column has nulls, so up to 32 of them are always supported.
         if plan.aggs.len() > 32 && supported(plan, table).is_err() {
-            return interpret(table, plan);
+            return interpret(asterism, plan);
         }
         let mut history = self.history.borrow_mut();
         let fingerprint = fingerprint(plan);
@@ -179,7 +179,7 @@ impl Engine {
             }
             (found, Compiled.name())
         } else {
-            let found = Vectorised.run(table, plan)?;
+            let found = Vectorised.run(asterism, plan)?;
             if let Some(start) = start {
                 history.interpreted_per_row = Some(per_row(start.elapsed()));
             }
@@ -261,8 +261,8 @@ fn fingerprint(plan: &Plan) -> u64 {
     hash
 }
 
-fn interpret(table: &Table, plan: &Plan) -> Result<Execution, Error> {
-    Ok(Execution { result: Vectorised.run(table, plan)?.0, backend: Vectorised.name() })
+fn interpret(asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
+    Ok(Execution { result: Vectorised.run(asterism, plan)?.0, backend: Vectorised.name() })
 }
 
 #[cfg(test)]

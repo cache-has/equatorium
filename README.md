@@ -95,9 +95,14 @@ filtered, grouped and aggregated as a fact column is. A dimension's keys, intege
 strings, must be unique and not null; strings are matched by their text, so the two
 dictionaries need not agree. A fact row whose foreign key is null, or names a member the
 dimension lacks, keeps its measures, and that dimension's attributes are null for it, so a
-total is the same whatever dimension it is grouped by. Only `Reference` reads dimensions
-so far: `Vectorised`, `Compiled` and `Engine` return `Error::Unsupported` for a plan that
-does.
+total is the same whatever dimension it is grouped by. When an asterism is built, each
+fact row's member is found once and kept as a position in the dimension table, and a
+missing member's position is a row of nulls added to the dimension. `Reference` matches
+keys again for each query, through a map of its own. `Vectorised` copies, for each batch,
+each dimension column the plan reads through the positions into a vector of the batch's
+length, with its validity, and runs its loops on that. `Compiled` does not read dimensions
+yet: it returns `Error::Unsupported` for a plan that does, `Mode::Compile` likewise, and
+`Mode::Auto` interprets one.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

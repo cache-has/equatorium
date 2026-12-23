@@ -4,8 +4,7 @@
 use std::borrow::Cow;
 
 use super::{Batch, Groups, Selection};
-use crate::table::bit;
-use crate::{BoundAgg, Column, Error, NumType, Plan, ResultSet, Table, Value};
+use crate::{Asterism, BoundAgg, DataType, Error, NumType, Plan, ResultSet, Value};
 
 pub(super) struct Aggregation<'a> {
     plan: &'a Plan,
@@ -15,6 +14,8 @@ pub(super) struct Aggregation<'a> {
     /// For an aggregate of a column with nulls, how many values each group has had: with
     /// none, its result is null.
     counts: Vec<Option<Vec<u64>>>,
+    /// Of each key column, the number its nulls take, if it has nulls.
+    null_keys: Vec<Option<i64>>,
 }
 
 /// One aggregate's running values, indexed by group number.
@@ -25,7 +26,7 @@ enum States {
 }
 
 impl<'a> Aggregation<'a> {
-    pub(super) fn new(table: &Table, plan: &'a Plan) -> Self {
+    pub(super) fn new(asterism: &Asterism, plan: &'a Plan) -> Self {
         let states = plan
             .aggs
             .iter()
@@ -38,9 +39,10 @@ impl<'a> Aggregation<'a> {
             })
             .collect();
         let counts = (plan.aggs.iter())
-            .map(|agg| agg.column().filter(|&col| table.has_nulls(col)).map(|_| Vec::new()))
+            .map(|agg| agg.column().filter(|&col| asterism.has_nulls(col)).map(|_| Vec::new()))
             .collect();
-        Self { plan, groups: Groups::new(table, &plan.keys), states, counts }
+        let null_keys = plan.keys.iter().map(|&col| asterism.null_key(col)).collect();
+        Self { plan, groups: Groups::new(asterism, &plan.keys), states, counts, null_keys }
     }
 
     // Inlined into the loop over batches, it made that loop 1 to 5% slower at a million
@@ -49,30 +51,33 @@ impl<'a> Aggregation<'a> {
     pub(super) fn consume(&mut self, batch: &Batch, selected: &Selection) -> Result<(), Error> {
         let group_of = self.assign_groups(batch, selected);
         let n_groups = self.groups.len();
+        let labels = &self.plan.output[self.plan.keys.len()..];
         let aggregates = self.states.iter_mut().zip(&self.plan.aggs).zip(&mut self.counts);
-        for ((states, agg), counts) in aggregates {
+        for (((states, agg), counts), label) in aggregates.zip(labels) {
+            let update = |states, selected, group_of: &[usize]| {
+                update(states, agg, label, batch, selected, group_of, n_groups)
+            };
             let Some(counts) = counts else {
-                update(states, agg, batch, selected, &group_of, n_groups)?;
+                update(states, selected, &group_of)?;
                 continue;
             };
             let col = agg.column().expect("only an aggregate of a column has counts");
-            let words = batch.table.validity_words(col).expect("counts are for nulls");
-            let valid = selected.valid(words, batch.rows.start);
+            let bits = batch.validity(col).expect("counts are for nulls");
+            let valid = selected.valid(bits);
             counts.resize(n_groups, 0);
             for (&group, &valid) in group_of.iter().zip(&valid) {
                 counts[group] += u64::from(valid);
             }
             if matches!(agg, BoundAgg::Sum(..) | BoundAgg::Avg(..)) {
                 // A null row holds 0, which adds nothing; an average divides by `counts`.
-                update(states, agg, batch, selected, &group_of, n_groups)?;
+                update(states, selected, &group_of)?;
                 continue;
             }
             // A minimum or maximum skips nulls: only the selected rows with a value.
-            let start = batch.rows.start;
-            let rows = selected.filter(|row| bit(words, start + row as usize));
+            let rows = selected.filter(|row| bits.get(row));
             let groups: Vec<usize> =
                 group_of.iter().zip(&valid).filter(|(_, valid)| **valid).map(|(&g, _)| g).collect();
-            update(states, agg, batch, &rows, &groups, n_groups)?;
+            update(states, &rows, &groups)?;
         }
         Ok(())
     }
@@ -83,17 +88,16 @@ impl<'a> Aggregation<'a> {
             .plan
             .keys
             .iter()
-            .map(|&col| {
-                let mut parts = match batch.table.column(col) {
-                    Column::I64(_) => selected.gather(batch.i64s(col), |v| v),
-                    Column::Dict(_) => selected.gather(batch.codes(col), i64::from),
-                    Column::F64(_) => unreachable!("bind rejects float group keys"),
+            .enumerate()
+            .map(|(i, &col)| {
+                let mut parts = match batch.data_type(col) {
+                    DataType::I64 => selected.gather(batch.i64s(col), |v| v),
+                    DataType::Str => selected.gather(batch.codes(col), i64::from),
+                    DataType::F64 => unreachable!("bind rejects float group keys"),
                 };
-                if let Some(words) = batch.table.validity_words(col) {
-                    let null = batch.table.null_key(col).expect("a column with nulls has one");
-                    for (part, valid) in
-                        parts.iter_mut().zip(selected.valid(words, batch.rows.start))
-                    {
+                if let Some(bits) = batch.validity(col) {
+                    let null = self.null_keys[i].expect("a column with nulls has one");
+                    for (part, valid) in parts.iter_mut().zip(selected.valid(bits)) {
                         *part = if valid { *part } else { null };
                     }
                 }
@@ -103,8 +107,8 @@ impl<'a> Aggregation<'a> {
         self.groups.assign(&parts, selected.len())
     }
 
-    pub(super) fn finish(self, table: &Table) -> ResultSet {
-        let Self { plan, groups, states, counts } = self;
+    pub(super) fn finish(self, asterism: &Asterism) -> ResultSet {
+        let Self { plan, groups, states, counts, .. } = self;
         // Groups are numbered as they are first seen; handed over in the order of their
         // keys, they need no sorting.
         let order = groups.in_key_order();
@@ -112,7 +116,9 @@ impl<'a> Aggregation<'a> {
             Some(order) => order.iter().flat_map(|&group| groups.key(group)).copied().collect(),
             None => Cow::Borrowed(groups.keys()),
         };
-        ResultSet::from_groups(table, plan, groups.len(), &keys, |i| {
+        let columns: Vec<_> =
+            plan.keys.iter().map(|&col| (asterism.column(col), asterism.null_key(col))).collect();
+        ResultSet::from_groups(&columns, plan, groups.len(), &keys, |i| {
             let group = order.as_ref().map_or(i, |order| order[i]);
             states.iter().zip(&counts).map(move |(states, counts)| match states {
                 _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => Value::Null,
@@ -131,6 +137,7 @@ impl<'a> Aggregation<'a> {
 fn update(
     states: &mut States,
     agg: &BoundAgg,
+    label: &str,
     batch: &Batch,
     selected: &Selection,
     group_of: &[usize],
@@ -148,9 +155,8 @@ fn update(
         (States::I64(s), BoundAgg::Sum(col, _)) => {
             s.resize(n_groups, 0);
             for (&group, v) in group_of.iter().zip(i64s(col)) {
-                s[group] = s[group]
-                    .checked_add(v)
-                    .ok_or_else(|| Error::Overflow(format!("sum({})", batch.table.name(col))))?;
+                s[group] =
+                    s[group].checked_add(v).ok_or_else(|| Error::Overflow(label.to_owned()))?;
             }
         }
         (States::I64(s), BoundAgg::Min(col, _)) => {

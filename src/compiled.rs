@@ -208,7 +208,9 @@ impl Codes {
         })?;
         let count = groups.len() / group_words;
         let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
-        let result = ResultSet::from_groups(table, plan, count, &keys, |group| {
+        let columns: Vec<_> =
+            plan.keys.iter().map(|&col| (table.column(col), table.null_key(col))).collect();
+        let result = ResultSet::from_groups(&columns, plan, count, &keys, |group| {
             row.results(&groups[group * group_words..][..group_words])
         });
         Ok((result, passed))

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::{BoundAgg, Column, DictColumn, NumType, Plan, Table};
+use crate::{BoundAgg, Column, DictColumn, NumType, Plan};
 
 /// One cell of a result, built on demand by [`ResultSet::row`].
 #[derive(Debug, Clone, PartialEq)]
@@ -148,8 +148,10 @@ impl ResultSet {
     /// For groups whose keys are still numbers: `keys` has one per group-by column, group
     /// after group, a string as its code. Sorting them before any `Value` exists is
     /// cheaper than sorting the rows. `aggregates` gives those of a group, in plan order.
+    /// `columns` has, for each group-by column, the column (for its strings) and the
+    /// number its nulls take, if it has nulls.
     pub(crate) fn from_groups<I: IntoIterator<Item = Value>>(
-        table: &Table,
+        columns: &[(&Column, Option<i64>)],
         plan: &Plan,
         groups: usize,
         keys: &[i64],
@@ -165,7 +167,7 @@ impl ResultSet {
         }
         let n_keys = plan.keys.len();
         let key = |group: usize| &keys[group * n_keys..][..n_keys];
-        let nulls: Vec<Option<i64>> = plan.keys.iter().map(|&col| table.null_key(col)).collect();
+        let nulls: Vec<Option<i64>> = columns.iter().map(|&(_, null)| null).collect();
         // A null after every value, whatever number stands for it.
         let rank =
             |group: usize| key(group).iter().zip(&nulls).map(|(&n, &null)| (Some(n) == null, n));
@@ -196,11 +198,10 @@ impl ResultSet {
             order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| in_order(a.1, b.1)));
         }
         let mut valid: Vec<Option<Vec<bool>>> = vec![None; plan.output.len()];
-        let mut values: Vec<Values> = plan
-            .keys
+        let mut values: Vec<Values> = columns
             .iter()
             .enumerate()
-            .map(|(i, &col)| {
+            .map(|(i, &(column, _))| {
                 let null = nulls[i];
                 if null.is_some() {
                     let nulls = order.iter().map(|&(_, group)| Some(key(group)[i]) != null);
@@ -211,7 +212,7 @@ impl ResultSet {
                     .iter()
                     .map(|&(_, group)| key(group)[i])
                     .map(|n| if Some(n) == null { 0 } else { n });
-                match table.column(col) {
+                match column {
                     Column::Dict(d) => {
                         Values::Str(d.sharing(numbers.map(|code| code as u32).collect()))
                     }

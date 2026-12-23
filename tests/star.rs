@@ -168,21 +168,37 @@ fn a_dimension_has_a_row_of_nulls_only_for_a_missing_member() {
     assert_eq!(asterism.dimension("region"), None);
 }
 
-/// Until they read through keys, the fast backends refuse a plan that reads a dimension,
-/// and run one that does not.
+/// Until generated code reads through keys, `Compiled` refuses a plan that reads a
+/// dimension, and `Auto` interprets one.
 #[test]
-fn the_fast_backends_refuse_a_plan_that_reads_a_dimension() {
+fn only_compiled_refuses_a_plan_that_reads_a_dimension() {
     let asterism = sales();
     let engine = Engine::new().unwrap();
     let reads = bind(&asterism, &units().group_by("store.region")).unwrap();
+    let expected = Reference.execute(&asterism, &reads).unwrap();
+    assert_eq!(Vectorised.execute(&asterism, &reads).unwrap(), expected);
+    assert!(matches!(Compiled.execute(&asterism, &reads), Err(Error::Unsupported(_))));
+    for mode in [Mode::Interpret, Mode::Auto] {
+        let found = engine.execute(&asterism, &reads, mode).unwrap();
+        assert_eq!((found.result, found.backend), (expected.clone(), "vectorised"));
+    }
+    assert!(matches!(engine.execute(&asterism, &reads, Mode::Compile), Err(Error::Unsupported(_))));
     let fact_only = bind(&asterism, &units().group_by("store")).unwrap();
     let expected = Reference.execute(&asterism, &fact_only).unwrap();
-    for backend in [&Vectorised as &dyn Backend, &Compiled] {
-        assert!(matches!(backend.execute(&asterism, &reads), Err(Error::Unsupported(_))));
-        assert_eq!(backend.execute(&asterism, &fact_only).unwrap(), expected);
-    }
-    for mode in [Mode::Interpret, Mode::Compile, Mode::Auto] {
-        assert!(matches!(engine.execute(&asterism, &reads, mode), Err(Error::Unsupported(_))));
-        assert_eq!(engine.execute(&asterism, &fact_only, mode).unwrap().result, expected);
+    assert_eq!(Compiled.execute(&asterism, &fact_only).unwrap(), expected);
+}
+
+/// An empty dimension's row of nulls holds string code 0, which its empty dictionary does
+/// not have: a key of it must still read as null.
+#[test]
+fn an_empty_dimension_gives_one_null_group() {
+    let fact = Table::new(vec![("k", strings(&["a", "b", "a"]))]).unwrap();
+    let empty = Table::new(vec![("id", strings(&[])), ("name", strings(&[]))]).unwrap();
+    let asterism = Asterism::new(fact, vec![("d", empty, "id", "k")]).unwrap();
+    let query = Query::new().group_by("d.name").aggregate(Aggregate::Count);
+    let plan = bind(&asterism, &query).unwrap();
+    for backend in [&Reference as &dyn Backend, &Vectorised] {
+        let result = backend.execute(&asterism, &plan).unwrap();
+        assert_eq!(result.rows(), [[Value::Null, Value::I64(3)]], "{}", backend.name());
     }
 }

@@ -2,9 +2,8 @@
 
 use std::borrow::Cow;
 
-use super::Batch;
 use super::expr::{self, Values};
-use crate::table::bit;
+use super::{Batch, Bits};
 use crate::{BoundPred, CmpOp, NumType};
 
 /// The rows of a batch that are still wanted. `Rows` holds ascending, distinct
@@ -40,13 +39,11 @@ impl Selection {
         Selection::Rows(out)
     }
 
-    /// Whether each selected row has a value, from a validity of the whole table whose
-    /// batch starts at `start`.
-    pub(super) fn valid(&self, words: &[u64], start: usize) -> Vec<bool> {
-        let valid = |row: u32| bit(words, start + row as usize);
+    /// Whether each selected row has a value.
+    pub(super) fn valid(&self, bits: Bits) -> Vec<bool> {
         match self {
-            Selection::All(n) => (0..*n).map(valid).collect(),
-            Selection::Rows(rows) => rows.iter().map(|&row| valid(row)).collect(),
+            Selection::All(n) => (0..*n).map(|row| bits.get(row)).collect(),
+            Selection::Rows(rows) => rows.iter().map(|&row| bits.get(row)).collect(),
         }
     }
 
@@ -79,16 +76,15 @@ pub(super) fn select(batch: &Batch, pred: &BoundPred, input: &Selection) -> Sele
 
 /// The rows of `input` where every column `pred` reads has a value.
 fn with_values<'a>(batch: &Batch, pred: &BoundPred, input: &'a Selection) -> Cow<'a, Selection> {
-    if !batch.table.any_nulls() {
+    if !batch.any_nulls() {
         return Cow::Borrowed(input);
     }
     let mut columns = Vec::new();
     pred.columns(&mut columns);
     let mut rows = Cow::Borrowed(input);
     for col in columns {
-        if let Some(words) = batch.table.validity_words(col) {
-            let start = batch.rows.start;
-            rows = Cow::Owned(rows.filter(|row| bit(words, start + row as usize)));
+        if let Some(bits) = batch.validity(col) {
+            rows = Cow::Owned(rows.filter(|row| bits.get(row)));
         }
     }
     rows

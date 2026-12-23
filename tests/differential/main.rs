@@ -66,6 +66,11 @@ fn vectorised_agrees_with_reference_on_expressions() {
 }
 
 #[test]
+fn vectorised_agrees_with_reference_on_stars() {
+    assert_agrees(&Vectorised, Case::star, SEEDS);
+}
+
+#[test]
 fn vectorised_agrees_with_reference_on_nulls() {
     assert_agrees(&Vectorised, Case::nulls, SEEDS);
 }
@@ -143,18 +148,19 @@ fn vectorised_agrees_with_reference_on_sums_by_mixed_columns() {
 fn an_engine_agrees_with_reference_in_every_mode() {
     let engine = Engine::new().unwrap();
     let mut chosen = BTreeSet::new();
-    let shapes: [Generator; 6] = [
+    let shapes: [Generator; 7] = [
         Case::any_filter,
         Case::sum_by_strings,
         Case::sum_by_mixed,
         Case::several_aggregates,
         Case::expressions,
         Case::nulls,
+        Case::star,
     ];
     for seed in SEEDS {
         for (shape, generate) in shapes.into_iter().enumerate() {
-            // Each shape takes every sixth seed, to keep the test short.
-            if seed % 6 != shape as u64 {
+            // Each shape takes every seventh seed, to keep the test short.
+            if seed % 7 != shape as u64 {
                 continue;
             }
             let Case { table, query } = generate(seed);
@@ -169,7 +175,11 @@ fn an_engine_agrees_with_reference_in_every_mode() {
             let runs = if table.fact().rows() >= 20_000 { 5 } else { 1 };
             let auto = std::iter::repeat_n(Mode::Auto, runs);
             for mode in [Mode::Interpret, Mode::Compile].into_iter().chain(auto) {
-                let found = engine.execute(&table, &plan, mode).unwrap();
+                let found = match engine.execute(&table, &plan, mode) {
+                    // Generated code does not read through keys yet.
+                    Err(Error::Unsupported(_)) if mode == Mode::Compile && shape == 6 => continue,
+                    found => found.unwrap(),
+                };
                 assert!(
                     expected.approx_eq(&found.result, 1e-9),
                     "seed {seed}, {mode:?}: {plan:#?}"
