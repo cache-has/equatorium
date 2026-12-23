@@ -414,7 +414,8 @@ fn generated_filtered_sums_cover_the_edges() {
             panic!("seed {seed}: not a single i64 comparison: {plan:?}")
         };
         let Column::I64(values) = table.column(col) else { unreachable!("bind checked this") };
-        let some_pass = !Reference.execute(&table, &plan).unwrap().rows().is_empty();
+        // The sum is null where no row passes, there being no nulls.
+        let some_pass = Reference.execute(&table, &plan).unwrap().rows()[0][0] != Value::Null;
         let rows = table.rows();
         // Separates `<` from `<=`, and each from the other operators.
         if values.contains(&value) && values.iter().any(|&v| v < value) {
@@ -716,6 +717,8 @@ fn generated_aggregates_cover_the_edges() {
             panic!("seed {seed}: not a single i64 comparison: {plan:?}")
         };
         let found = Reference.execute(&table, &plan).unwrap().rows();
+        let count = Plan { keys: vec![], aggs: vec![BoundAgg::Count], ..plan.clone() };
+        let nothing_passes = Reference.execute(&table, &count).unwrap().rows() == [[Value::I64(0)]];
         let is_string = |col: &usize| matches!(table.column(*col), Column::Dict(_));
         let possible: f64 = plan.keys.iter().fold(1.0, |n, &col| match table.column(col) {
             Column::Dict(d) => n * d.values().len() as f64,
@@ -746,7 +749,7 @@ fn generated_aggregates_cover_the_edges() {
             ("five aggregates", plan.aggs.len() == 5),
             ("one column twice", (1..columns.len()).any(|i| columns[..i].contains(&columns[i]))),
             ("the filtered column", columns.contains(&filter)),
-            ("nothing passes", table.rows() > 0 && found.is_empty()),
+            ("nothing passes", table.rows() > 0 && nothing_passes),
             // The neutral value, which must not look like a missing one.
             ("minimum of MAX", is_result(i64::MAX, |agg| matches!(agg, BoundAgg::Min(..)))),
             ("maximum of MIN", is_result(i64::MIN, |agg| matches!(agg, BoundAgg::Max(..)))),

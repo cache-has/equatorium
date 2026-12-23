@@ -76,7 +76,9 @@ A column may have nulls: `Table::with_nulls` takes, beside each column, which ro
 a value. A comparison that reads a null is unknown, and `And`, `Or` and `Not` follow
 three-valued logic; a row passes only if the filter is true. Sums, minima, maxima and
 averages skip nulls, and are null for a group with no values; `Count` counts rows. Rows
-whose key is null form one group, after every value. NaN is a value, not a null.
+whose key is null form one group, after every value. NaN is a value, not a null. A
+query without a group-by over no rows gives one row, as in SQL: a count of 0, and nulls
+for the rest.
 On a table with nulls, `Vectorised` and `Compiled` move every `Not` onto the comparisons
 first (De Morgan's laws hold in three-valued logic), so that each comparison, negated or
 not, passes only rows whose columns have values. An aggregate of a column with nulls

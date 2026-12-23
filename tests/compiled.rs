@@ -483,10 +483,11 @@ fn passing(column: Column, filter: Pred) -> i64 {
     let table = Table::new(vec![("c", column), ("power", Column::I64(powers))]).unwrap();
     let query = Query::new().filter(filter).aggregate(Aggregate::Sum("power".into()));
     let result = Compiled.execute(&table, &bind(&table, &query).unwrap()).unwrap();
-    match result.rows().first().map(|row| &row[..]) {
-        None => 0,
-        Some([Value::I64(sum)]) => *sum,
-        Some(row) => panic!("not one i64 sum: {row:?}"),
+    // A sum of no rows is null; without a group-by there is always the one row.
+    match result.row(0)[..] {
+        [Value::Null] => 0,
+        [Value::I64(sum)] => sum,
+        ref row => panic!("not one i64 sum: {row:?}"),
     }
 }
 

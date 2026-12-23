@@ -47,6 +47,10 @@ impl Backend for Reference {
             }
         }
 
+        // A global aggregate over no rows is one row, as in SQL: a count of 0, the rest null.
+        if plan.keys.is_empty() && groups.is_empty() {
+            groups.insert(vec![], plan.aggs.iter().map(init).collect());
+        }
         let rows = groups
             .into_iter()
             .map(|(key, accs)| {

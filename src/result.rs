@@ -155,6 +155,14 @@ impl ResultSet {
         keys: &[i64],
         aggregates: impl Fn(usize) -> I,
     ) -> Self {
+        // A global aggregate over no rows is one row, as in SQL: a count of 0, the rest null.
+        if plan.keys.is_empty() && groups == 0 {
+            let none = |agg: &BoundAgg| match agg {
+                BoundAgg::Count => Value::I64(0),
+                _ => Value::Null,
+            };
+            return Self::new(plan.output.clone(), 0, vec![plan.aggs.iter().map(none).collect()]);
+        }
         let n_keys = plan.keys.len();
         let key = |group: usize| &keys[group * n_keys..][..n_keys];
         let nulls: Vec<Option<i64>> = plan.keys.iter().map(|&col| table.null_key(col)).collect();

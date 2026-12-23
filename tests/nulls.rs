@@ -2,8 +2,8 @@
 //! are checked against it by the differential harness, and here where a case is rare.
 
 use equatorium::{
-    Aggregate, ArithOp, Backend, CmpOp, Column, DictColumn, Error, Expr, Literal, Pred, Query,
-    Reference, ResultSet, Table, Value, Vectorised, bind,
+    Aggregate, ArithOp, Backend, CmpOp, Column, Compiled, DictColumn, Error, Expr, Literal, Pred,
+    Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
 /// Rows 0 to 5. `a` is null in rows 1 and 4, `b` in row 2.
@@ -249,5 +249,41 @@ fn null_keys_in_an_array_and_in_a_hash_table() {
             .aggregate(Aggregate::Min("none".into()));
         let rows = agreed(&table, &query);
         assert!(rows.iter().any(|row| row[..keys.len()].contains(&Value::Null)), "{keys:?}");
+    }
+}
+
+#[test]
+fn a_global_aggregate_over_no_rows_is_one_row() {
+    let empty = Table::new(vec![("v", Column::I64(vec![])), ("f", Column::F64(vec![]))]).unwrap();
+    let full = Table::new(vec![("v", Column::I64(vec![1, 2])), ("f", Column::F64(vec![0.5; 2]))]);
+    let full = full.unwrap();
+    let none_pass = Pred::cmp("v", CmpOp::Gt, Literal::I64(5));
+    let aggregates = [
+        Aggregate::Count,
+        Aggregate::Sum("v".into()),
+        Aggregate::Min("f".into()),
+        Aggregate::Max("v".into()),
+        Aggregate::Avg("v".into()),
+    ];
+    let query = aggregates.into_iter().fold(Query::new(), Query::aggregate);
+    let one_row = [[Value::I64(0), Value::Null, Value::Null, Value::Null, Value::Null]];
+    let backends: [&dyn Backend; 3] = [&Reference, &Vectorised, &Compiled];
+    for (table, query) in
+        [(&empty, query.clone()), (&full, query.clone().filter(none_pass.clone()))]
+    {
+        let plan = bind(table, &query).unwrap();
+        for backend in backends {
+            assert_eq!(
+                backend.execute(table, &plan).unwrap().rows(),
+                one_row,
+                "{}",
+                backend.name()
+            );
+        }
+        // With a group-by there is no group, so no row.
+        let plan = bind(table, &query.clone().group_by("v")).unwrap();
+        for backend in backends {
+            assert!(backend.execute(table, &plan).unwrap().is_empty(), "{}", backend.name());
+        }
     }
 }

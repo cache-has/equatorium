@@ -92,7 +92,8 @@ fn string_absent_from_dictionary_matches_nothing_or_everything() {
     let eq = run(Query::new()
         .filter(Pred::cmp("region", CmpOp::Eq, Literal::Str("south".into())))
         .aggregate(Aggregate::Count));
-    assert!(eq.rows().is_empty());
+    // A count over no rows is one row of 0.
+    assert_eq!(eq.rows(), [vec![Value::I64(0)]]);
 
     let ne = run(Query::new()
         .filter(Pred::cmp("region", CmpOp::Ne, Literal::Str("south".into())))
