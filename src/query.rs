@@ -140,7 +140,7 @@ impl Pred {
     /// let large = Pred::compare(revenue, CmpOp::Gt, Expr::Literal(Literal::I64(1000)));
     /// let plan = bind(&table, &Query::new().filter(large).aggregate(Aggregate::Count))?;
     /// let result = Reference.execute(&table, &plan)?;
-    /// assert_eq!(result.rows, vec![vec![Value::I64(1)]]);
+    /// assert_eq!(result.rows(), vec![vec![Value::I64(1)]]);
     /// # Ok::<(), equatorium::Error>(())
     /// ```
     pub fn compare(left: Expr, op: CmpOp, right: Expr) -> Self {

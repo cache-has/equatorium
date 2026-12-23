@@ -5,7 +5,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
-use equatorium::{Backend, Error, Reference, ResultSet, bind};
+use equatorium::{Backend, Error, Reference, ResultSet, Value, bind};
 
 use crate::generate::Case;
 
@@ -76,20 +76,23 @@ fn first_difference(expected: &ResultSet, found: &ResultSet) -> String {
         );
     }
     // One-row result sets, so that "different" means what `approx_eq` says.
-    let row = |set: &ResultSet, i: usize| ResultSet {
-        columns: set.columns.clone(),
-        n_keys: set.n_keys,
-        rows: set.rows.get(i).cloned().into_iter().collect(),
+    let (expected_rows, found_rows) = (expected.rows(), found.rows());
+    let row = |rows: &[Vec<Value>], i: usize| {
+        ResultSet::new(
+            expected.columns.clone(),
+            expected.n_keys,
+            rows.get(i).into_iter().cloned().collect(),
+        )
     };
-    let i = (0..expected.rows.len())
-        .find(|&i| !row(expected, i).approx_eq(&row(found, i), REL_TOL))
-        .unwrap_or(expected.rows.len());
+    let i = (0..expected.len())
+        .find(|&i| !row(&expected_rows, i).approx_eq(&row(&found_rows, i), REL_TOL))
+        .unwrap_or(expected.len());
     format!(
         "result rows: expected {}, found {}\nfirst difference at result row {i}, columns {:?}\nexpected: {:?}\n   found: {:?}",
-        expected.rows.len(),
-        found.rows.len(),
+        expected.len(),
+        found.len(),
         expected.columns,
-        expected.rows.get(i),
-        found.rows.get(i),
+        expected_rows.get(i),
+        found_rows.get(i),
     )
 }

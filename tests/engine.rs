@@ -155,7 +155,7 @@ fn code_runs_again_with_other_dictionaries_and_literals() {
             })
             .collect();
         let found = engine.execute(&table, &plan, Mode::Compile).unwrap();
-        assert_eq!(found.result.rows, expected, "{size} strings");
+        assert_eq!(found.result.rows(), expected, "{size} strings");
     }
 }
 
@@ -168,7 +168,7 @@ fn an_overflow_leaves_the_code_usable() {
             .filter(Pred::cmp("x", CmpOp::Gt, Literal::I64(0)))
             .aggregate(Aggregate::Sum("x".into()));
         let execution = engine.execute(&table, &bind(&table, &query).unwrap(), Mode::Compile)?;
-        Ok(execution.result.rows)
+        Ok(execution.result.rows())
     };
     assert_eq!(sum(vec![1, 2]), Ok(vec![vec![Value::I64(3)]]));
     assert_eq!(sum(vec![i64::MAX, 1]), Err(Error::Overflow("sum(x)".into())));

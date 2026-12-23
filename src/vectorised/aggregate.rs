@@ -71,13 +71,13 @@ impl<'a> Aggregation<'a> {
             Some(order) => order.iter().flat_map(|&group| groups.key(group)).copied().collect(),
             None => Cow::Borrowed(groups.keys()),
         };
-        ResultSet::from_groups(table, plan, groups.len(), &keys, |i, row| {
+        ResultSet::from_groups(table, plan, groups.len(), &keys, |i| {
             let group = order.as_ref().map_or(i, |order| order[i]);
-            row.extend(states.iter().map(|states| match states {
+            states.iter().map(move |states| match states {
                 States::I64(v) => Value::I64(v[group]),
                 States::F64(v) => Value::F64(v[group]),
                 States::Avg(v) => Value::F64(v[group].0 / v[group].1 as f64),
-            }));
+            })
         })
     }
 }

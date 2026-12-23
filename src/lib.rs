@@ -24,7 +24,7 @@ pub use error::Error;
 pub use plan::{BoundAgg, BoundExpr, BoundPred, NumType, Plan, bind};
 pub use query::{Aggregate, ArithOp, CmpOp, Expr, Literal, Pred, Query};
 pub use reference::Reference;
-pub use result::{ResultSet, Value};
+pub use result::{ResultSet, Value, Values};
 pub use table::Table;
 pub use vectorised::Vectorised;
 

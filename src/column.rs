@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::Error;
 
@@ -10,11 +11,12 @@ pub enum DataType {
 }
 
 /// Strings are stored once and referred to by code. Grouping and equality
-/// filters on a string column then run on `u32`s and never touch the text.
+/// filters on a string column then run on `u32`s and never touch the text. The strings
+/// are shared, so a result's key column refers to its table's without copying them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DictColumn {
     codes: Vec<u32>,
-    values: Vec<String>,
+    values: Arc<[String]>,
 }
 
 impl DictColumn {
@@ -55,7 +57,12 @@ impl DictColumn {
         }
         codes.iter_mut().for_each(|code| *code = sorted_code[*code as usize]);
         values.sort_unstable();
-        Ok(Self { codes, values })
+        Ok(Self { codes, values: values.into() })
+    }
+
+    /// Other codes into the same strings.
+    pub(crate) fn sharing(&self, codes: Vec<u32>) -> Self {
+        Self { codes, values: Arc::clone(&self.values) }
     }
 
     pub fn codes(&self) -> &[u32] {

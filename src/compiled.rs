@@ -207,8 +207,8 @@ impl Codes {
         })?;
         let count = groups.len() / group_words;
         let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
-        let result = ResultSet::from_groups(table, plan, count, &keys, |group, result| {
-            result.extend(row.results(&groups[group * group_words..][..group_words]));
+        let result = ResultSet::from_groups(table, plan, count, &keys, |group| {
+            row.results(&groups[group * group_words..][..group_words])
         });
         Ok((result, passed))
     }
@@ -465,7 +465,7 @@ mod tests {
                     filter::passing_bits(&table, plan.filter.as_ref(), start..rows.min(start + 64));
                 i64::from(bits.count_ones())
             });
-            let counted = Reference.execute(&table, &plan).unwrap().rows;
+            let counted = Reference.execute(&table, &plan).unwrap().rows();
             assert_eq!(counted, [vec![crate::Value::I64(all_bits.sum())]], "{query:?}");
             for range in [0..1, 0..64, 5..21, 136..200, 199..200] {
                 let bits = filter::passing_bits(&table, plan.filter.as_ref(), range.clone());

@@ -20,7 +20,7 @@ fn integer_sum_overflow_across_batches_is_an_error() {
 
     // The row that would overflow is filtered out, so it must not be summed.
     let plan = bind(&table, &sum.filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(1)))).unwrap();
-    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, [vec![Value::I64(i64::MAX)]]);
+    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows(), [vec![Value::I64(i64::MAX)]]);
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn groups_keep_their_rows_as_the_hash_table_grows() {
     let expected: Vec<_> = (0..GROUPS)
         .map(|id| [(id / 2) << 20, id % 2, 2, 2 * id + GROUPS].map(Value::I64).to_vec())
         .collect();
-    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, expected);
+    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows(), expected);
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn a_key_domain_too_large_to_count_still_groups() {
             row
         })
         .collect();
-    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows, expected);
+    assert_eq!(Vectorised.execute(&table, &plan).unwrap().rows(), expected);
 }
 
 #[test]

@@ -109,7 +109,7 @@ fn measure(cell: &Cell, state: &mut u64) {
         empty_times.push(start.elapsed());
         black_box(result).expect("the shape is supported");
         assert_eq!(results[0], results[1], "the backends disagree, so no timing is valid");
-        found = results[0].as_ref().map_or(0, |result| result.rows.len());
+        found = results[0].as_ref().map_or(0, |result| result.rows().len());
         run += 1;
     }
     let Cell { shape, rows, pass_percent, order } = cell;

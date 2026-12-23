@@ -175,7 +175,7 @@ impl Engine {
             }
             (found, Vectorised.name())
         };
-        history.groups = Some(result.rows.len());
+        history.groups = Some(result.len());
         history.passing = Some(passed as f64 / table.rows() as f64);
         Ok(Execution { result, backend })
     }

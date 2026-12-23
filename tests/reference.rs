@@ -1,6 +1,6 @@
 use equatorium::{
     Aggregate, ArithOp, Backend, BoundExpr, BoundPred, CmpOp, Column, DictColumn, Error, Expr,
-    Literal, Plan, Pred, Query, Reference, ResultSet, Table, Value, bind,
+    Literal, Plan, Pred, Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
 fn sales() -> Table {
@@ -36,7 +36,7 @@ fn groups_by_one_dimension_sorted_by_key() {
         .aggregate(Aggregate::Count));
     assert_eq!(result.columns, ["region", "sum(units)", "count"]);
     assert_eq!(
-        result.rows,
+        result.rows(),
         [
             vec![s("east"), Value::I64(60), Value::I64(2)],
             vec![s("north"), Value::I64(50), Value::I64(1)],
@@ -52,7 +52,7 @@ fn groups_by_two_dimensions() {
         .group_by("region")
         .aggregate(Aggregate::Max("price".into())));
     assert_eq!(
-        result.rows,
+        result.rows(),
         [
             vec![Value::I64(2024), s("east"), Value::F64(2.0)],
             vec![Value::I64(2024), s("west"), Value::F64(1.5)],
@@ -72,7 +72,7 @@ fn filters_before_aggregating() {
         .aggregate(Aggregate::Avg("price".into()))
         .aggregate(Aggregate::Min("units".into())));
     assert_eq!(
-        result.rows,
+        result.rows(),
         [vec![Value::I64(130), Value::F64((2.5 + 3.0 + 4.0) / 3.0), Value::I64(30)]]
     );
 }
@@ -84,7 +84,7 @@ fn or_and_not_compose() {
     let result = run(Query::new()
         .filter(Pred::Not(Box::new(Pred::Or(Box::new(cheap), Box::new(dear)))))
         .aggregate(Aggregate::Count));
-    assert_eq!(result.rows, [vec![Value::I64(4)]]);
+    assert_eq!(result.rows(), [vec![Value::I64(4)]]);
 }
 
 #[test]
@@ -92,12 +92,12 @@ fn string_absent_from_dictionary_matches_nothing_or_everything() {
     let eq = run(Query::new()
         .filter(Pred::cmp("region", CmpOp::Eq, Literal::Str("south".into())))
         .aggregate(Aggregate::Count));
-    assert!(eq.rows.is_empty());
+    assert!(eq.rows().is_empty());
 
     let ne = run(Query::new()
         .filter(Pred::cmp("region", CmpOp::Ne, Literal::Str("south".into())))
         .aggregate(Aggregate::Count));
-    assert_eq!(ne.rows, [vec![Value::I64(6)]]);
+    assert_eq!(ne.rows(), [vec![Value::I64(6)]]);
 }
 
 #[test]
@@ -140,6 +140,26 @@ fn table_rejects_ragged_and_duplicate_columns() {
 }
 
 #[test]
+fn string_keys_from_different_dictionaries_compare_as_strings() {
+    // "aaa" is filtered out, so `Reference`'s own dictionary numbers "east" 0 where the
+    // table's, which `Vectorised` shares, numbers it 1.
+    let table = Table::new(vec![
+        ("region", Column::Dict(DictColumn::from_strs(["aaa", "east", "west"]).unwrap())),
+        ("units", Column::I64(vec![0, 1, 1])),
+    ])
+    .unwrap();
+    let query = Query::new()
+        .filter(Pred::cmp("units", CmpOp::Gt, Literal::I64(0)))
+        .group_by("region")
+        .aggregate(Aggregate::Count);
+    let plan = bind(&table, &query).unwrap();
+    let (expected, found) = (Reference.execute(&table, &plan), Vectorised.execute(&table, &plan));
+    let (expected, found) = (expected.unwrap(), found.unwrap());
+    assert_eq!(expected, found);
+    assert_eq!(found.rows(), [vec![s("east"), Value::I64(1)], vec![s("west"), Value::I64(1)]]);
+}
+
+#[test]
 fn approx_eq_tolerates_float_noise_only() {
     let make = |v: f64, n: i64| {
         ResultSet::new(vec!["s".into(), "n".into()], 0, vec![vec![Value::F64(v), Value::I64(n)]])
@@ -169,7 +189,7 @@ fn arith(op: ArithOp, a: Expr, b: Expr) -> Expr {
 fn count(table: &Table, pred: Pred) -> Result<i64, Error> {
     let plan = bind(table, &Query::new().filter(pred).aggregate(Aggregate::Count))?;
     let result = Reference.execute(table, &plan)?;
-    Ok(result.rows.first().map_or(0, |row| match row[0] {
+    Ok(result.rows().first().map_or(0, |row| match row[0] {
         Value::I64(n) => n,
         _ => unreachable!("a count is an integer"),
     }))

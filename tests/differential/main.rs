@@ -182,9 +182,10 @@ fn broken_backends_are_caught() {
         Broken {
             name: "drops the last group",
             run: |table, plan| {
-                let mut result = Reference.execute(table, plan)?;
-                result.rows.pop();
-                Ok(result)
+                let result = Reference.execute(table, plan)?;
+                let mut rows = result.rows();
+                rows.pop();
+                Ok(ResultSet::new(result.columns, result.n_keys, rows))
             },
         },
         Broken {
@@ -319,7 +320,7 @@ fn generated_cases_cover_the_edges() {
     for seed in SEEDS {
         let Case { table, query } = Case::from_seed(seed);
         let plan = bind(&table, &query).unwrap();
-        let groups = Reference.execute(&table, &plan).unwrap().rows.len();
+        let groups = Reference.execute(&table, &plan).unwrap().rows().len();
         if let Some(filter) = &query.filter {
             note(filter, &table, &mut seen);
         }
@@ -402,7 +403,7 @@ fn generated_filtered_sums_cover_the_edges() {
             panic!("seed {seed}: not a single i64 comparison: {plan:?}")
         };
         let Column::I64(values) = table.column(col) else { unreachable!("bind checked this") };
-        let some_pass = !Reference.execute(&table, &plan).unwrap().rows.is_empty();
+        let some_pass = !Reference.execute(&table, &plan).unwrap().rows().is_empty();
         let rows = table.rows();
         // Separates `<` from `<=`, and each from the other operators.
         if values.contains(&value) && values.iter().any(|&v| v < value) {
@@ -441,7 +442,7 @@ fn generated_grouped_sums_cover_the_edges() {
         };
         let rows = table.rows();
         let possible = key.values().len();
-        let found = Reference.execute(&table, &plan).unwrap().rows.len();
+        let found = Reference.execute(&table, &plan).unwrap().rows().len();
         let changes = key.codes().windows(2).filter(|w| w[0] != w[1]).count();
         let edges = [
             ("no rows", rows == 0),
@@ -560,7 +561,7 @@ fn generated_sums_by_strings_cover_the_edges() {
         let rows = table.rows();
         let sizes: Vec<usize> = keys.iter().map(|d| d.values().len()).collect();
         let possible: f64 = sizes.iter().map(|&n| n as f64).product();
-        let found = Reference.execute(&table, &plan).unwrap().rows.len();
+        let found = Reference.execute(&table, &plan).unwrap().rows().len();
         let changes =
             (1..rows).filter(|&r| keys.iter().any(|d| d.codes()[r] != d.codes()[r - 1])).count();
         let edges = [
@@ -633,7 +634,7 @@ fn generated_sums_by_mixed_columns_cover_the_edges() {
     for seed in SEEDS {
         let Case { table, query } = Case::sum_by_mixed(seed);
         let plan = bind(&table, &query).unwrap();
-        let found = Reference.execute(&table, &plan).unwrap().rows;
+        let found = Reference.execute(&table, &plan).unwrap().rows();
         let rows = table.rows();
         let is_integer = |col: &usize| matches!(table.column(*col), Column::I64(_));
         let integers = plan.keys.iter().filter(|col| is_integer(col)).count();
@@ -703,7 +704,7 @@ fn generated_aggregates_cover_the_edges() {
         let Some(BoundPred::CmpI64 { col: filter, .. }) = plan.filter else {
             panic!("seed {seed}: not a single i64 comparison: {plan:?}")
         };
-        let found = Reference.execute(&table, &plan).unwrap().rows;
+        let found = Reference.execute(&table, &plan).unwrap().rows();
         let is_string = |col: &usize| matches!(table.column(*col), Column::Dict(_));
         let possible: f64 = plan.keys.iter().fold(1.0, |n, &col| match table.column(col) {
             Column::Dict(d) => n * d.values().len() as f64,
@@ -859,7 +860,7 @@ fn generated_expressions_cover_the_edges() {
         if matches!(filter, BoundPred::Compare { .. }) {
             let count = Plan { keys: vec![], aggs: vec![BoundAgg::Count], ..plan.clone() };
             let found = Reference.execute(&table, &count).unwrap();
-            if let [row] = &found.rows[..]
+            if let [row] = &found.rows()[..]
                 && row[0] != Value::I64(table.rows() as i64)
             {
                 seen.insert("some rows pass, some fail".to_owned());

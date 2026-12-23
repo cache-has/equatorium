@@ -64,8 +64,10 @@ compares the result as it would a column. `Compiled` builds the expression into 
 generated loop, every operator on every row; its code depends on the operators, their
 types and the columns they read, not on the literals.
 
-All backends give the same result for a plan. Rows are sorted by the group-by columns,
-strings in the order of their bytes. A sum of `i64` that overflows on the way is an
+All backends give the same result for a plan. A `ResultSet` holds a vector for each
+column, one entry per group; a string key holds codes into its table's strings, which it
+shares rather than copies, so it outlives the table. `row` and `rows` build cells on
+demand. Groups are sorted by the group-by columns, strings in the order of their bytes. A sum of `i64` that overflows on the way is an
 error. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
 else.
 

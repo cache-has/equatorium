@@ -13,7 +13,7 @@ fn integer_sum_overflow_is_an_error() {
         let query = Query::new()
             .filter(Pred::cmp("x", op, Literal::I64(literal)))
             .aggregate(Aggregate::Sum("x".into()));
-        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
     };
     let overflow = Err(Error::Overflow("sum(x)".into()));
     assert_eq!(sum_where(vec![i64::MAX, 0, 1], CmpOp::Ne, 5), overflow);
@@ -34,7 +34,7 @@ fn a_sum_of_zero_is_not_an_empty_result() {
         .filter(Pred::cmp("x", CmpOp::Lt, Literal::I64(9)))
         .aggregate(Aggregate::Sum("x".into()));
     let result = Compiled.execute(&table, &bind(&table, &query).unwrap()).unwrap();
-    assert_eq!(result.rows, [vec![Value::I64(0)]]);
+    assert_eq!(result.rows(), [vec![Value::I64(0)]]);
 }
 
 /// `sum(x)` grouped by `k`, over the rows where `x` is not 5.
@@ -48,7 +48,7 @@ fn grouped_sum(rows: &[(&str, i64)]) -> Result<Vec<Vec<Value>>, Error> {
         .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
         .group_by("k")
         .aggregate(Aggregate::Sum("x".into()));
-    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
 }
 
 fn group(key: &str, sum: i64) -> Vec<Value> {
@@ -118,7 +118,7 @@ fn sum_by_strings(rows: &[(Vec<String>, i64)]) -> Result<Vec<Vec<Value>>, Error>
             query = query.group_by(&format!("k{i}"));
         }
         let table = Table::new(columns).unwrap();
-        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
     };
     let failing = vec![(rows[rows.len() - 1].0.clone(), 5); 20 * rows.len()];
     let result = run(rows);
@@ -196,7 +196,7 @@ fn run_sum_by_integer(rows: &[(i64, i64)]) -> Result<Vec<Vec<Value>>, Error> {
         .filter(Pred::cmp("x", CmpOp::Ne, Literal::I64(5)))
         .group_by("k")
         .aggregate(Aggregate::Sum("x".into()));
-    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+    Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn sum_by_integers<const N: usize>(rows: &[([i64; N], i64)]) -> Result<Vec<Vec<V
             query = query.group_by(&format!("k{i}"));
         }
         let table = Table::new(columns).unwrap();
-        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows)
+        Compiled.execute(&table, &bind(&table, &query).unwrap()).map(|result| result.rows())
     };
     let failing = vec![(rows[rows.len() - 1].0, 5); 20 * rows.len()];
     let result = run(rows);
@@ -311,7 +311,7 @@ fn agrees_with_reference(columns: Vec<(&str, Column)>, keys: &[&str]) -> Vec<Vec
     let expected = Reference.execute(&table, &plan).unwrap();
     assert_eq!(Compiled.execute(&table, &plan).as_ref(), Ok(&expected), "compiled");
     assert_eq!(Vectorised.execute(&table, &plan).as_ref(), Ok(&expected), "vectorised");
-    expected.rows
+    expected.rows()
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn aggregates(
             .iter()
             .cloned()
             .fold(Query::new().filter(filter).group_by(key), Query::aggregate);
-        let mut result = Compiled.execute(&table, &bind(&table, &query).unwrap())?.rows;
+        let mut result = Compiled.execute(&table, &bind(&table, &query).unwrap())?.rows();
         for row in &mut result {
             if let Value::Str(key) = &row[0] {
                 row[0] = Value::I64(key.parse().unwrap());
@@ -483,7 +483,7 @@ fn passing(column: Column, filter: Pred) -> i64 {
     let table = Table::new(vec![("c", column), ("power", Column::I64(powers))]).unwrap();
     let query = Query::new().filter(filter).aggregate(Aggregate::Sum("power".into()));
     let result = Compiled.execute(&table, &bind(&table, &query).unwrap()).unwrap();
-    match result.rows.first().map(|row| &row[..]) {
+    match result.rows().first().map(|row| &row[..]) {
         None => 0,
         Some([Value::I64(sum)]) => *sum,
         Some(row) => panic!("not one i64 sum: {row:?}"),
@@ -580,7 +580,7 @@ fn floats_aggregate_as_in_the_reference() {
             // As text, where a NaN equals a NaN. The sign of a zero minimum or maximum is
             // not defined, so it is left out.
             let text = |rows: &[Vec<Value>]| format!("{rows:?}").replace("-0.0", "0.0");
-            assert_eq!(text(&found.rows), text(&expected.rows), "by {key}, {failing} failing");
+            assert_eq!(text(&found.rows()), text(&expected.rows()), "by {key}, {failing} failing");
         }
     }
 }
