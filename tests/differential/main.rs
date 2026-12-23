@@ -872,3 +872,88 @@ fn generated_expressions_cover_the_edges() {
     // comparisons for each type, two kinds of rejection, and one filter that splits rows.
     assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
 }
+
+/// Nulls only `Reference` runs so far: this shows the generator reaches what the other
+/// backends will be checked on.
+#[test]
+fn generated_nulls_cover_the_edges() {
+    fn reads(pred: &BoundPred, nullable: &dyn Fn(usize) -> bool) -> bool {
+        fn expr(node: &BoundExpr, nullable: &dyn Fn(usize) -> bool) -> bool {
+            match node {
+                BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => nullable(*col),
+                BoundExpr::Arith { left, right, .. } => {
+                    expr(left, nullable) || expr(right, nullable)
+                }
+                BoundExpr::ToF64(inner) => expr(inner, nullable),
+                BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => false,
+            }
+        }
+        match pred {
+            BoundPred::CmpI64 { col, .. }
+            | BoundPred::CmpF64 { col, .. }
+            | BoundPred::CodeEq { col, .. } => nullable(*col),
+            BoundPred::Compare { left, right, .. } => expr(left, nullable) || expr(right, nullable),
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => reads(a, nullable) || reads(b, nullable),
+            BoundPred::Not(a) => reads(a, nullable),
+        }
+    }
+    fn walk(pred: &BoundPred, nullable: &dyn Fn(usize) -> bool, seen: &mut BTreeSet<String>) {
+        if !reads(pred, nullable) {
+            return;
+        }
+        let what = match pred {
+            BoundPred::Compare { .. } => "arithmetic over a nullable column",
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                walk(a, nullable, seen);
+                walk(b, nullable, seen);
+                if matches!(pred, BoundPred::And(..)) { "and over nulls" } else { "or over nulls" }
+            }
+            BoundPred::Not(a) => {
+                walk(a, nullable, seen);
+                "not over nulls"
+            }
+            _ => "comparison of a nullable column",
+        };
+        seen.insert(what.to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    let mut bound = 0;
+    for seed in SEEDS {
+        let Case { table, query } = Case::nulls(seed);
+        let plan = match bind(&table, &query) {
+            Ok(plan) => plan,
+            Err(Error::Overflow(_)) => continue,
+            Err(e) => panic!("seed {seed}: {e}"),
+        };
+        bound += 1;
+        let columns = plan.output.len();
+        let nullable = |col: usize| table.has_nulls(col);
+        if let Some(filter) = &plan.filter {
+            walk(filter, &nullable, &mut seen);
+        }
+        let result = Reference
+            .execute(&table, &plan)
+            .unwrap_or_else(|e| panic!("seed {seed}: reference failed: {e}"));
+        for column in 0..columns {
+            if result.validity(column).is_some() {
+                let kind = if column < plan.keys.len() { "key" } else { "aggregate" };
+                seen.insert(format!("null {kind} in a result"));
+            }
+        }
+        for &col in plan.keys.iter().chain(plan.aggs.iter().filter_map(|agg| match agg {
+            BoundAgg::Count => None,
+            BoundAgg::Sum(col, _)
+            | BoundAgg::Min(col, _)
+            | BoundAgg::Max(col, _)
+            | BoundAgg::Avg(col, _) => Some(col),
+        })) {
+            if (0..table.rows()).all(|row| !table.is_valid(col, row)) && table.rows() > 0 {
+                seen.insert("a column read that is all null".to_owned());
+            }
+        }
+    }
+    assert!(bound * 2 >= SEEDS.end as usize, "only {bound} of {} bind", SEEDS.end);
+    // Comparisons, arithmetic, and, or and not over nullable columns; null keys and null
+    // aggregates in results; a key or aggregate column of nothing but nulls.
+    assert_eq!(seen.len(), 8, "only generated: {seen:#?}");
+}

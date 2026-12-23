@@ -34,6 +34,9 @@ impl Backend for Vectorised {
 impl Vectorised {
     /// Also returns how many rows passed the filter, which `Engine` keeps for its choice.
     pub(crate) fn run(&self, table: &Table, plan: &Plan) -> Result<(ResultSet, usize), Error> {
+        if table.any_nulls() {
+            return Err(Error::Unsupported("vectorised backend: a table with nulls".into()));
+        }
         let mut aggregation = Aggregation::new(table, plan);
         let mut passed = 0;
         for start in (0..table.rows()).step_by(BATCH_ROWS) {

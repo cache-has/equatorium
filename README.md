@@ -71,6 +71,14 @@ demand. Groups are sorted by the group-by columns, strings in the order of their
 error. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
 else.
 
+A column may have nulls: `Table::with_nulls` takes, beside each column, which rows have
+a value. A comparison that reads a null is unknown, and `And`, `Or` and `Not` follow
+three-valued logic; a row passes only if the filter is true. Sums, minima, maxima and
+averages skip nulls, and are null for a group with no values; `Count` counts rows. Rows
+whose key is null form one group, after every value. NaN is a value, not a null. Only
+`Reference` runs a table with nulls so far; the other backends return
+`Error::Unsupported` for one.
+
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
 backend that ran. The engine keeps generated code, which depends on the shape of the

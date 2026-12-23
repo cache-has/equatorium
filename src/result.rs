@@ -8,10 +8,12 @@ pub enum Value {
     I64(i64),
     F64(f64),
     Str(String),
+    Null,
 }
 
 /// A column of a result. A string key keeps its table's codes and shares its table's
-/// dictionary, so a result costs no string per group.
+/// dictionary, so a result costs no string per group. A null's slot holds 0, or code 0;
+/// which cells are null the result says beside.
 #[derive(Debug, Clone)]
 pub enum Values {
     I64(Vec<i64>),
@@ -44,6 +46,8 @@ impl Values {
         match (self, value) {
             (Values::I64(v), Value::I64(x)) => v.push(x),
             (Values::F64(v), Value::F64(x)) => v.push(x),
+            (Values::I64(v), Value::Null) => v.push(0),
+            (Values::F64(v), Value::Null) => v.push(0.0),
             _ => unreachable!("bind gives every aggregate one numeric type"),
         }
     }
@@ -87,46 +91,58 @@ pub struct ResultSet {
     pub columns: Vec<String>,
     pub n_keys: usize,
     values: Vec<Values>,
+    /// For each column, `true` where a cell has a value; `None` if all have.
+    valid: Vec<Option<Vec<bool>>>,
     // Kept apart from the columns: a query of no columns still has its one group.
     len: usize,
 }
 
 impl ResultSet {
-    /// From rows of cells. Each column takes the type of its first row's cell.
+    /// From rows of cells. Each column takes the type of its first cell that is not null.
     pub fn new(columns: Vec<String>, n_keys: usize, mut rows: Vec<Vec<Value>>) -> Self {
         rows.sort_by(|a, b| cmp_keys(&a[..n_keys], &b[..n_keys]));
         let len = rows.len();
-        let values = (0..rows.first().map_or(columns.len(), Vec::len))
-            .map(|column| {
-                let cells = || rows.iter().map(move |row| &row[column]);
-                match cells().next() {
-                    Some(Value::Str(_)) => Values::Str(
-                        DictColumn::from_strs(cells().map(|cell| match cell {
-                            Value::Str(s) => s,
-                            _ => unreachable!("a column of a result has one type"),
-                        }))
-                        .expect("a result has fewer strings than a u32 counts"),
-                    ),
-                    Some(Value::F64(_)) => Values::F64(
-                        cells()
-                            .map(|cell| match cell {
-                                Value::F64(x) => *x,
-                                _ => unreachable!("a column of a result has one type"),
-                            })
-                            .collect(),
-                    ),
-                    _ => Values::I64(
-                        cells()
-                            .map(|cell| match cell {
-                                Value::I64(x) => *x,
-                                _ => unreachable!("a column of a result has one type"),
-                            })
-                            .collect(),
-                    ),
-                }
+        let width = rows.first().map_or(columns.len(), Vec::len);
+        let cells = |column: usize| rows.iter().map(move |row| &row[column]);
+        let one_type = || -> ! { unreachable!("a column of a result has one type") };
+        let values = (0..width)
+            .map(|column| match cells(column).find(|cell| !matches!(cell, Value::Null)) {
+                Some(Value::Str(_)) => Values::Str(
+                    DictColumn::from_strs(cells(column).map(|cell| match cell {
+                        Value::Str(s) => s.as_str(),
+                        Value::Null => "",
+                        _ => one_type(),
+                    }))
+                    .expect("a result has fewer strings than a u32 counts"),
+                ),
+                Some(Value::F64(_)) => Values::F64(
+                    cells(column)
+                        .map(|cell| match cell {
+                            Value::F64(x) => *x,
+                            Value::Null => 0.0,
+                            _ => one_type(),
+                        })
+                        .collect(),
+                ),
+                _ => Values::I64(
+                    cells(column)
+                        .map(|cell| match cell {
+                            Value::I64(x) => *x,
+                            Value::Null => 0,
+                            _ => one_type(),
+                        })
+                        .collect(),
+                ),
             })
             .collect();
-        Self { columns, n_keys, values, len }
+        let valid = (0..width)
+            .map(|column| {
+                let valid: Vec<bool> =
+                    cells(column).map(|cell| !matches!(cell, Value::Null)).collect();
+                valid.contains(&false).then_some(valid)
+            })
+            .collect();
+        Self { columns, n_keys, values, valid, len }
     }
 
     /// For groups whose keys are still numbers: `keys` has one per group-by column, group
@@ -183,12 +199,18 @@ impl ResultSet {
             | BoundAgg::Max(_, NumType::I64) => Values::I64(Vec::with_capacity(groups)),
             _ => Values::F64(Vec::with_capacity(groups)),
         }));
-        for &(_, group) in &order {
-            for (column, value) in values[n_keys..].iter_mut().zip(aggregates(group)) {
+        let mut valid: Vec<Option<Vec<bool>>> = vec![None; values.len()];
+        for (at, &(_, group)) in order.iter().enumerate() {
+            let columns = values[n_keys..].iter_mut().zip(&mut valid[n_keys..]);
+            for ((column, valid), value) in columns.zip(aggregates(group)) {
+                let null = value == Value::Null;
+                if null || valid.is_some() {
+                    valid.get_or_insert_with(|| vec![true; at]).push(!null);
+                }
                 column.push(value);
             }
         }
-        Self { columns: plan.output.clone(), n_keys, values, len: groups }
+        Self { columns: plan.output.clone(), n_keys, values, valid, len: groups }
     }
 
     /// The number of groups.
@@ -205,9 +227,21 @@ impl ResultSet {
         &self.values
     }
 
+    /// For a column, `true` where its cell has a value; `None` if every cell has.
+    pub fn validity(&self, column: usize) -> Option<&[bool]> {
+        self.valid[column].as_deref()
+    }
+
+    fn is_null(&self, column: usize, row: usize) -> bool {
+        self.valid[column].as_ref().is_some_and(|valid| !valid[row])
+    }
+
     /// The cells of one group, built from the columns.
     pub fn row(&self, i: usize) -> Vec<Value> {
-        self.values.iter().map(|column| column.get(i)).collect()
+        let cell = |(c, column): (usize, &Values)| {
+            if self.is_null(c, i) { Value::Null } else { column.get(i) }
+        };
+        self.values.iter().enumerate().map(cell).collect()
     }
 
     pub fn rows(&self) -> Vec<Vec<Value>> {
@@ -221,11 +255,12 @@ impl ResultSet {
             && self.n_keys == other.n_keys
             && self.len == other.len
             && self.values.len() == other.values.len()
-            && self
-                .values
-                .iter()
-                .zip(&other.values)
-                .all(|(a, b)| (0..self.len).all(|row| a.cell_eq(b, row, rel_tol)))
+            && self.values.iter().zip(&other.values).enumerate().all(|(c, (a, b))| {
+                (0..self.len).all(|row| match (self.is_null(c, row), other.is_null(c, row)) {
+                    (false, false) => a.cell_eq(b, row, rel_tol),
+                    (null, other_null) => null == other_null,
+                })
+            })
     }
 }
 
@@ -241,6 +276,10 @@ fn cmp_keys(a: &[Value], b: &[Value]) -> Ordering {
         let ord = match (x, y) {
             (Value::I64(x), Value::I64(y)) => x.cmp(y),
             (Value::Str(x), Value::Str(y)) => x.cmp(y),
+            // The group of a null key comes after every value.
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
             _ => unreachable!("group keys are I64 or Str, and a key column has one type"),
         };
         if ord != Ordering::Equal {

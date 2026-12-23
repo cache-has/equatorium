@@ -99,6 +99,16 @@ impl Column {
         self.len() == 0
     }
 
+    /// The value of every row not marked valid becomes 0, or code 0.
+    pub(crate) fn zero_where(&mut self, valid: &[bool]) {
+        let nulls = (0..valid.len()).filter(|&row| !valid[row]);
+        match self {
+            Column::I64(v) => nulls.for_each(|row| v[row] = 0),
+            Column::F64(v) => nulls.for_each(|row| v[row] = 0.0),
+            Column::Dict(d) => nulls.for_each(|row| d.codes[row] = 0),
+        }
+    }
+
     pub fn data_type(&self) -> DataType {
         match self {
             Column::I64(_) => DataType::I64,

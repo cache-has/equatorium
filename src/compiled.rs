@@ -138,6 +138,9 @@ impl Codes {
         forced: Option<Loop>,
         expected: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
+        if table.any_nulls() {
+            return Err(unsupported("a table with nulls"));
+        }
         let mut row = supported(plan)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
         let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());

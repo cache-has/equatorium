@@ -1,6 +1,6 @@
-//! Seeded random tables and queries. Every query binds, except that `expressions` may
-//! make one whose arithmetic could overflow, and no integer sum can overflow, so any
-//! error from a backend is a disagreement.
+//! Seeded random tables and queries. Every query binds, except that `expressions` and
+//! `nulls` may make one whose arithmetic could overflow, and no integer sum can overflow,
+//! so any error from a backend is a disagreement.
 
 use equatorium::{
     Aggregate, ArithOp, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query, Table,
@@ -84,17 +84,24 @@ impl Case {
     /// Any filter over columns of all types or none, with any group-by, and one to five
     /// aggregates. More of each than in `from_seed`.
     pub fn any_filter(seed: u64) -> Self {
-        Self::with_filter(seed, comparison, false)
+        Self::with_filter(seed, comparison, false, false)
     }
 
     /// The same with arithmetic in most comparisons, and up to two columns near where
     /// arithmetic overflows. Some of these `bind` rejects, as their integer arithmetic
     /// could overflow on the table.
     pub fn expressions(seed: u64) -> Self {
-        Self::with_filter(seed, arithmetic, true)
+        Self::with_filter(seed, arithmetic, true, false)
     }
 
-    fn with_filter(seed: u64, leaf: Leaf, edges: bool) -> Self {
+    /// As `expressions`, with nulls in most columns: none, all, at random at a rate from
+    /// 1 in 64 to 63 in 64, or in runs.
+    pub fn nulls(seed: u64) -> Self {
+        Self::with_filter(seed, arithmetic, true, true)
+    }
+
+    /// The validity is drawn last, so that a seed gives the same table without nulls.
+    fn with_filter(seed: u64, leaf: Leaf, edges: bool, nulls: bool) -> Self {
         let mut rng = Rng(seed);
         let mut columns = columns(&mut rng);
         if edges {
@@ -123,7 +130,12 @@ impl Case {
             };
             query = query.aggregate(aggregate);
         }
-        let table = Table::new(columns).expect("columns have one length and distinct names");
+        let columns = columns.into_iter().map(|(name, column)| {
+            let valid = nulls.then(|| validity(&mut rng, column.len())).flatten();
+            (name, column, valid)
+        });
+        let table = Table::with_nulls(columns.collect())
+            .expect("columns have one length and distinct names");
         Self { table, query }
     }
 
@@ -270,6 +282,28 @@ fn draws(rng: &mut Rng, rows: usize) -> Vec<usize> {
         draws.sort_unstable();
     }
     draws
+}
+
+/// `None` for a column without nulls; `true` where a row has a value.
+fn validity(rng: &mut Rng, rows: usize) -> Option<Vec<bool>> {
+    Some(match rng.below(6) {
+        0 | 1 => return None,
+        2 => vec![false; rows],
+        3 => {
+            // Runs of values and of nulls, of 1 to 128 rows each.
+            let mut valid = Vec::with_capacity(rows);
+            while valid.len() < rows {
+                let value = rng.below(2) == 0;
+                valid.extend(std::iter::repeat_n(value, 1 + rng.below(128)));
+            }
+            valid.truncate(rows);
+            valid
+        }
+        _ => {
+            let nulls = 1 + rng.below(63);
+            (0..rows).map(|_| rng.below(64) >= nulls).collect()
+        }
+    })
 }
 
 fn i64_column(rng: &mut Rng, rows: usize) -> Column {
