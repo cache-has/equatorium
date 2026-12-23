@@ -1,10 +1,11 @@
 //! What reading an attribute through a dimension costs, against the same values stored in
-//! the fact table. One thing varies: the dimension's number of members, from 1,000 to 10
+//! the fact table. One thing varies: the dimension's number of members, from 1,000 to 30
 //! million; the fact table's rows refer to members at random, every one with a member.
 //!
 //! 1,048,576 fact rows. The dimension's attributes, the same share of each value at every
-//! size: `f`, values 0 to 99, half of them below 50, and `g`, values 0 to 999. Two queries: `f < 50` and a sum of the fact column `v`, without a group-by and
-//! grouped by `g` (1,000 values, an array). The star reads `d.f` and `d.g`; the flat table
+//! size: `f`, values 0 to 99, half of them below 50, and `g`, values 0 to 999. Two queries:
+//! `f < 50` and a sum of the fact column `v`, without a group-by and grouped by `g` (1,000
+//! values, an array). The star reads `d.f` and `d.g`; the flat table
 //! has each fact row's values of them as its own columns. One engine per mode, warm:
 //! compiled before timing, the tables in memory. Prints the median, 10th and 90th
 //! percentile of the timed runs in microseconds.
@@ -20,7 +21,7 @@ use equatorium::{
 };
 
 const ROWS: usize = 1 << 20;
-const MEMBERS: [usize; 4] = [1_000, 10_000, 1_000_000, 10_000_000];
+const MEMBERS: [usize; 7] = [1_000, 10_000, 100_000, 1_000_000, 3_000_000, 10_000_000, 30_000_000];
 const WARM_UP: usize = 3;
 const TIMED: usize = 15;
 
