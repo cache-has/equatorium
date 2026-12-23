@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
 use crate::{
-    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Table,
-    Vectorised,
+    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Vectorised,
 };
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
@@ -118,31 +117,28 @@ impl Engine {
         Ok(Self { mode, codes: RefCell::default(), history: RefCell::default() })
     }
 
-    /// A plan that reads a dimension is [`Error::Unsupported`] in `Mode::Compile`, and
-    /// interpreted in `Mode::Auto`, until generated code reads through keys.
     pub fn execute(
         &self,
         asterism: &Asterism,
         plan: &Plan,
         mode: Mode,
     ) -> Result<Execution, Error> {
-        match (self.mode.unwrap_or(mode), asterism.fact_only(plan)) {
-            (Mode::Interpret, _) | (Mode::Auto, Err(_)) => interpret(asterism, plan),
-            (Mode::Compile, table) => self.compile(table?, plan),
-            (Mode::Auto, Ok(_)) => self.choose(asterism, plan),
+        match self.mode.unwrap_or(mode) {
+            Mode::Interpret => interpret(asterism, plan),
+            Mode::Compile => self.compile(asterism, plan),
+            Mode::Auto => self.choose(asterism, plan),
         }
     }
 
-    fn compile(&self, table: &Table, plan: &Plan) -> Result<Execution, Error> {
-        let (result, _) = self.codes.borrow_mut().execute(table, plan, None)?;
+    fn compile(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
+        let (result, _) = self.codes.borrow_mut().execute(asterism, plan, None)?;
         Ok(Execution { result, backend: Compiled.name() })
     }
 
     fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
-        let table = asterism.fact();
         // An aggregate takes at most two states, its own and a count of its column's values
         // where the column has nulls, so up to 32 of them are always supported.
-        if plan.aggs.len() > 32 && supported(plan, table).is_err() {
+        if plan.aggs.len() > 32 && supported(plan, asterism).is_err() {
             return interpret(asterism, plan);
         }
         let mut history = self.history.borrow_mut();
@@ -152,19 +148,19 @@ impl Engine {
             history.clear();
         }
         let history = history.entry(fingerprint).or_default();
-        history.scanned = history.scanned.saturating_add(table.rows());
+        history.scanned = history.scanned.saturating_add(asterism.rows());
         let hot = history.scanned >= HOT_ROWS;
         // The history may be of a larger table: no table has more groups than rows.
-        let groups = history.groups.map(|groups| groups.min(table.rows()));
+        let groups = history.groups.map(|groups| groups.min(asterism.rows()));
         let compile = hot
-            && beats_interpreting(table, plan, groups, history.passing)
-            && (!history.dropped() || history.compiling_pays(table.rows()));
+            && beats_interpreting(asterism, plan, groups, history.passing)
+            && (!history.dropped() || history.compiling_pays(asterism.rows()));
         let start = history.dropped().then(Instant::now);
-        let per_row = |time: Duration| time.as_secs_f64() / table.rows().max(1) as f64;
+        let per_row = |time: Duration| time.as_secs_f64() / asterism.rows().max(1) as f64;
         let ((result, passed), backend) = if compile {
             let mut codes = self.codes.borrow_mut();
             let before = codes.compiling;
-            let found = codes.execute(table, plan, groups)?;
+            let found = codes.execute(asterism, plan, groups)?;
             let compiling = codes.compiling - before;
             history.compiled_runs += 1;
             if !compiling.is_zero() {
@@ -186,7 +182,7 @@ impl Engine {
             (found, Vectorised.name())
         };
         history.groups = Some(result.len());
-        history.passing = Some(passed as f64 / table.rows() as f64);
+        history.passing = Some(passed as f64 / asterism.rows() as f64);
         Ok(Execution { result, backend })
     }
 }

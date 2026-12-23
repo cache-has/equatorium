@@ -22,7 +22,7 @@ use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
 use super::row::{BATCH_ROWS, Row, RowCode, RowShape};
 use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
-use crate::{Error, Table};
+use crate::{Asterism, Error};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
 /// filter; group-by columns; slots; number of slots less one; how many groups may still
@@ -65,16 +65,22 @@ impl ProbingLoop {
     /// `Err` is the state that overflowed.
     pub fn run<'k>(
         &self,
-        table: &Table,
+        asterism: &Asterism,
         row: &Row,
         key: &'k Key<'k>,
         expected: Option<usize>,
     ) -> Result<HashGroups<'k>, usize> {
         assert_eq!(row.shape, self.row);
         assert_eq!(key.layout(), self.layout);
-        assert_eq!(key.rows(), table.rows());
-        let bytes = table.rows() * size_of::<i64>();
-        let columns = addresses(table, &row.columns, &row.shape.kinds, &row.shape.nullable);
+        assert_eq!(key.rows(), asterism.rows());
+        let bytes = asterism.rows() * size_of::<i64>();
+        let columns = addresses(
+            asterism,
+            &row.columns,
+            &row.shape.kinds,
+            &row.shape.nullable,
+            &row.shape.through,
+        );
         let key_columns = key.column_arguments();
         let mut groups = HashGroups::new(key, self.row.group_words(), expected);
         let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
@@ -85,11 +91,15 @@ impl ProbingLoop {
             let mut room = groups.room();
             let slots = groups.words_mut().as_mut_ptr();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
-            // column of 8-byte values, and half as many from each column of u32 codes.
-            // `addresses` and the assertions above checked that all have that many rows, and
-            // are of the kinds that the code was generated for. For each column that the shape
-            // or the layout has with nulls, it reads the word of each row's bit from a validity
-            // of a bit per row: `addresses` checked those of the row's columns, and a key's
+            // fact column of 8-byte values, and half as many from each column of u32 codes or
+            // of positions. `addresses` and the assertions above checked that all have that
+            // many rows, and are of the kinds that the code was generated for. A dimension's
+            // column, which the shape or the layout reads through positions, it reads only at
+            // the row a position names: `Asterism::new` made each below the rows of the
+            // dimension's table, whose columns `addresses` checked have that many, as a key's
+            // come from that table. For each column that the shape or the layout has with
+            // nulls, it reads the word of each row's bit from a validity of a bit per row of
+            // the column's table: `addresses` checked those of the row's columns, and a key's
             // come from its table, whose validity has a bit for every row. There is a literal
             // for each comparison of the shape, and `key_columns` describes each column of a
             // key with the layout of the code. The loop starts at `at`, which is 0 or a row it

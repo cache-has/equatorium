@@ -7,9 +7,10 @@ use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
 use super::MAX_ARRAY_ENTRIES;
-use super::columns::emit_valid;
+use super::columns::{emit_through, emit_valid};
+use crate::asterism::window;
 use crate::table::bit;
-use crate::{Column, DictColumn, Table};
+use crate::{Asterism, Column, DictColumn};
 
 /// A bit for each of at most 64 pairs of neighbours, set if they differ.
 fn neighbours_differ<T: PartialEq>(values: &[T]) -> u64 {
@@ -19,6 +20,19 @@ fn neighbours_differ<T: PartialEq>(values: &[T]) -> u64 {
 
 pub struct Key<'t> {
     words: Vec<Word<'t>>,
+    /// Of the fact table.
+    rows: usize,
+}
+
+/// Of a dimension's column, the row of its table that each fact row reads; `None` for a
+/// column of the fact table.
+#[derive(Clone, Copy)]
+struct Through<'t>(Option<&'t [u32]>);
+
+impl Through<'_> {
+    fn row(self, row: usize) -> usize {
+        self.0.map_or(row, |positions| positions[row] as usize)
+    }
 }
 
 /// Of a key column with nulls: its validity, and the number a null reads as
@@ -30,13 +44,15 @@ struct Nulls<'t> {
 }
 
 impl Nulls<'_> {
-    fn of(table: &Table, col: usize) -> Option<Nulls<'_>> {
-        let words = table.validity_words(col)?;
-        Some(Nulls { words, number: table.null_key(col).expect("a column with nulls has one") })
+    fn of(asterism: &Asterism, col: usize) -> Option<Nulls<'_>> {
+        let words = asterism.validity_words(col)?;
+        let number = asterism.null_key(col).expect("a column with nulls has one");
+        Some(Nulls { words, number })
     }
 }
 
-/// The number of a row in a column, its null number where it has no value.
+/// The number of a row in a column, its null number where it has no value. `row` is of
+/// the column's own table.
 fn read(value: i64, nulls: Option<Nulls>, row: usize) -> i64 {
     match nulls {
         Some(nulls) if !bit(nulls.words, row) => nulls.number,
@@ -47,7 +63,7 @@ fn read(value: i64, nulls: Option<Nulls>, row: usize) -> i64 {
 enum Word<'t> {
     /// A column whose range does not fit beside the digits before it, with its place in
     /// the group-by.
-    Integer(usize, &'t [i64], Option<Nulls<'t>>),
+    Integer(usize, &'t [i64], Option<Nulls<'t>>, Through<'t>),
     /// Columns read as the digits of one number. Each digit is below its base, so
     /// different rows of digits never give the same number.
     Digits(Vec<Digit<'t>>),
@@ -60,6 +76,7 @@ struct Digit<'t> {
     /// How many values the digit can take, up to 2^64: a null is the one after the rest.
     base: u128,
     nulls: Option<Nulls<'t>>,
+    through: Through<'t>,
 }
 
 enum DigitColumn<'t> {
@@ -71,6 +88,7 @@ enum DigitColumn<'t> {
 
 impl Digit<'_> {
     fn at(&self, row: usize) -> u64 {
+        let row = self.through.row(row);
         match self.column {
             DigitColumn::Code(d) => read(i64::from(d.codes()[row]), self.nulls, row) as u64,
             // In `u64`: the difference of two `i64`s can need all 64 bits.
@@ -91,19 +109,20 @@ impl<'t> Key<'t> {
     /// number of them where the combinations would pass 2^64. An integer joins them if its
     /// range fits, else it is a word of its own, as is a lone integer that cannot index
     /// the array.
-    pub fn new(table: &'t Table, columns: &[usize]) -> Self {
+    pub fn new(asterism: &'t Asterism, columns: &[usize]) -> Self {
         let mut words = vec![];
         let mut digits: Vec<Digit> = vec![];
         for (place, &col) in columns.iter().enumerate() {
             let fits = |digits: &[Digit], base: u128| {
                 combinations(digits).checked_mul(base).is_some_and(|n| n <= 1 << 64)
             };
-            let nulls = Nulls::of(table, col);
-            let (column, base) = match table.column(col) {
+            let nulls = Nulls::of(asterism, col);
+            let through = Through(asterism.positions(col));
+            let (column, base) = match asterism.column(col) {
                 Column::I64(values) => {
                     // No range means no values, which a base of 0 says as an empty
                     // dictionary does.
-                    let (smallest, base) = table.range(col).map_or((0, 0), |range| {
+                    let (smallest, base) = asterism.range(col).map_or((0, 0), |range| {
                         (*range.start(), u128::from(range.end().abs_diff(*range.start())) + 1)
                     });
                     // A null is a digit only as the one after the largest.
@@ -113,7 +132,7 @@ impl<'t> Key<'t> {
                     });
                     let base = base + u128::from(null_digit.is_some());
                     if !fits(&digits, base) || null_digit == Some(false) {
-                        words.push(Word::Integer(place, values, nulls));
+                        words.push(Word::Integer(place, values, nulls, through));
                         continue;
                     }
                     (DigitColumn::Integer(values, smallest), base)
@@ -128,7 +147,7 @@ impl<'t> Key<'t> {
                 }
                 Column::F64(_) => unreachable!("bind rejects float keys"),
             };
-            digits.push(Digit { place, column, base, nulls });
+            digits.push(Digit { place, column, base, nulls, through });
         }
         if !digits.is_empty() {
             words.push(Word::Digits(digits));
@@ -136,13 +155,13 @@ impl<'t> Key<'t> {
         // A lone integer too wide for the array is hashed as it is: as a digit it cost the
         // generated loop 4 to 9%.
         if let [Word::Digits(digits)] = &words[..]
-            && let [Digit { place, column: DigitColumn::Integer(values, _), base, nulls }] =
+            && let [Digit { place, column: DigitColumn::Integer(values, _), base, nulls, through }] =
                 digits[..]
             && base > MAX_ARRAY_ENTRIES
         {
-            words = vec![Word::Integer(place, values, nulls)];
+            words = vec![Word::Integer(place, values, nulls, through)];
         }
-        Self { words }
+        Self { words, rows: asterism.rows() }
     }
 
     /// How many keys there can be if the key is one word of digits, and so a number below
@@ -159,13 +178,7 @@ impl<'t> Key<'t> {
     }
 
     pub fn rows(&self) -> usize {
-        match &self.words[0] {
-            Word::Integer(_, values, _) => values.len(),
-            Word::Digits(digits) => match digits[0].column {
-                DigitColumn::Code(d) => d.codes().len(),
-                DigitColumn::Integer(values, _) => values.len(),
-            },
-        }
+        self.rows
     }
 
     /// The same words that the code from `emit` computes.
@@ -184,13 +197,18 @@ impl<'t> Key<'t> {
             let mut differ = 0;
             for word in &self.words {
                 match word {
-                    Word::Integer(_, values, _) => differ |= neighbours_differ(&values[start..end]),
+                    Word::Integer(_, values, _, through) => {
+                        differ |= neighbours_differ(&window(values, through.0, start..end));
+                    }
                     Word::Digits(digits) => {
                         for digit in digits {
+                            let positions = digit.through.0;
                             differ |= match digit.column {
-                                DigitColumn::Code(d) => neighbours_differ(&d.codes()[start..end]),
+                                DigitColumn::Code(d) => {
+                                    neighbours_differ(&window(d.codes(), positions, start..end))
+                                }
                                 DigitColumn::Integer(values, _) => {
-                                    neighbours_differ(&values[start..end])
+                                    neighbours_differ(&window(values, positions, start..end))
                                 }
                             };
                         }
@@ -207,7 +225,8 @@ impl<'t> Key<'t> {
     /// making the words: the samples ask this of thousands of neighbours a query.
     pub fn differs(&self, a: usize, b: usize) -> bool {
         self.words.iter().any(|word| match word {
-            Word::Integer(_, values, nulls) => {
+            Word::Integer(_, values, nulls, through) => {
+                let (a, b) = (through.row(a), through.row(b));
                 read(values[a], *nulls, a) != read(values[b], *nulls, b)
             }
             Word::Digits(digits) => digits.iter().any(|digit| digit.at(a) != digit.at(b)),
@@ -216,7 +235,10 @@ impl<'t> Key<'t> {
 
     pub fn word_at(&self, word: usize, row: usize) -> i64 {
         match &self.words[word] {
-            Word::Integer(_, values, nulls) => read(values[row], *nulls, row),
+            Word::Integer(_, values, nulls, through) => {
+                let row = through.row(row);
+                read(values[row], *nulls, row)
+            }
             // A base of 2^64 wraps to 0, but only follows digits whose bases multiply to 1,
             // which are all 0.
             Word::Digits(digits) => digits.iter().fold(0, |number: u64, digit| {
@@ -261,12 +283,18 @@ impl<'t> Key<'t> {
 
     pub fn layout(&self) -> Layout {
         let words = self.words.iter().map(|word| match word {
-            Word::Integer(_, _, nulls) => WordLayout::Integer(nulls.is_some()),
+            Word::Integer(_, _, nulls, through) => WordLayout::Integer(ColumnLayout {
+                integer: true,
+                nullable: nulls.is_some(),
+                through: through.0.is_some(),
+            }),
             Word::Digits(digits) => WordLayout::Digits(
                 digits
                     .iter()
-                    .map(|digit| {
-                        (matches!(digit.column, DigitColumn::Integer(..)), digit.nulls.is_some())
+                    .map(|digit| ColumnLayout {
+                        integer: matches!(digit.column, DigitColumn::Integer(..)),
+                        nullable: digit.nulls.is_some(),
+                        through: digit.through.0.is_some(),
                     })
                     .collect(),
             ),
@@ -279,12 +307,13 @@ impl<'t> Key<'t> {
         let mut arguments = vec![];
         for word in &self.words {
             match word {
-                Word::Integer(_, values, nulls) => arguments.push(ColumnArgument {
+                Word::Integer(_, values, nulls, through) => arguments.push(ColumnArgument {
                     address: values.as_ptr().cast(),
                     base: 0,
                     smallest: 0,
                     validity: nulls.map_or(std::ptr::null(), |nulls| nulls.words.as_ptr()),
                     null: nulls.map_or(0, |nulls| nulls.number),
+                    positions: through.0.map_or(std::ptr::null(), <[u32]>::as_ptr),
                 }),
                 Word::Digits(digits) => {
                     arguments.extend(digits.iter().map(|digit| {
@@ -301,6 +330,7 @@ impl<'t> Key<'t> {
                             smallest,
                             validity: nulls.map_or(std::ptr::null(), |nulls| nulls.words.as_ptr()),
                             null: nulls.map_or(0, |nulls| nulls.number),
+                            positions: digit.through.0.map_or(std::ptr::null(), <[u32]>::as_ptr),
                         }
                     }));
                 }
@@ -323,6 +353,9 @@ pub struct ColumnArgument {
     validity: *const u64,
     /// The number a null reads as, of a column with nulls.
     null: i64,
+    /// Of a dimension's column, the row of its table that each fact row reads; not read
+    /// for any other.
+    positions: *const u32,
 }
 
 /// What generated code fixes about a key: the kinds of its words, and of their digits.
@@ -331,12 +364,19 @@ pub struct ColumnArgument {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Layout(Vec<WordLayout>);
 
-/// Whether a column has nulls is beside each.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum WordLayout {
-    Integer(bool),
-    /// For each digit, whether it is an integer and not a code.
-    Digits(Vec<(bool, bool)>),
+    Integer(ColumnLayout),
+    Digits(Vec<ColumnLayout>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ColumnLayout {
+    /// An integer and not a code.
+    integer: bool,
+    nullable: bool,
+    /// A dimension's column, read through the positions of its members.
+    through: bool,
 }
 
 /// A column argument once loaded, with what `emit` needs of it.
@@ -346,10 +386,18 @@ pub struct LoadedColumn {
     smallest: Option<ir::Value>,
     /// The validity and null number of a column with nulls.
     nulls: Option<(ir::Value, ir::Value)>,
+    /// Of a dimension's column.
+    positions: Option<ir::Value>,
 }
 
 impl LoadedColumn {
-    /// `value`, or the null number where the row has no value.
+    /// Where the column has its 8-byte value for the fact row at `at`: there, or for a
+    /// dimension's column at its member's row.
+    fn place(&self, b: &mut FunctionBuilder, at: ir::Value) -> ir::Value {
+        self.positions.map_or(at, |positions| emit_through(b, positions, at))
+    }
+
+    /// `value`, or the null number where the row has no value. `at` is the column's place.
     fn emit_read(&self, b: &mut FunctionBuilder, value: ir::Value, at: ir::Value) -> ir::Value {
         let Some((validity, null)) = self.nulls else { return value };
         let valid = emit_valid(b, validity, at);
@@ -368,12 +416,13 @@ impl Layout {
         let pointer = b.func.dfg.value_type(arguments);
         // (digit in its word, is an integer digit). The first digit of a number is not
         // multiplied, so its base is not needed.
+        // An integer word's column has no smallest to subtract, as a code has none.
         let columns = self.0.iter().flat_map(|word| match word {
-            WordLayout::Integer(nullable) => vec![(0, (false, *nullable))],
+            WordLayout::Integer(column) => vec![(0, ColumnLayout { integer: false, ..*column })],
             WordLayout::Digits(digits) => digits.iter().copied().enumerate().collect(),
         });
         let mut loaded = vec![];
-        for (i, (digit, (integer, nullable))) in columns.enumerate() {
+        for (i, (digit, ColumnLayout { integer, nullable, through })) in columns.enumerate() {
             let start = i * size_of::<ColumnArgument>();
             let mut load =
                 |offset| b.ins().load(pointer, memory, arguments, (start + offset) as i32);
@@ -387,6 +436,7 @@ impl Layout {
                         load(offset_of!(ColumnArgument, null)),
                     )
                 }),
+                positions: through.then(|| load(offset_of!(ColumnArgument, positions))),
             });
         }
         loaded
@@ -407,30 +457,35 @@ impl Layout {
             words.push(match word {
                 WordLayout::Integer(_) => {
                     let column = columns.next().expect("`emit_columns` loaded it");
+                    let at = column.place(b, at);
                     let address = b.ins().iadd(column.address, at);
                     let value = b.ins().load(types::I64, memory, address, 0);
                     column.emit_read(b, value, at)
                 }
                 WordLayout::Digits(digits) => {
-                    // A code is half as wide as an `i64`.
+                    // A code is half as wide as an `i64`. Shared by the fact table's codes.
                     let code_at = digits
                         .iter()
-                        .any(|&(integer, _)| !integer)
+                        .any(|column| !column.integer && !column.through)
                         .then(|| b.ins().ushr_imm_u(at, 1));
                     let mut number = None;
                     for column in columns.take(digits.len()) {
+                        let place = column.place(b, at);
                         let digit = match column.smallest {
                             Some(smallest) => {
-                                let address = b.ins().iadd(column.address, at);
+                                let address = b.ins().iadd(column.address, place);
                                 let value = b.ins().load(types::I64, memory, address, 0);
-                                let value = column.emit_read(b, value, at);
+                                let value = column.emit_read(b, value, place);
                                 b.ins().isub(value, smallest)
                             }
                             None => {
-                                let code_at = code_at.expect("a code digit computed it");
+                                let code_at = match column.positions {
+                                    Some(_) => b.ins().ushr_imm_u(place, 1),
+                                    None => code_at.expect("a code digit computed it"),
+                                };
                                 let address = b.ins().iadd(column.address, code_at);
                                 let code = b.ins().uload32(memory, address, 0);
-                                column.emit_read(b, code, at)
+                                column.emit_read(b, code, place)
                             }
                         };
                         number = Some(match (number, column.base) {

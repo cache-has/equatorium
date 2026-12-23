@@ -71,6 +71,11 @@ fn vectorised_agrees_with_reference_on_stars() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_stars() {
+    assert_agrees(&Compiled, Case::star, SEEDS);
+}
+
+#[test]
 fn vectorised_agrees_with_reference_on_nulls() {
     assert_agrees(&Vectorised, Case::nulls, SEEDS);
 }
@@ -175,11 +180,7 @@ fn an_engine_agrees_with_reference_in_every_mode() {
             let runs = if table.fact().rows() >= 20_000 { 5 } else { 1 };
             let auto = std::iter::repeat_n(Mode::Auto, runs);
             for mode in [Mode::Interpret, Mode::Compile].into_iter().chain(auto) {
-                let found = match engine.execute(&table, &plan, mode) {
-                    // Generated code does not read through keys yet.
-                    Err(Error::Unsupported(_)) if mode == Mode::Compile && shape == 6 => continue,
-                    found => found.unwrap(),
-                };
+                let found = engine.execute(&table, &plan, mode).unwrap();
                 assert!(
                     expected.approx_eq(&found.result, 1e-9),
                     "seed {seed}, {mode:?}: {plan:#?}"

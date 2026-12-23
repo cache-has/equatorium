@@ -100,9 +100,10 @@ fact row's member is found once and kept as a position in the dimension table, a
 missing member's position is a row of nulls added to the dimension. `Reference` matches
 keys again for each query, through a map of its own. `Vectorised` copies, for each batch,
 each dimension column the plan reads through the positions into a vector of the batch's
-length, with its validity, and runs its loops on that. `Compiled` does not read dimensions
-yet: it returns `Error::Unsupported` for a plan that does, `Mode::Compile` likewise, and
-`Mode::Auto` interprets one.
+length, with its validity, and runs its loops on that. In code that `Compiled`
+generates, a dimension's column is read for each row through its position: a load of the
+position, then of the value and its validity bit at the member's row. Which columns are
+read so is part of the code's shape.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

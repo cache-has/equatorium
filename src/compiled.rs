@@ -25,7 +25,7 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 use std::time::{Duration, Instant};
 
-use crate::{Asterism, Backend, Error, Plan, ResultSet, Table};
+use crate::{Asterism, Backend, Error, Plan, ResultSet};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -47,7 +47,7 @@ impl Backend for Compiled {
     }
 
     fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
-        Ok(Codes::default().execute(asterism.fact_only(plan)?, plan, None)?.0)
+        Ok(Codes::default().execute(asterism, plan, None)?.0)
     }
 }
 
@@ -83,7 +83,7 @@ struct Loop {
 }
 
 impl Loop {
-    fn choose(table: &Table, plan: &Plan, row: &RowShape, key: Option<&Key>) -> Self {
+    fn choose(asterism: &Asterism, plan: &Plan, row: &RowShape, key: Option<&Key>) -> Self {
         // Skipping saves more the more there is to do for a row: a lookup, and an update for
         // each aggregate. The numbers are from timings of 1 to 8 sums. Above a half, where
         // fewer rows fail than pass, nothing was gained.
@@ -94,12 +94,12 @@ impl Loop {
         };
         let further_states = row.group_words().saturating_sub(2) as f64;
         let limit = f64::min(least + 0.05 * further_states, 0.5);
-        let sample = sample::passing_and_changing(table, plan);
+        let sample = sample::passing_and_changing(asterism, plan);
         let skips = sample::skipping_pays(sample, limit);
         let keeps_current = match key {
             None => true,
             Some(key) if indexes_array(key) => sample::mostly_stays_in_group(key),
-            Some(key) => sample::seldom_switches(table, plan, key, skips),
+            Some(key) => sample::seldom_switches(asterism, plan, key, skips),
         };
         // Collecting the rows that pass first was faster for a hash table at every share
         // timed but 90%, where it lost at most 1%. For an array it loses above about 60%,
@@ -125,23 +125,23 @@ impl Codes {
     /// `groups`, if known, is how many groups to expect.
     pub fn execute(
         &mut self,
-        table: &Table,
+        asterism: &Asterism,
         plan: &Plan,
         groups: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
-        self.execute_with(table, plan, None, groups)
+        self.execute_with(asterism, plan, None, groups)
     }
 
     fn execute_with(
         &mut self,
-        table: &Table,
+        asterism: &Asterism,
         plan: &Plan,
         forced: Option<Loop>,
         expected: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
-        let mut row = supported(plan, table)?;
-        let key = (!plan.keys.is_empty()).then(|| Key::new(table, &plan.keys));
-        let choose = || Loop::choose(table, plan, &row.shape, key.as_ref());
+        let mut row = supported(plan, asterism)?;
+        let key = (!plan.keys.is_empty()).then(|| Key::new(asterism, &plan.keys));
+        let choose = || Loop::choose(asterism, plan, &row.shape, key.as_ref());
         let Loop { skips, keeps_current, split } = forced.unwrap_or_else(choose);
         // Only a loop without a group-by or one that looks up every row's group collects
         // rows first, and then it has no rows to skip.
@@ -155,7 +155,7 @@ impl Codes {
         let finished = match &key {
             None => {
                 let code = self.in_registers(Grouping::None, None, &row.shape)?;
-                code.run(table, &row, None).map(|group| {
+                code.run(asterism, &row, None).map(|group| {
                     if group[COUNT] != 0 {
                         groups = group;
                     }
@@ -165,7 +165,7 @@ impl Codes {
                 let grouping =
                     if keeps_current { Grouping::CurrentInRegisters } else { Grouping::InMemory };
                 let code = self.in_registers(grouping, Some(key.layout()), &row.shape)?;
-                code.run(table, &row, Some(key)).map(|entries| {
+                code.run(asterism, &row, Some(key)).map(|entries| {
                     keys.reserve(entries.len() / group_words * plan.keys.len());
                     groups.reserve(entries.len());
                     let entries = (0..).zip(entries.chunks_exact(group_words));
@@ -181,7 +181,8 @@ impl Codes {
                 // costs more to clear than it saves where few do. None where it cannot tell,
                 // and no estimate where too few rows pass to fill the first table.
                 let expected = expected.or_else(|| {
-                    let passing = sample::passing_and_changing(table, plan).0 * table.rows() as f64;
+                    let passing =
+                        sample::passing_and_changing(asterism, plan).0 * asterism.rows() as f64;
                     if keeps_current || passing < 4.0 * FIRST_GROUPS as f64 {
                         return None;
                     }
@@ -191,9 +192,9 @@ impl Codes {
                 let found = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
-                    code.run_hashed(table, &row, key, expected)
+                    code.run_hashed(asterism, &row, key, expected)
                 } else {
-                    self.probing(key.layout(), &row.shape)?.run(table, &row, key, expected)
+                    self.probing(key.layout(), &row.shape)?.run(asterism, &row, key, expected)
                 };
                 found.map(|found| {
                     for (group, words) in found.passed() {
@@ -204,12 +205,12 @@ impl Codes {
             }
         };
         finished.map_err(|state| {
-            Error::Overflow(format!("sum({})", table.name(row.column_of(state))))
+            Error::Overflow(format!("sum({})", asterism.name(row.column_of(state))))
         })?;
         let count = groups.len() / group_words;
         let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
         let columns: Vec<_> =
-            plan.keys.iter().map(|&col| (table.column(col), table.null_key(col))).collect();
+            plan.keys.iter().map(|&col| (asterism.column(col), asterism.null_key(col))).collect();
         let result = ResultSet::from_groups(&columns, plan, count, &keys, |group| {
             row.results(&groups[group * group_words..][..group_words])
         });
@@ -273,8 +274,8 @@ fn get_or_compile<'a, K: Eq + Hash, V>(
 
 /// This backend covers every plan whose aggregates need at most 64 states: one for each
 /// different aggregate, counts aside, and one counting the values of each column with nulls.
-pub fn supported(plan: &Plan, table: &Table) -> Result<Row, Error> {
-    Row::of(plan, table).ok_or_else(|| unsupported("the aggregates need over 64 states"))
+pub fn supported(plan: &Plan, asterism: &Asterism) -> Result<Row, Error> {
+    Row::of(plan, asterism).ok_or_else(|| unsupported("the aggregates need over 64 states"))
 }
 
 /// Whether the generated loop is likely to beat `Vectorised` once it has been compiled,
@@ -288,17 +289,17 @@ pub fn supported(plan: &Plan, table: &Table) -> Result<Row, Error> {
 /// the loop pays only if many rows pass; sampling to find out cost more than it saved, so
 /// that is judged from an earlier run or not at all.
 pub fn beats_interpreting(
-    table: &Table,
+    asterism: &Asterism,
     plan: &Plan,
     groups: Option<usize>,
     passing: Option<f64>,
 ) -> bool {
-    let rows = table.rows();
+    let rows = asterism.rows();
     if plan.keys.is_empty() {
         // Interpreting costs less the fewer rows pass, the loop the same for every row.
         return rows >= 2_000 || passing.is_some_and(|share| share >= 0.2);
     }
-    let key = Key::new(table, &plan.keys);
+    let key = Key::new(asterism, &plan.keys);
     if indexes_array(&key) {
         return rows >= 10_000 || passing.is_some_and(|share| share * rows as f64 >= 1_000.0);
     }
@@ -309,7 +310,7 @@ pub fn beats_interpreting(
     // Each group costs the generated loop more to add than it costs `Vectorised`, and
     // more again where its table is too large for the caches.
     let (rows_for_each, base) = if groups < 100_000.0 { (4.0, 0.0) } else { (16.0, 10_000.0) };
-    sample::passing_and_changing(table, plan).0 * rows as f64 >= rows_for_each * groups + base
+    sample::passing_and_changing(asterism, plan).0 * rows as f64 >= rows_for_each * groups + base
 }
 
 fn indexes_array(key: &Key) -> bool {
@@ -325,7 +326,7 @@ mod tests {
     use super::*;
     use crate::{
         Aggregate, ArithOp, Asterism, CmpOp, Column, DictColumn, Expr, Literal, Pred, Query,
-        Reference, bind,
+        Reference, Table, bind,
     };
 
     /// With more shapes than fit, taken in turn, some code stays: all of it was dropped
@@ -354,7 +355,7 @@ mod tests {
                 .iter()
                 .filter(|plan| {
                     let before = codes.compiling;
-                    codes.execute(table.fact(), plan, None).unwrap();
+                    codes.execute(&table, plan, None).unwrap();
                     codes.compiling > before
                 })
                 .count()
@@ -385,7 +386,7 @@ mod tests {
         let expected = Reference.execute(&table, &plan).unwrap();
         // 300 fits a table larger than the first, which must then grow.
         for groups in [None, Some(0), Some(300), Some(3001), Some(1 << 16)] {
-            let (found, passed) = Codes::default().execute(table.fact(), &plan, groups).unwrap();
+            let (found, passed) = Codes::default().execute(&table, &plan, groups).unwrap();
             assert_eq!(found, expected, "{groups:?}");
             assert_eq!(passed, rows as usize - 100, "{groups:?}");
         }
@@ -403,6 +404,7 @@ mod tests {
             ("wide", Column::I64((0..rows as i64).map(|row| (row / 3 % 2) << 40).collect())),
         ])
         .unwrap();
+        let table = Asterism::from(table);
         for columns in [&[0][..], &[1], &[0, 1], &[2], &[0, 2]] {
             let key = Key::new(&table, columns);
             for range in [0..rows, 0..65, 0..66, 64..200, 5..6, 7..7, 1..129] {
@@ -471,19 +473,16 @@ mod tests {
             let plan = bind(&table, &query).unwrap();
             // `passes` of an expression is `passing_bits` of one row, so also against the oracle.
             let all_bits = (0..rows).step_by(64).map(|start| {
-                let bits = filter::passing_bits(
-                    table.fact(),
-                    plan.filter.as_ref(),
-                    start..rows.min(start + 64),
-                );
+                let bits =
+                    filter::passing_bits(&table, plan.filter.as_ref(), start..rows.min(start + 64));
                 i64::from(bits.count_ones())
             });
             let counted = Reference.execute(&table, &plan).unwrap().rows();
             assert_eq!(counted, [vec![crate::Value::I64(all_bits.sum())]], "{query:?}");
             for range in [0..1, 0..64, 5..21, 136..200, 199..200] {
-                let bits = filter::passing_bits(table.fact(), plan.filter.as_ref(), range.clone());
+                let bits = filter::passing_bits(&table, plan.filter.as_ref(), range.clone());
                 for (i, row) in range.clone().enumerate() {
-                    let expected = filter::passes(table.fact(), plan.filter.as_ref(), row);
+                    let expected = filter::passes(&table, plan.filter.as_ref(), row);
                     assert_eq!(bits >> i & 1 == 1, expected, "{range:?} row {row}");
                 }
                 let beyond = bits.checked_shr(range.len() as u32).unwrap_or(0);
@@ -536,9 +535,36 @@ mod tests {
             });
             (name, column, Some(valid.collect()))
         });
+        // The same columns, but for `filter`, `large` and `wide`, in a dimension of a member
+        // per fact row, in another order, and named `d.` and their name.
+        let in_fact = |name: &str| ["filter", "large", "wide"].contains(&name);
+        let member = |row: i64| row * 1999 % rows;
+        let (fact, dimension): (Vec<_>, Vec<_>) =
+            columns.iter().cloned().partition(|(name, _)| in_fact(name));
+        let mut fact = fact;
+        fact.push(("member", Column::I64((0..rows).map(member).collect())));
+        // Row `member(row)` of the dimension holds what fact row `row` held.
+        let mut order = vec![0; rows as usize];
+        (0..rows).for_each(|row| order[member(row) as usize] = row as usize);
+        let reorder = |column: Column| match column {
+            Column::I64(v) => Column::I64(order.iter().map(|&row| v[row]).collect()),
+            Column::F64(v) => Column::F64(order.iter().map(|&row| v[row]).collect()),
+            Column::Dict(d) => {
+                Column::Dict(d.sharing(order.iter().map(|&row| d.codes()[row]).collect()))
+            }
+        };
+        let mut dimension: Vec<_> =
+            dimension.into_iter().map(|(name, column)| (name, reorder(column))).collect();
+        dimension.push(("id", Column::I64((0..rows).collect())));
+        let star = Asterism::new(
+            Table::new(fact).unwrap(),
+            vec![("d", Table::new(dimension).unwrap(), "id", "member")],
+        )
+        .unwrap();
         let tables = [
-            Asterism::from(Table::new(columns.clone()).unwrap()),
-            Asterism::from(Table::with_nulls(with_nulls.collect()).unwrap()),
+            (Asterism::from(Table::new(columns.clone()).unwrap()), false),
+            (Asterism::from(Table::with_nulls(with_nulls.collect()).unwrap()), false),
+            (star, true),
         ];
         let keys: [&[&str]; 9] = [
             &[],
@@ -551,49 +577,57 @@ mod tests {
             &["wide"],
             &["string", "wide", "many"],
         ];
-        let below = |limit| Some(Pred::cmp("filter", CmpOp::Lt, Literal::I64(limit)));
-        let (column, number) = (Expr::column, |v| Expr::Literal(Literal::F64(v)));
-        let tripled = Expr::arith(ArithOp::Mul, column("filter"), Expr::Literal(Literal::I64(3)));
-        let integers = Expr::arith(ArithOp::Sub, tripled, column("x"));
-        let halved = Expr::arith(ArithOp::Div, column("y"), number(2.0));
-        let floats = Expr::arith(ArithOp::Add, halved, column("x"));
-        let filters = [
-            None,
-            below(0),
-            below(3),
-            below(50),
-            below(100),
-            Some(Pred::compare(integers, CmpOp::Lt, Expr::Literal(Literal::I64(150)))),
-            // With NaN in `y`.
-            Some(Pred::compare(floats.clone(), CmpOp::Gt, number(400.5))),
-            // Pushed down onto the comparisons where there are nulls.
-            Some(Pred::Not(Box::new(Pred::Or(
-                Box::new(Pred::cmp("filter", CmpOp::Lt, Literal::I64(50))),
-                Box::new(Pred::compare(floats, CmpOp::Lt, number(200.0))),
-            )))),
-        ];
-        let aggregates: [&[Aggregate]; 5] = [
-            &[],
-            &[Aggregate::Sum("x".into())],
-            &[
-                Aggregate::Count,
-                Aggregate::Min("x".into()),
-                Aggregate::Max("y".into()),
-                Aggregate::Avg("x".into()),
-                Aggregate::Min("y".into()),
-            ],
-            &[Aggregate::Sum("z".into()), Aggregate::Avg("z".into()), Aggregate::Sum("x".into())],
-            &[Aggregate::Sum("x".into()), Aggregate::Sum("large".into())],
-        ];
+        // The filters and aggregates, with their columns named by `name`.
+        let parts = |name: &dyn Fn(&str) -> String| {
+            let below = |limit| Some(Pred::cmp(&name("filter"), CmpOp::Lt, Literal::I64(limit)));
+            let column = |c: &str| Expr::column(&name(c));
+            let number = |v| Expr::Literal(Literal::F64(v));
+            let tripled =
+                Expr::arith(ArithOp::Mul, column("filter"), Expr::Literal(Literal::I64(3)));
+            let integers = Expr::arith(ArithOp::Sub, tripled, column("x"));
+            let halved = Expr::arith(ArithOp::Div, column("y"), number(2.0));
+            let floats = Expr::arith(ArithOp::Add, halved, column("x"));
+            let filters = [
+                None,
+                below(0),
+                below(3),
+                below(50),
+                below(100),
+                Some(Pred::compare(integers, CmpOp::Lt, Expr::Literal(Literal::I64(150)))),
+                // With NaN in `y`.
+                Some(Pred::compare(floats.clone(), CmpOp::Gt, number(400.5))),
+                // Pushed down onto the comparisons where there are nulls.
+                Some(Pred::Not(Box::new(Pred::Or(
+                    Box::new(Pred::cmp(&name("filter"), CmpOp::Lt, Literal::I64(50))),
+                    Box::new(Pred::compare(floats, CmpOp::Lt, number(200.0))),
+                )))),
+            ];
+            let (sum, min, max, avg) = (
+                |c: &str| Aggregate::Sum(name(c)),
+                |c: &str| Aggregate::Min(name(c)),
+                |c: &str| Aggregate::Max(name(c)),
+                |c: &str| Aggregate::Avg(name(c)),
+            );
+            let aggregates: [Vec<Aggregate>; 5] = [
+                vec![],
+                vec![sum("x")],
+                vec![Aggregate::Count, min("x"), max("y"), avg("x"), min("y")],
+                vec![sum("z"), avg("z"), sum("x")],
+                vec![sum("x"), sum("large")],
+            ];
+            (filters, aggregates)
+        };
         let mut codes = Codes::default();
-        for (table, key) in tables.iter().flat_map(|table| keys.map(|key| (table, key))) {
+        for ((table, star), key) in tables.iter().flat_map(|table| keys.map(|key| (table, key))) {
+            let name = |c: &str| if *star && !in_fact(c) { format!("d.{c}") } else { c.to_owned() };
+            let (filters, aggregates) = parts(&name);
             for filter in &filters {
-                for aggregates in aggregates {
+                for aggregates in &aggregates {
                     let mut query = Query::new();
                     if let Some(pred) = filter {
                         query = query.filter(pred.clone());
                     }
-                    query = key.iter().fold(query, |query, name| query.group_by(name));
+                    query = key.iter().fold(query, |query, c| query.group_by(&name(c)));
                     query = aggregates.iter().cloned().fold(query, Query::aggregate);
                     let plan = bind(table, &query).unwrap();
                     let expected = Reference.execute(table, &plan);
@@ -608,15 +642,14 @@ mod tests {
                         // Without a filter there is nothing to skip.
                         let skips = skips && filter.is_some();
                         let forced = Some(Loop { skips, keeps_current, split });
-                        let found = codes
-                            .execute_with(table.fact(), &plan, forced, None)
-                            .map(|found| found.0);
+                        let found =
+                            codes.execute_with(table, &plan, forced, None).map(|found| found.0);
                         let agrees = match (&found, &expected) {
                             (Ok(found), Ok(expected)) => found.approx_eq(expected, 0.0),
                             (found, expected) => found == expected,
                         };
                         let form = format!("skips {skips}, keeps {keeps_current}, split {split}");
-                        let nulls = table.fact().any_nulls();
+                        let nulls = table.any_nulls();
                         assert!(agrees, "{form}, nulls {nulls}: {query:?}");
                     }
                 }

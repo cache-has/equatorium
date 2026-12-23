@@ -17,7 +17,7 @@ use super::groups::HashGroups;
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
 use super::row::{BATCH_ROWS, Collected, Row, RowCode, RowShape};
-use crate::{Error, Table};
+use crate::{Asterism, Error};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
 /// filter; group-by columns, not read without a group-by; groups, an array or with
@@ -81,7 +81,12 @@ impl RegisterLoop {
 
     /// The count and states of one group per number the key can be, in that order, or of
     /// a single one without a group-by or values. `Err` is the state that overflowed.
-    pub fn run(&self, table: &Table, row: &Row, key: Option<&Key>) -> Result<Vec<i64>, usize> {
+    pub fn run(
+        &self,
+        asterism: &Asterism,
+        row: &Row,
+        key: Option<&Key>,
+    ) -> Result<Vec<i64>, usize> {
         assert!(self.grouping != Grouping::HashTable);
         assert_eq!(key.map(Key::layout), self.layout);
         let combinations = key.map_or(1, |key| {
@@ -98,14 +103,14 @@ impl RegisterLoop {
         // null number, which in a digit is the one after the largest, below the base
         // (`Key::new`); a null row's stored 0 is never used. So every number is below
         // `combinations`.
-        let status = unsafe { self.call(table, row, key, groups.as_mut_ptr(), ptr::null_mut()) };
+        let status = unsafe { self.call(asterism, row, key, groups.as_mut_ptr(), ptr::null_mut()) };
         if status == DONE { Ok(groups) } else { Err(overflowed_state(status)) }
     }
 
     /// `run` with a hash table.
     pub fn run_hashed<'k>(
         &self,
-        table: &Table,
+        asterism: &Asterism,
         row: &Row,
         key: &'k Key<'k>,
         expected: Option<usize>,
@@ -113,14 +118,14 @@ impl RegisterLoop {
         assert!(self.grouping == Grouping::HashTable);
         assert_eq!(Some(key.layout()), self.layout);
         let mut groups = HashGroups::new(key, self.row.group_words(), expected);
-        if table.rows() == 0 {
+        if asterism.rows() == 0 {
             return Ok(groups);
         }
         let current = groups.find_or_add(0);
         // SAFETY: there is at least one row. The loop writes only to the group that
         // `find_or_add` last returned, and only before it calls that again, so the
         // address is still good. Groups are as long as the code has them.
-        let status = unsafe { self.call(table, row, Some(key), current, &mut groups) };
+        let status = unsafe { self.call(asterism, row, Some(key), current, &mut groups) };
         if status == DONE { Ok(groups) } else { Err(overflowed_state(status)) }
     }
 
@@ -130,23 +135,33 @@ impl RegisterLoop {
     /// `hash_table` for its calls.
     unsafe fn call(
         &self,
-        table: &Table,
+        asterism: &Asterism,
         row: &Row,
         key: Option<&Key>,
         groups: *mut i64,
         hash_table: *mut HashGroups,
     ) -> i64 {
         assert_eq!(row.shape, self.row);
-        assert!(key.is_none_or(|key| key.rows() == table.rows()));
-        let columns = addresses(table, &row.columns, &row.shape.kinds, &row.shape.nullable);
+        assert!(key.is_none_or(|key| key.rows() == asterism.rows()));
+        let columns = addresses(
+            asterism,
+            &row.columns,
+            &row.shape.kinds,
+            &row.shape.nullable,
+            &row.shape.through,
+        );
         let key = key.map_or(vec![], Key::column_arguments);
-        let bytes = table.rows() * size_of::<i64>();
+        let bytes = asterism.rows() * size_of::<i64>();
         let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
-        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each column
-        // of 8-byte values, and half as many from each column of u32 codes. `addresses` and the
-        // assertion above checked that all have that many rows, and are of the kinds that the
-        // code was generated for. For each column that the shape or the layout has with nulls,
-        // it reads the word of each row's bit from a validity of a bit per row: `addresses`
+        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each fact
+        // column of 8-byte values, and half as many from each column of u32 codes or of
+        // positions. `addresses` and the assertion above checked that all have that many rows,
+        // and are of the kinds that the code was generated for. A dimension's column, which
+        // the shape or the layout reads through positions, it reads only at the row a position
+        // names: `Asterism::new` made each below the rows of the dimension's table, whose
+        // columns `addresses` checked have that many, as a key's come from that table. For
+        // each column that the shape or the layout has with nulls, it reads the word of each
+        // row's bit from a validity of a bit per row of the column's table: `addresses`
         // checked those of the row's columns, and a key's come from its table, whose validity
         // has a bit for every row. There is a literal for each comparison of the shape, and
         // `key` describes each column of a key with the layout of the code. A loop that

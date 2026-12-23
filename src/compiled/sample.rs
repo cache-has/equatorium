@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::filter::{passes, passing_bits};
 use super::key::Key;
 use crate::hash::hash;
-use crate::{Plan, Table};
+use crate::{Asterism, Plan};
 
 /// Neighbouring rows tell about order, and stretches spread evenly about the whole table.
 const STRETCHES: usize = 64;
@@ -42,16 +42,16 @@ pub fn skipping_pays((passing, changing): (f64, f64), limit: f64) -> bool {
 /// 64 rows. A small table is a single stretch, so the runs spread over all of it, whose
 /// first quarter may be unlike the rest; looking at every row of it took longer than
 /// the loop.
-pub fn passing_and_changing(table: &Table, plan: &Plan) -> (f64, f64) {
+pub fn passing_and_changing(asterism: &Asterism, plan: &Plan) -> (f64, f64) {
     let (mut rows, mut passing, mut pairs, mut changes) = (0, 0, 0, 0);
-    let runs = stretches(table.rows()).flat_map(|Range { start, end }| {
+    let runs = stretches(asterism.rows()).flat_map(|Range { start, end }| {
         // Only the first run may be short, in a table of fewer rows.
         let full = move |run: &usize| *run == start || run + 16 <= end;
         (start..end).step_by(64).filter(full).map(move |run| run..end.min(run + 16))
     });
     for run in runs {
         let length = run.len();
-        let bits = passing_bits(table, plan.filter.as_ref(), run);
+        let bits = passing_bits(asterism, plan.filter.as_ref(), run);
         rows += length;
         passing += bits.count_ones() as usize;
         // A bit for each pair of neighbours whose first row is the bit's.
@@ -83,14 +83,14 @@ pub fn mostly_stays_in_group(key: &Key) -> bool {
 /// If rows that fail are skipped, both loops look up only rows that pass, so it depends
 /// on the share of switches among those. The fifth is that of the array, not measured
 /// for this: at random this loop loses from 2% passing on, with 16 and 4096 groups.
-pub fn seldom_switches(table: &Table, plan: &Plan, key: &Key, skips: bool) -> bool {
+pub fn seldom_switches(asterism: &Asterism, plan: &Plan, key: &Key, skips: bool) -> bool {
     let (mut rows, mut passing, mut switches) = (0, 0, 0);
-    for mut stretch in stretches(table.rows()) {
+    for mut stretch in stretches(asterism.rows()) {
         rows += stretch.len();
         let Some(mut current) = stretch.next() else { continue };
         for row in stretch {
             let differs = key.differs(row, current);
-            if (differs || skips) && passes(table, plan.filter.as_ref(), row) {
+            if (differs || skips) && passes(asterism, plan.filter.as_ref(), row) {
                 passing += 1;
                 switches += usize::from(differs);
                 current = row;

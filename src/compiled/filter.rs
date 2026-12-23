@@ -8,8 +8,8 @@ use cranelift::prelude::*;
 use std::ops::Range;
 
 use super::columns::{Columns, Kind};
-use crate::vectorised::{Batch, Values, f64s, i64s};
-use crate::{ArithOp, BoundExpr, BoundPred, CmpOp, Column, NumType, Plan, Table};
+use crate::vectorised::{Batch, Values, f64s, gather, i64s};
+use crate::{ArithOp, Asterism, BoundExpr, BoundPred, CmpOp, Column, NumType, Plan};
 
 /// What generated code fixes about a filter: all but the literals and the table's columns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -133,11 +133,11 @@ impl Condition {
     /// On a table with nulls, from the filter with its `Not`s on the comparisons
     /// (`BoundPred::with_not_at_comparisons`): a comparison, or its negation, then passes a
     /// row only if every column it reads has a value there.
-    pub fn new(plan: &Plan, table: &Table, columns: &mut Columns) -> (Self, Vec<i64>) {
+    pub fn new(plan: &Plan, asterism: &Asterism, columns: &mut Columns) -> (Self, Vec<i64>) {
         let mut literals = vec![];
         let condition = match &plan.filter {
             None => Condition::Always,
-            Some(pred) if table.any_nulls() => {
+            Some(pred) if asterism.any_nulls() => {
                 Self::of(&pred.with_not_at_comparisons(), columns, &mut literals)
             }
             Some(pred) => Self::of(pred, columns, &mut literals),
@@ -341,56 +341,66 @@ fn float_condition(op: CmpOp) -> FloatCC {
 
 /// Whether a single row passes, for sampling. `Reference` has the same function, but the
 /// backends it checks share no code with it.
-pub fn passes(table: &Table, filter: Option<&BoundPred>, row: usize) -> bool {
+pub fn passes(asterism: &Asterism, filter: Option<&BoundPred>, row: usize) -> bool {
     let Some(pred) = filter else { return true };
+    let at = |col: &usize| asterism.row_in(*col, row);
     match pred {
-        BoundPred::CmpI64 { col, op, value } => match table.column(*col) {
-            Column::I64(v) => compare(*op, v[row], *value),
+        BoundPred::CmpI64 { col, op, value } => match asterism.column(*col) {
+            Column::I64(v) => compare(*op, v[at(col)], *value),
             _ => unreachable!("bind checked this column is I64"),
         },
-        BoundPred::CmpF64 { col, op, value } => match table.column(*col) {
-            Column::F64(v) => compare(*op, v[row], *value),
+        BoundPred::CmpF64 { col, op, value } => match asterism.column(*col) {
+            Column::F64(v) => compare(*op, v[at(col)], *value),
             _ => unreachable!("bind checked this column is F64"),
         },
-        BoundPred::CodeEq { col, code, negated } => match table.column(*col) {
-            Column::Dict(d) => (Some(d.codes()[row]) == *code) != *negated,
+        BoundPred::CodeEq { col, code, negated } => match asterism.column(*col) {
+            Column::Dict(d) => (Some(d.codes()[at(col)]) == *code) != *negated,
             _ => unreachable!("bind checked this column is dictionary-encoded"),
         },
-        BoundPred::And(a, b) => passes(table, Some(a), row) && passes(table, Some(b), row),
-        BoundPred::Or(a, b) => passes(table, Some(a), row) || passes(table, Some(b), row),
-        BoundPred::Not(a) => !passes(table, Some(a), row),
-        BoundPred::Compare { .. } => passing_bits(table, Some(pred), row..row + 1) == 1,
+        BoundPred::And(a, b) => passes(asterism, Some(a), row) && passes(asterism, Some(b), row),
+        BoundPred::Or(a, b) => passes(asterism, Some(a), row) || passes(asterism, Some(b), row),
+        BoundPred::Not(a) => !passes(asterism, Some(a), row),
+        BoundPred::Compare { .. } => passing_bits(asterism, Some(pred), row..row + 1) == 1,
     }
 }
 
 /// `passes` for 1 to 64 neighbouring rows, a bit each from the lowest: a column at a time,
 /// which the processor compares several at once.
-pub fn passing_bits(table: &Table, filter: Option<&BoundPred>, rows: Range<usize>) -> u64 {
+pub fn passing_bits(asterism: &Asterism, filter: Option<&BoundPred>, rows: Range<usize>) -> u64 {
     let all = u64::MAX >> (64 - rows.len());
     let Some(pred) = filter else { return all };
     match pred {
-        BoundPred::CmpI64 { col, op, value } => match table.column(*col) {
-            Column::I64(v) => mask(&v[rows], |x| compare(*op, x, *value)),
+        BoundPred::CmpI64 { col, op, value } => match asterism.column(*col) {
+            Column::I64(v) => mask(&asterism.window(*col, v, rows), |x| compare(*op, x, *value)),
             _ => unreachable!("bind checked this column is I64"),
         },
-        BoundPred::CmpF64 { col, op, value } => match table.column(*col) {
-            Column::F64(v) => mask(&v[rows], |x| compare(*op, x, *value)),
+        BoundPred::CmpF64 { col, op, value } => match asterism.column(*col) {
+            Column::F64(v) => mask(&asterism.window(*col, v, rows), |x| compare(*op, x, *value)),
             _ => unreachable!("bind checked this column is F64"),
         },
-        BoundPred::CodeEq { col, code, negated } => match table.column(*col) {
-            Column::Dict(d) => mask(&d.codes()[rows], |x| (Some(x) == *code) != *negated),
+        BoundPred::CodeEq { col, code, negated } => match asterism.column(*col) {
+            Column::Dict(d) => {
+                let codes = asterism.window(*col, d.codes(), rows);
+                mask(&codes, |x| (Some(x) == *code) != *negated)
+            }
             _ => unreachable!("bind checked this column is dictionary-encoded"),
         },
         BoundPred::And(a, b) => {
-            passing_bits(table, Some(a), rows.clone()) & passing_bits(table, Some(b), rows)
+            passing_bits(asterism, Some(a), rows.clone()) & passing_bits(asterism, Some(b), rows)
         }
         BoundPred::Or(a, b) => {
-            passing_bits(table, Some(a), rows.clone()) | passing_bits(table, Some(b), rows)
+            passing_bits(asterism, Some(a), rows.clone()) | passing_bits(asterism, Some(b), rows)
         }
-        BoundPred::Not(a) => !passing_bits(table, Some(a), rows) & all,
+        BoundPred::Not(a) => !passing_bits(asterism, Some(a), rows) & all,
         // `Vectorised`'s loops: the sample needs no third way to compute an expression.
         BoundPred::Compare { left, op, right } => {
-            let batch = Batch { table, rows, gathered: &[] };
+            let mut columns = vec![];
+            pred.columns(&mut columns);
+            columns.retain(|&col| asterism.positions(col).is_some());
+            columns.sort_unstable();
+            columns.dedup();
+            let gathered = gather(asterism, &columns, rows.clone());
+            let batch = Batch { table: asterism.fact(), rows, gathered: &gathered };
             let len = batch.rows.len();
             match left.ty() {
                 NumType::I64 => mask_compared(i64s(&batch, left), *op, i64s(&batch, right), len),

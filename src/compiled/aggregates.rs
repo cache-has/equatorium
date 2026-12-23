@@ -15,7 +15,7 @@ use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
 use super::columns::{self, Columns};
-use crate::{BoundAgg, NumType, Plan, Table, Value as ResultValue};
+use crate::{Asterism, BoundAgg, NumType, Plan, Value as ResultValue};
 
 /// What generated code fixes about a state. The column is an index into the plan's
 /// `Columns`.
@@ -51,7 +51,7 @@ pub enum Output {
 /// aggregate. `None` if there are more states than the bits that tell which overflowed.
 pub fn states(
     plan: &Plan,
-    table: &Table,
+    asterism: &Asterism,
     columns: &mut Columns,
 ) -> Option<(Vec<State>, Vec<Output>)> {
     let mut states = vec![];
@@ -67,7 +67,7 @@ pub fn states(
             })
         };
         let column = columns.index_of(col, ty);
-        let values = table.has_nulls(col).then(|| place(State { kind: Kind::Values, column }));
+        let values = asterism.has_nulls(col).then(|| place(State { kind: Kind::Values, column }));
         (place(State { kind, column }), values)
     };
     let state = |(state, values)| Output::State(state, values);

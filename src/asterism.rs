@@ -1,7 +1,8 @@
 //! A fact table and the dimensions its foreign keys refer to: a star, one level deep.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::{Column, DataType, Error, Plan, Table};
 
@@ -80,6 +81,18 @@ impl<'a> KeyValue<'a> {
             Column::Dict(d) => KeyValue::Str(&d.values()[d.codes()[row] as usize]),
             Column::F64(_) => unreachable!("Asterism::new refuses float keys"),
         })
+    }
+}
+
+/// The values that rows `rows` read: in place without positions, else copied through them.
+pub(crate) fn window<'a, T: Copy>(
+    values: &'a [T],
+    positions: Option<&[u32]>,
+    rows: Range<usize>,
+) -> Cow<'a, [T]> {
+    match positions {
+        None => Cow::Borrowed(&values[rows]),
+        Some(positions) => positions[rows].iter().map(|&p| values[p as usize]).collect(),
     }
 }
 
@@ -176,6 +189,39 @@ impl Asterism {
         }
     }
 
+    /// The fact table's rows: those a query runs over.
+    pub(crate) fn rows(&self) -> usize {
+        self.fact.rows()
+    }
+
+    /// Of a dimension's column, the row of its table that each fact row reads; `None` for a
+    /// column of the fact table. Each is below the rows of the column's table.
+    pub(crate) fn positions(&self, index: usize) -> Option<&[u32]> {
+        self.sources[index].0.map(|d| &self.dimensions[d].positions[..])
+    }
+
+    /// The row of a column's table that a fact row reads.
+    pub(crate) fn row_in(&self, index: usize, row: usize) -> usize {
+        self.positions(index).map_or(row, |positions| positions[row] as usize)
+    }
+
+    /// Of a column's values in its own table, those that fact rows `rows` read: in place for
+    /// the fact table's, copied through the positions for a dimension's.
+    pub(crate) fn window<'a, T: Copy>(
+        &self,
+        index: usize,
+        values: &'a [T],
+        rows: Range<usize>,
+    ) -> Cow<'a, [T]> {
+        window(values, self.positions(index), rows)
+    }
+
+    /// The validity bits of a column, by the rows of its own table, if it has nulls.
+    pub(crate) fn validity_words(&self, index: usize) -> Option<&[u64]> {
+        let (table, c) = self.table(index);
+        table.validity_words(c)
+    }
+
     pub(crate) fn has_nulls(&self, index: usize) -> bool {
         let (table, c) = self.table(index);
         table.has_nulls(c)
@@ -224,13 +270,5 @@ impl Asterism {
         columns.sort_unstable();
         columns.dedup();
         columns
-    }
-
-    /// The fact table, if the plan reads no dimension: `Compiled` runs only such plans.
-    pub(crate) fn fact_only(&self, plan: &Plan) -> Result<&Table, Error> {
-        if !self.read_through_keys(plan).is_empty() {
-            return Err(Error::Unsupported("a plan that reads a dimension".into()));
-        }
-        Ok(&self.fact)
     }
 }

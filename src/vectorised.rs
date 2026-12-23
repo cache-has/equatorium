@@ -14,6 +14,7 @@ use crate::table::bit;
 use crate::{Asterism, Backend, Column, DataType, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
 pub(crate) use expr::{Values, f64s, i64s};
+
 use filter::{Selection, select};
 use groups::Groups;
 
@@ -73,7 +74,11 @@ pub(crate) struct Gathered {
 
 /// By column number, `None` for a column of the fact table or one not read. Every row of
 /// the batch, as filters and arithmetic read whole vectors.
-fn gather(asterism: &Asterism, columns: &[usize], rows: Range<usize>) -> Vec<Option<Gathered>> {
+pub(crate) fn gather(
+    asterism: &Asterism,
+    columns: &[usize],
+    rows: Range<usize>,
+) -> Vec<Option<Gathered>> {
     let mut gathered: Vec<Option<Gathered>> = Vec::new();
     for &col in columns {
         let (Some(d), _) = asterism.source(col) else { unreachable!("only dimensions' columns") };

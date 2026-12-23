@@ -4,7 +4,7 @@
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
-use crate::{Column, Table};
+use crate::{Asterism, Column};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -34,19 +34,23 @@ impl Columns {
 }
 
 /// The addresses that `LoadedColumns::new` expects: of each column, then of the validity
-/// of each that `nullable` marks. Checks what generated code for these kinds relies on:
-/// each column is of its kind and has as many rows as the table, and has a validity, a bit
-/// for each row, where it is marked.
+/// of each that `nullable` marks, then of the positions of each that `through` marks.
+/// Checks what generated code for these kinds relies on: each column is of its kind and
+/// has as many rows as its table, and has a validity, a bit for each of them, where it is
+/// marked; a column of a dimension has positions, one per fact row, where it is marked.
 pub fn addresses(
-    table: &Table,
+    asterism: &Asterism,
     columns: &[usize],
     kinds: &[Kind],
     nullable: &[bool],
+    through: &[bool],
 ) -> Vec<*const u8> {
     assert_eq!(columns.len(), kinds.len());
     assert_eq!(columns.len(), nullable.len());
+    assert_eq!(columns.len(), through.len());
     let address = |(&col, kind): (&usize, &Kind)| {
-        let column = table.column(col);
+        let (table, c) = asterism.table(col);
+        let column = table.column(c);
         assert_eq!(column.len(), table.rows());
         match (column, kind) {
             (Column::I64(v), Kind::I64) => v.as_ptr().cast(),
@@ -55,13 +59,30 @@ pub fn addresses(
             _ => unreachable!("the plan was bound to a table with other column types"),
         }
     };
-    let validity =
-        columns.iter().zip(nullable).filter(|&(_, &nullable)| nullable).map(|(&col, _)| {
-            let words = table.validity_words(col).expect("the column has nulls, as the shape says");
-            assert_eq!(words.len(), table.rows().div_ceil(64));
-            words.as_ptr().cast()
-        });
-    columns.iter().zip(kinds).map(address).chain(validity).collect()
+    fn marked<'a>(columns: &'a [usize], marks: &'a [bool]) -> impl Iterator<Item = usize> + 'a {
+        columns.iter().zip(marks).filter(|&(_, &marked)| marked).map(|(&col, _)| col)
+    }
+    let validity = marked(columns, nullable).map(|col| {
+        let words = asterism.validity_words(col).expect("the column has nulls, as the shape says");
+        assert_eq!(words.len(), asterism.table(col).0.rows().div_ceil(64));
+        words.as_ptr().cast()
+    });
+    let positions = marked(columns, through).map(|col| {
+        let positions = asterism.positions(col).expect("a dimension's column, as the shape says");
+        assert_eq!(positions.len(), asterism.rows());
+        positions.as_ptr().cast()
+    });
+    columns.iter().zip(kinds).map(address).chain(validity).chain(positions).collect()
+}
+
+/// In generated code: where the row of a dimension that a fact row reads has its 8-byte
+/// values, from where the fact row has them, `at`, and the positions at `positions`.
+pub fn emit_through(b: &mut FunctionBuilder, positions: ir::Value, at: ir::Value) -> ir::Value {
+    // A position is half as wide as an 8-byte value.
+    let position_at = b.ins().ushr_imm_u(at, 1);
+    let address = b.ins().iadd(positions, position_at);
+    let position = b.ins().uload32(MemFlagsData::trusted(), address, 0);
+    b.ins().ishl_imm_u(position, 3)
 }
 
 /// In generated code: 1 if the row whose 8-byte values are `at` bytes into their columns
@@ -85,6 +106,8 @@ pub struct LoadedColumns<'a> {
     kinds: &'a [Kind],
     /// Of the validity of each column that has nulls.
     validity: Vec<Option<ir::Value>>,
+    /// Of the positions of each column of a dimension.
+    positions: Vec<Option<ir::Value>>,
 }
 
 impl<'a> LoadedColumns<'a> {
@@ -92,7 +115,7 @@ impl<'a> LoadedColumns<'a> {
     pub fn new(
         b: &mut FunctionBuilder,
         kinds: &'a [Kind],
-        nullable: &[bool],
+        (nullable, through): (&[bool], &[bool]),
         addresses: ir::Value,
     ) -> Self {
         let pointer = b.func.dfg.value_type(addresses);
@@ -102,15 +125,25 @@ impl<'a> LoadedColumns<'a> {
         };
         let columns = (0..kinds.len()).map(&mut load).collect();
         let mut next = kinds.len();
-        let validity = (nullable.iter())
-            .map(|&nullable| {
-                nullable.then(|| {
-                    next += 1;
-                    load(next - 1)
+        let mut marked = |marks: &[bool]| -> Vec<Option<ir::Value>> {
+            (marks.iter())
+                .map(|&marked| {
+                    marked.then(|| {
+                        next += 1;
+                        load(next - 1)
+                    })
                 })
-            })
-            .collect();
-        Self { addresses: columns, kinds, validity }
+                .collect()
+        };
+        let validity = marked(nullable);
+        let positions = marked(through);
+        Self { addresses: columns, kinds, validity, positions }
+    }
+
+    /// Where the column has its value for the row at `at`: there, or for a dimension's
+    /// column at its member's row.
+    fn place(&self, b: &mut FunctionBuilder, column: usize, at: ir::Value) -> ir::Value {
+        self.positions[column].map_or(at, |positions| emit_through(b, positions, at))
     }
 
     /// 1 if the row has a value in the column, as an `i8`; `None` if the column has no nulls.
@@ -120,7 +153,9 @@ impl<'a> LoadedColumns<'a> {
         column: usize,
         at: ir::Value,
     ) -> Option<ir::Value> {
-        self.validity[column].map(|words| emit_valid(b, words, at))
+        let words = self.validity[column]?;
+        let at = self.place(b, column, at);
+        Some(emit_valid(b, words, at))
     }
 
     pub fn len(&self) -> usize {
@@ -132,6 +167,7 @@ impl<'a> LoadedColumns<'a> {
     pub fn emit_value(&self, b: &mut FunctionBuilder, column: usize, at: ir::Value) -> ir::Value {
         let memory = MemFlagsData::trusted();
         let start = self.addresses[column];
+        let at = self.place(b, column, at);
         match self.kinds[column] {
             Kind::Code => {
                 // A code is half as wide as the other types.

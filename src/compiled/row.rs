@@ -6,7 +6,7 @@ use cranelift::prelude::*;
 use super::aggregates::{Output, State, StateCode, results, states};
 use super::columns::{Columns, Kind, LoadedColumns};
 use super::filter::Condition;
-use crate::{Plan, Table, Value as ResultValue};
+use crate::{Asterism, Plan, Value as ResultValue};
 
 /// The filter and aggregates of a plan.
 pub struct Row {
@@ -24,6 +24,9 @@ pub struct RowShape {
     pub kinds: Vec<Kind>,
     /// For each of the columns, whether it has nulls.
     pub nullable: Vec<bool>,
+    /// For each of the columns, whether it is a dimension's, read through the positions of
+    /// its members.
+    pub through: Vec<bool>,
     condition: Condition,
     states: Vec<State>,
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
@@ -37,13 +40,15 @@ pub struct RowShape {
 
 impl Row {
     /// `None` if there are too many different aggregates.
-    pub fn of(plan: &Plan, table: &Table) -> Option<Self> {
+    pub fn of(plan: &Plan, asterism: &Asterism) -> Option<Self> {
         let mut columns = Columns::default();
-        let (condition, literals) = Condition::new(plan, table, &mut columns);
-        let (states, outputs) = states(plan, table, &mut columns)?;
+        let (condition, literals) = Condition::new(plan, asterism, &mut columns);
+        let (states, outputs) = states(plan, asterism, &mut columns)?;
         let Columns { in_table, kinds } = columns;
-        let nullable = in_table.iter().map(|&col| table.has_nulls(col)).collect();
-        let shape = RowShape { kinds, nullable, condition, states, skips: false, split: false };
+        let nullable = in_table.iter().map(|&col| asterism.has_nulls(col)).collect();
+        let through = in_table.iter().map(|&col| asterism.positions(col).is_some()).collect();
+        let (skips, split) = (false, false);
+        let shape = RowShape { kinds, nullable, through, condition, states, skips, split };
         Some(Self { shape, columns: in_table, literals, outputs })
     }
 
@@ -126,7 +131,12 @@ impl<'a> RowCode<'a> {
     ) -> Self {
         Self {
             condition: &shape.condition,
-            columns: LoadedColumns::new(b, &shape.kinds, &shape.nullable, columns),
+            columns: LoadedColumns::new(
+                b,
+                &shape.kinds,
+                (&shape.nullable, &shape.through),
+                columns,
+            ),
             literals: shape.condition.emit_literals(b, literals),
             states: StateCode::new(b, &shape.states, one_group),
             skips: shape.skips,
