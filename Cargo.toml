@@ -29,3 +29,7 @@ harness = false
 [[bench]]
 name = "cache"
 harness = false
+
+[[bench]]
+name = "results"
+harness = false

@@ -1,6 +1,6 @@
 //! What a workload of many filter shapes costs once the code cache is full. Each cell
 //! runs N different shapes in turn, the same order every pass, on one engine per mode;
-//! the engine keeps the code of 256 shapes and drops all of it when another comes.
+//! the engine keeps the code of 256 shapes and drops one at random when another comes.
 //!
 //! Shapes are chains of four arithmetic nodes, `+` or `-`, each reading one of four
 //! integer columns of values 0 to 999, compared by `>`, `>=`, `<` or `<=` with the
