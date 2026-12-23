@@ -139,7 +139,9 @@ the groups and building the result. `benches/grid.rs` compares the two over a gr
 columns, possible groups, shares of rows passing and row orders, and prints one line
 of comma-separated values per cell. `benches/auto.rs` compares the three modes of an
 engine that has its code already, over kinds of key, numbers of aggregates, shares of
-rows passing and table sizes, also one line per cell.
+rows passing and table sizes, also one line per cell. `benches/stars.rs` compares a
+query that reads attributes through a dimension with the same query over those values
+stored in the fact table, for dimensions of 1,000 to 10 million members.
 
 ```sh
 cargo test
@@ -147,4 +149,5 @@ cargo bench --bench backends
 cargo bench --bench crossover
 cargo bench --bench grid
 cargo bench --bench auto
+cargo bench --bench stars
 ```

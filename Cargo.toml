@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "nulls"
 harness = false
+
+[[bench]]
+name = "stars"
+harness = false
