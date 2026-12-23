@@ -72,7 +72,7 @@ impl ProbingLoop {
     ) -> Result<HashGroups<'k>, usize> {
         assert_eq!(row.shape, self.row);
         assert_eq!(key.layout(), self.layout);
-        assert_eq!(key.rows(), asterism.rows());
+        assert!(key.reads(asterism));
         let bytes = asterism.rows() * size_of::<i64>();
         let columns = addresses(
             asterism,
@@ -91,22 +91,24 @@ impl ProbingLoop {
             let mut room = groups.room();
             let slots = groups.words_mut().as_mut_ptr();
             // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
-            // fact column of 8-byte values, and half as many from each column of u32 codes or
-            // of positions. `addresses` and the assertions above checked that all have that
-            // many rows, and are of the kinds that the code was generated for. A dimension's
-            // column, which the shape or the layout reads through positions, it reads only at
-            // the row a position names: `Asterism::new` made each below the rows of the
-            // dimension's table, whose columns `addresses` checked have that many, as a key's
-            // come from that table. For each column that the shape or the layout has with
-            // nulls, it reads the word of each row's bit from a validity of a bit per row of
-            // the column's table: `addresses` checked those of the row's columns, and a key's
-            // come from its table, whose validity has a bit for every row. There is a literal
-            // for each comparison of the shape, and `key_columns` describes each column of a
-            // key with the layout of the code. The loop starts at `at`, which is 0 or a row it
-            // returned. Slots are as wide as the code has them, and every index is masked with
-            // their number less one, a power of two less one, so it stays inside. It writes
-            // only to slots, to `room`, and if it collects rows first to `positions`, at most
-            // `BATCH_ROWS` of them, which is its length then.
+            // fact column of 8-byte values, and half as many from each column of u32 codes
+            // or of positions. `addresses` and the assertions above checked that all have
+            // that many rows, and are of the kinds that the code was generated for. A
+            // dimension's column, which the shape or the layout reads through positions, it
+            // reads only at the row a position names: `Asterism::new` made each below the
+            // rows of the dimension's table, whose columns `addresses` checked have that
+            // many, as a key's come from that table: the assertion above checked that the
+            // key reads this asterism. For each column that the shape or the layout has
+            // with nulls, it reads the word of each row's bit from a validity of a bit per
+            // row of the column's table: `addresses` checked those of the row's columns,
+            // and a key's come from its table, whose validity has a bit for every row.
+            // There is a literal for each comparison of the shape, and `key_columns`
+            // describes each column of a key with the layout of the code. The loop starts
+            // at `at`, which is 0 or a row it returned. Slots are as wide as the code has
+            // them, and every index is masked with their number less one, a power of two
+            // less one, so it stays inside. It writes only to slots, to `room`, and if it
+            // collects rows first to `positions`, at most `BATCH_ROWS` of them, which is
+            // its length then.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
                 let (key_columns, positions) = (key_columns.as_ptr(), positions.as_mut_ptr());

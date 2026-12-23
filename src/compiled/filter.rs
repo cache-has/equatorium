@@ -340,7 +340,8 @@ fn float_condition(op: CmpOp) -> FloatCC {
 }
 
 /// Whether a single row passes, for sampling. `Reference` has the same function, but the
-/// backends it checks share no code with it.
+/// backends it checks share no code with it. A null reads as the 0 it holds: a sample only
+/// chooses the loop.
 pub fn passes(asterism: &Asterism, filter: Option<&BoundPred>, row: usize) -> bool {
     let Some(pred) = filter else { return true };
     let at = |col: &usize| asterism.row_in(*col, row);

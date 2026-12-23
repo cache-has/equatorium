@@ -20,8 +20,8 @@ fn neighbours_differ<T: PartialEq>(values: &[T]) -> u64 {
 
 pub struct Key<'t> {
     words: Vec<Word<'t>>,
-    /// Of the fact table.
-    rows: usize,
+    /// Whose columns and positions the words read.
+    asterism: &'t Asterism,
 }
 
 /// Of a dimension's column, the row of its table that each fact row reads; `None` for a
@@ -161,7 +161,7 @@ impl<'t> Key<'t> {
         {
             words = vec![Word::Integer(place, values, nulls, through)];
         }
-        Self { words, rows: asterism.rows() }
+        Self { words, asterism }
     }
 
     /// How many keys there can be if the key is one word of digits, and so a number below
@@ -178,7 +178,12 @@ impl<'t> Key<'t> {
     }
 
     pub fn rows(&self) -> usize {
-        self.rows
+        self.asterism.rows()
+    }
+
+    /// Whether the key reads this asterism: its columns, and its positions, belong to it.
+    pub fn reads(&self, asterism: &Asterism) -> bool {
+        std::ptr::eq(self.asterism, asterism)
     }
 
     /// The same words that the code from `emit` computes.

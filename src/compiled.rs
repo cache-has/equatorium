@@ -536,7 +536,8 @@ mod tests {
             (name, column, Some(valid.collect()))
         });
         // The same columns, but for `filter`, `large` and `wide`, in a dimension of a member
-        // per fact row, in another order, and named `d.` and their name.
+        // per fact row, in another order, and named `d.` and their name. One member in 97 is
+        // left out, so its fact row reads the row of nulls, and `x` has nulls of its own.
         let in_fact = |name: &str| ["filter", "large", "wide"].contains(&name);
         let member = |row: i64| row * 1999 % rows;
         let (fact, dimension): (Vec<_>, Vec<_>) =
@@ -553,12 +554,24 @@ mod tests {
                 Column::Dict(d.sharing(order.iter().map(|&row| d.codes()[row]).collect()))
             }
         };
-        let mut dimension: Vec<_> =
-            dimension.into_iter().map(|(name, column)| (name, reorder(column))).collect();
-        dimension.push(("id", Column::I64((0..rows).collect())));
+        let kept: Vec<usize> = (0..rows as usize).filter(|id| id % 97 != 3).collect();
+        let keep = |column: Column| match column {
+            Column::I64(v) => Column::I64(kept.iter().map(|&row| v[row]).collect()),
+            Column::F64(v) => Column::F64(kept.iter().map(|&row| v[row]).collect()),
+            Column::Dict(d) => {
+                Column::Dict(d.sharing(kept.iter().map(|&row| d.codes()[row]).collect()))
+            }
+        };
+        let mut dimension: Vec<_> = (dimension.into_iter())
+            .map(|(name, column)| {
+                let valid = (name == "x").then(|| kept.iter().map(|row| row % 11 != 0).collect());
+                (name, keep(reorder(column)), valid)
+            })
+            .collect();
+        dimension.push(("id", keep(Column::I64((0..rows).collect())), None));
         let star = Asterism::new(
             Table::new(fact).unwrap(),
-            vec![("d", Table::new(dimension).unwrap(), "id", "member")],
+            vec![("d", Table::with_nulls(dimension).unwrap(), "id", "member")],
         )
         .unwrap();
         let tables = [

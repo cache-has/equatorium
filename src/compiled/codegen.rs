@@ -142,7 +142,7 @@ impl RegisterLoop {
         hash_table: *mut HashGroups,
     ) -> i64 {
         assert_eq!(row.shape, self.row);
-        assert!(key.is_none_or(|key| key.rows() == asterism.rows()));
+        assert!(key.is_none_or(|key| key.reads(asterism)));
         let columns = addresses(
             asterism,
             &row.columns,
@@ -153,20 +153,21 @@ impl RegisterLoop {
         let key = key.map_or(vec![], Key::column_arguments);
         let bytes = asterism.rows() * size_of::<i64>();
         let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
-        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each fact
-        // column of 8-byte values, and half as many from each column of u32 codes or of
-        // positions. `addresses` and the assertion above checked that all have that many rows,
-        // and are of the kinds that the code was generated for. A dimension's column, which
-        // the shape or the layout reads through positions, it reads only at the row a position
-        // names: `Asterism::new` made each below the rows of the dimension's table, whose
-        // columns `addresses` checked have that many, as a key's come from that table. For
-        // each column that the shape or the layout has with nulls, it reads the word of each
-        // row's bit from a validity of a bit per row of the column's table: `addresses`
-        // checked those of the row's columns, and a key's come from its table, whose validity
-        // has a bit for every row. There is a literal for each comparison of the shape, and
-        // `key` describes each column of a key with the layout of the code. A loop that
-        // collects rows first writes at most `BATCH_ROWS` of them to `positions`, which is then
-        // that long. The caller answers for the rest.
+        // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
+        // fact column of 8-byte values, and half as many from each column of u32 codes or
+        // of positions. `addresses` and the assertion above checked that all have that many
+        // rows, and are of the kinds that the code was generated for. A dimension's column,
+        // which the shape or the layout reads through positions, it reads only at the row a
+        // position names: `Asterism::new` made each below the rows of the dimension's
+        // table, whose columns `addresses` checked have that many, as a key's come from
+        // that table: the assertion above checked that the key reads this asterism. For
+        // each column that the shape or the layout has with nulls, it reads the word of
+        // each row's bit from a validity of a bit per row of the column's table:
+        // `addresses` checked those of the row's columns, and a key's come from its table,
+        // whose validity has a bit for every row. There is a literal for each comparison of
+        // the shape, and `key` describes each column of a key with the layout of the code.
+        // A loop that collects rows first writes at most `BATCH_ROWS` of them to
+        // `positions`, which is then that long. The caller answers for the rest.
         unsafe {
             let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
             let positions = positions.as_mut_ptr();

@@ -14,7 +14,6 @@ use crate::table::bit;
 use crate::{Asterism, Backend, Column, DataType, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
 pub(crate) use expr::{Values, f64s, i64s};
-
 use filter::{Selection, select};
 use groups::Groups;
 
