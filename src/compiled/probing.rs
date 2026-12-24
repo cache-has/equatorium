@@ -83,7 +83,8 @@ impl ProbingLoop {
         );
         let key_columns = key.column_arguments();
         let mut groups = HashGroups::new(key, self.row.group_words(), expected);
-        let length = if self.row.numbered { 2 * BATCH_ROWS } else { BATCH_ROWS };
+        let words = if self.row.numbered { self.layout.width() } else { 0 };
+        let length = (1 + words) * BATCH_ROWS;
         let mut positions = if self.row.split { vec![0; length] } else { vec![] };
         let mut at = 0;
         let mut returned = None;
@@ -109,8 +110,8 @@ impl ProbingLoop {
             // them, and every index is masked with their number less one, a power of two
             // less one, so it stays inside. It writes only to slots, to `room`, and if it
             // collects rows first to `positions`, at most `BATCH_ROWS` of them, which is
-            // its length then, and if it numbers them as many key words after those, twice
-            // that length.
+            // its length then, and if it numbers them as many of each key word after those,
+            // as many times more as the key has words.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
                 let (key_columns, positions) = (key_columns.as_ptr(), positions.as_mut_ptr());
@@ -214,7 +215,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     debug_assert!(!(row.split && row.skips), "a loop that collects rows first skips none");
     let numbered = row.numbered;
     let (row, at, go_on, after) = if row.split {
-        let number = |b: &mut FunctionBuilder, at| layout.emit(b, &key_columns, at)[0];
+        let number = |b: &mut FunctionBuilder, at| layout.emit(b, &key_columns, at);
         let number = numbered.then_some(&number as &Number);
         let collected = code.emit_collected(&mut b, (start, bytes, positions), done, &[], number);
         (collected.row, collected.at, collected.go_on, collected.after)
@@ -232,11 +233,12 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
         (code.filter(&mut b, at, head, &[at.into()]), at, head, at)
     };
     let words = if numbered {
-        assert_eq!(layout.width(), 1, "only a key of one word is numbered");
         // `after` is one past the row's place among those collected.
         let place = b.ins().ishl_imm_u(after, i64::from(row_bytes.ilog2()));
         let place = b.ins().iadd(positions, place);
-        vec![b.ins().load(types::I64, memory, place, NUMBERS_AFTER - row_bytes as i32)]
+        let offset = |word: i32| word * NUMBERS_AFTER - row_bytes as i32;
+        let words = 1..=layout.width() as i32;
+        words.map(|word| b.ins().load(types::I64, memory, place, offset(word))).collect()
     } else {
         layout.emit(&mut b, &key_columns, at)
     };

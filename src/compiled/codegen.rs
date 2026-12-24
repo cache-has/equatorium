@@ -309,7 +309,7 @@ fn emit(
         );
         let from = b.ins().iconst(pointer, 0);
         let carried = if one_group { code.zeros() } else { vec![] };
-        let number = |b: &mut FunctionBuilder, at| emit_key(b, at)[0];
+        let number = |b: &mut FunctionBuilder, at| vec![emit_key(b, at)[0]];
         let number = numbered.then_some(&number as &Number);
         let collected =
             code.emit_collected(&mut b, (from, bytes, positions), done, &carried, number);

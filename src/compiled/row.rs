@@ -37,7 +37,7 @@ pub struct RowShape {
     /// hash table or an array in memory.
     pub split: bool,
     /// Whether such a loop then finds the group number of each row it collected, or the
-    /// only word of a hash table's key, in a loop of its own, so that the update reads it
+    /// words of a hash table's key, in a loop of its own, so that the update reads them
     /// from the first level of cache, not through a dimension.
     pub numbered: bool,
 }
@@ -84,8 +84,8 @@ impl RowShape {
 /// which stay in the first level of cache. A starting point, as `Vectorised`'s batch.
 pub const BATCH_ROWS: usize = 1024;
 
-/// How many bytes after a collected row's offset its group number or key word is, if the
-/// loop numbers rows (`RowShape::numbered`).
+/// How many bytes after a collected row's offset its group number or first key word is,
+/// and after that each next word, if the loop numbers rows (`RowShape::numbered`).
 pub const NUMBERS_AFTER: i32 = (BATCH_ROWS * size_of::<i64>()) as i32;
 
 /// The part of a loop that reads a row and updates its group.
@@ -97,8 +97,9 @@ pub struct RowCode<'a> {
     skips: bool,
 }
 
-/// What makes, in generated code, the group number or key word of the row at a byte offset.
-pub type Number<'a> = dyn Fn(&mut FunctionBuilder, ir::Value) -> ir::Value + 'a;
+/// What makes, in generated code, the group number or the key words of the row at a byte
+/// offset.
+pub type Number<'a> = dyn Fn(&mut FunctionBuilder, ir::Value) -> Vec<ir::Value> + 'a;
 
 /// What `RowCode::emit_collected` leaves for the rest of the loop to emit.
 pub struct Collected {
@@ -165,7 +166,8 @@ impl<'a> RowCode<'a> {
     /// takes them in order. Emitted from the current block; after the last batch it goes to
     /// `done`. `carried` are values a row changes, the states of a group kept in registers:
     /// the loops pass them on, and `done` receives them. With `number`, a loop between them
-    /// writes, `BATCH_ROWS` words after each offset, what `number` makes of its row.
+    /// writes, `BATCH_ROWS` words after each offset and every `BATCH_ROWS` words after
+    /// that, what `number` makes of its row.
     pub fn emit_collected(
         &self,
         b: &mut FunctionBuilder,
@@ -234,8 +236,9 @@ impl<'a> RowCode<'a> {
             let offset = b.ins().ishl_imm_u(index, i64::from(row_bytes.ilog2()));
             let place = b.ins().iadd(positions, offset);
             let at = b.ins().load(pointer, memory, place, 0);
-            let found = number(b, at);
-            b.ins().store(memory, found, place, NUMBERS_AFTER);
+            for (word, after) in number(b, at).into_iter().zip(1..) {
+                b.ins().store(memory, word, place, after * NUMBERS_AFTER);
+            }
             let next = b.ins().iadd_imm_s(index, 1);
             b.ins().jump(test, &[next.into()]);
             b.switch_to_block(after);

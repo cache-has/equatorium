@@ -47,9 +47,9 @@ and strings that do not fit start another.
 - Any other key has its groups in a hash table.
   There are again two loops. One looks up the group of each row that passes in generated
   code and updates it in the table; for each batch of rows it first collects those that
-  pass, without a branch, as `Vectorised` does. For a key of one word, a filtered plan that
-  reads at least 48 MB of one dimension's columns then reads the key of each row collected
-  in a loop of its own, before looking them up. It returns to Rust only when the table must
+  pass, without a branch, as `Vectorised` does. A filtered plan that reads at least 48 MB of
+  one dimension's columns then reads the key of each row collected in a loop of its own,
+  before looking them up. It returns to Rust only when the table must
   grow. The other keeps the current group in registers, and calls a lookup written in
   Rust only for a row that passes the filter and has another key than the last one that
   did. It is
