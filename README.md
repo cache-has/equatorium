@@ -37,7 +37,10 @@ and strings that do not fit start another.
 - Keys with at most 4096 possible combinations index an array of groups. There are
   two loops. One updates the array on every row, or, if a sample shows less than 60%
   of rows passing, first collects a batch's rows that pass, as the hash table's loop
-  does below (not with more than four states and under a tenth passing). The other
+  does below (not with more than four states and under a tenth passing). A filtered plan
+  that reads at least 48 MB of one dimension's columns always collects, and then finds
+  the group number of each row collected in a loop of its own, so that updating the
+  groups waits on nothing read through the dimension. The other
   keeps the current group in registers until it changes, and is used when a sample of
   the rows shows at most a fifth of neighbours in different groups, as in a sorted
   column.

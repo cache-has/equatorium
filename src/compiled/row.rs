@@ -36,6 +36,10 @@ pub struct RowShape {
     /// then takes only those: without a group-by, or looking up every row's group in a
     /// hash table or an array in memory.
     pub split: bool,
+    /// Whether such a loop over an array then finds the group number of each row it
+    /// collected, in a loop of its own, so that the update reads it from the first level of
+    /// cache, not through a dimension.
+    pub numbered: bool,
 }
 
 impl Row {
@@ -47,8 +51,9 @@ impl Row {
         let Columns { in_table, kinds } = columns;
         let nullable = in_table.iter().map(|&col| asterism.has_nulls(col)).collect();
         let through = in_table.iter().map(|&col| asterism.positions(col).is_some()).collect();
-        let (skips, split) = (false, false);
-        let shape = RowShape { kinds, nullable, through, condition, states, skips, split };
+        let (skips, split, numbered) = (false, false, false);
+        let shape =
+            RowShape { kinds, nullable, through, condition, states, skips, split, numbered };
         Some(Self { shape, columns: in_table, literals, outputs })
     }
 
@@ -79,6 +84,10 @@ impl RowShape {
 /// which stay in the first level of cache. A starting point, as `Vectorised`'s batch.
 pub const BATCH_ROWS: usize = 1024;
 
+/// How many bytes after a collected row's offset its group number is, if the loop numbers
+/// rows (`RowShape::numbered`).
+pub const NUMBERS_AFTER: i32 = (BATCH_ROWS * size_of::<i64>()) as i32;
+
 /// The part of a loop that reads a row and updates its group.
 pub struct RowCode<'a> {
     condition: &'a Condition,
@@ -87,6 +96,9 @@ pub struct RowCode<'a> {
     states: StateCode<'a>,
     skips: bool,
 }
+
+/// What makes, in generated code, the group number of the row at a byte offset.
+pub type Number<'a> = dyn Fn(&mut FunctionBuilder, ir::Value) -> ir::Value + 'a;
 
 /// What `RowCode::emit_collected` leaves for the rest of the loop to emit.
 pub struct Collected {
@@ -152,13 +164,15 @@ impl<'a> RowCode<'a> {
     /// the offset of each row that passes to `positions`, without a branch, and a second
     /// takes them in order. Emitted from the current block; after the last batch it goes to
     /// `done`. `carried` are values a row changes, the states of a group kept in registers:
-    /// the loops pass them on, and `done` receives them.
+    /// the loops pass them on, and `done` receives them. With `number`, a loop between them
+    /// writes, `BATCH_ROWS` words after each offset, what `number` makes of its row.
     pub fn emit_collected(
         &self,
         b: &mut FunctionBuilder,
         (start, bytes, positions): (ir::Value, ir::Value, ir::Value),
         done: Block,
         carried: &[ir::Value],
+        number: Option<&Number>,
     ) -> Collected {
         let pointer = b.func.dfg.value_type(start);
         let memory = MemFlagsData::trusted();
@@ -207,6 +221,25 @@ impl<'a> RowCode<'a> {
         b.ins().jump(test, &[at.into(), count.into()]);
 
         b.switch_to_block(from);
+        if let Some(number) = number {
+            // Only here does a row wait on what it reads through a dimension, with nothing
+            // else waiting on it (`key-copy`).
+            let [test, write, after] = [(); 3].map(|()| b.create_block());
+            b.ins().jump(test, &[zero.into()]);
+            b.switch_to_block(test);
+            let index = b.append_block_param(test, pointer);
+            let left = b.ins().icmp(IntCC::UnsignedLessThan, index, collected);
+            b.ins().brif(left, write, &[], after, &[]);
+            b.switch_to_block(write);
+            let offset = b.ins().ishl_imm_u(index, i64::from(row_bytes.ilog2()));
+            let place = b.ins().iadd(positions, offset);
+            let at = b.ins().load(pointer, memory, place, 0);
+            let found = number(b, at);
+            b.ins().store(memory, found, place, NUMBERS_AFTER);
+            let next = b.ins().iadd_imm_s(index, 1);
+            b.ins().jump(test, &[next.into()]);
+            b.switch_to_block(after);
+        }
         b.ins().jump(take, &with(zero, &at_batch));
 
         b.switch_to_block(take);

@@ -16,7 +16,7 @@ use super::columns::addresses;
 use super::groups::HashGroups;
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
-use super::row::{BATCH_ROWS, Collected, Row, RowCode, RowShape};
+use super::row::{BATCH_ROWS, Collected, NUMBERS_AFTER, Number, Row, RowCode, RowShape};
 use crate::{Asterism, Error};
 
 /// The columns to read; length in bytes of those with 8-byte values; literals of the
@@ -152,7 +152,8 @@ impl RegisterLoop {
         );
         let key = key.map_or(vec![], Key::column_arguments);
         let bytes = asterism.rows() * size_of::<i64>();
-        let mut positions = if self.row.split { vec![0; BATCH_ROWS] } else { vec![] };
+        let length = if self.row.numbered { 2 * BATCH_ROWS } else { BATCH_ROWS };
+        let mut positions = if self.row.split { vec![0; length] } else { vec![] };
         // SAFETY: `_code` keeps the code mapped. The loop reads `bytes` bytes from each
         // fact column of 8-byte values, and half as many from each column of u32 codes or
         // of positions. `addresses` and the assertion above checked that all have that many
@@ -167,7 +168,9 @@ impl RegisterLoop {
         // whose validity has a bit for every row. There is a literal for each comparison of
         // the shape, and `key` describes each column of a key with the layout of the code.
         // A loop that collects rows first writes at most `BATCH_ROWS` of them to
-        // `positions`, which is then that long. The caller answers for the rest.
+        // `positions`, which is then that long, and one that numbers them as many group
+        // numbers after those, which is then twice that long. The caller answers for the
+        // rest.
         unsafe {
             let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
             let positions = positions.as_mut_ptr();
@@ -206,7 +209,8 @@ fn block_args(values: impl IntoIterator<Item = Value>) -> Vec<BlockArg> {
 /// ```
 ///
 /// or, if it collects rows first, `head` is replaced by the loops of
-/// `RowCode::emit_collected` and a row goes on to the next position.
+/// `RowCode::emit_collected` and a row goes on to the next position. If it also numbers
+/// them, `key(at)` is read from where `emit_collected` wrote it.
 ///
 /// With `CurrentInRegisters`, `head` also takes `current`, the address that `group`
 /// belongs to. It starts as `groups[0]`, whose entry is still all zeros. `done`
@@ -248,7 +252,7 @@ fn emit(
     layout: Option<&Layout>,
     row: &RowShape,
 ) {
-    let row_split = row.split;
+    let (row_split, numbered) = (row.split, row.numbered);
     let pointer = target.pointer_type();
     let address = AbiParam::new(pointer);
     ctx.func.signature.params.extend([address; 7]);
@@ -305,7 +309,10 @@ fn emit(
         );
         let from = b.ins().iconst(pointer, 0);
         let carried = if one_group { code.zeros() } else { vec![] };
-        let collected = code.emit_collected(&mut b, (from, bytes, positions), done, &carried);
+        let number = |b: &mut FunctionBuilder, at| emit_key(b, at)[0];
+        let number = numbered.then_some(&number as &Number);
+        let collected =
+            code.emit_collected(&mut b, (from, bytes, positions), done, &carried, number);
         at_done = collected.at_done;
         let Collected { row, at, go_on, after, states, .. } = collected;
         (states, groups, vec![], at, row, go_on, after)
@@ -346,7 +353,15 @@ fn emit(
     };
     let entry_of_key = |b: &mut FunctionBuilder| {
         // A key that indexes an array is one word.
-        let number = emit_key(b, at)[0];
+        let number = if numbered {
+            // `after` is one past the row's place among those collected.
+            let place = b.ins().ishl_imm_u(after, i64::from(row_bytes.ilog2()));
+            let place = b.ins().iadd(positions, place);
+            let offset = NUMBERS_AFTER - row_bytes as i32;
+            b.ins().load(types::I64, MemFlagsData::trusted(), place, offset)
+        } else {
+            emit_key(b, at)[0]
+        };
         let offset = emit_word_offset(b, number, group_words);
         b.ins().iadd(groups, offset)
     };
