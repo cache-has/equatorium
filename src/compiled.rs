@@ -118,9 +118,11 @@ impl Loop {
         // The same for the key of a hash table, its words found apart and hashed in the loop
         // that looks it up: from 48 MB 0.75 to 0.84 of the time with one word, 0.82 to 0.90
         // with two, at a half and at 90% passing; hashing apart as well did worse
-        // (`hash-key`, `multiword`).
+        // (`hash-key`, `multiword`). Without a filter, where every row is collected, from
+        // 48 MB 0.66 to 0.85 of the time with a sum and 0.39 to 0.73 with three states; with
+        // only a count it lost at 48 MB (`nofilter`).
         let numbered = key.is_some()
-            && plan.filter.is_some()
+            && (plan.filter.is_some() || row.group_words() > 1)
             && read_through_one_dimension(asterism, plan) >= 48_000_000;
         let split = match key {
             // Without a group-by one sum gains only where few pass; more states at every
@@ -138,7 +140,7 @@ impl Loop {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1) || numbered
             }
             // Without a filter there is nothing to leave out, only offsets to copy.
-            Some(_) => plan.filter.is_some(),
+            Some(_) => plan.filter.is_some() || numbered,
         };
         Self { skips, keeps_current, split, numbered }
     }

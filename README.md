@@ -37,8 +37,9 @@ and strings that do not fit start another.
 - Keys with at most 4096 possible combinations index an array of groups. There are
   two loops. One updates the array on every row, or, if a sample shows less than 60%
   of rows passing, first collects a batch's rows that pass, as the hash table's loop
-  does below (not with more than four states and under a tenth passing). A filtered plan
-  that reads at least 48 MB of one dimension's columns always collects, and then finds
+  does below (not with more than four states and under a tenth passing). A plan with a
+  filter, or with an aggregate besides the count, that reads at least 48 MB of one
+  dimension's columns always collects, and then finds
   the group number of each row collected in a loop of its own, so that updating the
   groups waits on nothing read through the dimension. The other
   keeps the current group in registers until it changes, and is used when a sample of
@@ -47,9 +48,9 @@ and strings that do not fit start another.
 - Any other key has its groups in a hash table.
   There are again two loops. One looks up the group of each row that passes in generated
   code and updates it in the table; for each batch of rows it first collects those that
-  pass, without a branch, as `Vectorised` does. A filtered plan that reads at least 48 MB of
-  one dimension's columns then reads the key of each row collected in a loop of its own,
-  before looking them up. It returns to Rust only when the table must
+  pass, without a branch, as `Vectorised` does. A plan with a filter, or with an aggregate
+  besides the count, that reads at least 48 MB of one dimension's columns collects, and
+  then reads the key of each row collected in a loop of its own, before looking them up. It returns to Rust only when the table must
   grow. The other keeps the current group in registers, and calls a lookup written in
   Rust only for a row that passes the filter and has another key than the last one that
   did. It is
