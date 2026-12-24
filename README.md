@@ -25,7 +25,7 @@ and then does the same for every row, where one that fails changes nothing. The 
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
 Without a group-by the results stay in registers; where several aggregates are kept,
-under a fifth of rows pass, or the plan reads at least 24 MB of one dimension's columns
+under a fifth of rows pass, or the plan reads at least 16 MB of one dimension's columns
 (its rows times 8 bytes times the columns read), a first loop over each batch collects
 the rows that pass, without a branch, and the results are added from those. With a group-by, the columns are read as the
 digits of one number: a string as its dictionary code, in base the dictionary size, and an

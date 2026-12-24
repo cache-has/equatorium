@@ -109,13 +109,14 @@ impl Loop {
         let split = match key {
             // Without a group-by one sum gains only where few pass; more states at every
             // share timed, as a masked update of each costs more than a pass collecting rows.
-            // Reading through a large dimension, the pass collecting rows reads it faster,
-            // at half passing 0.63 to 0.69 of the time from 24 MB (`bounded-gather`).
+            // Reading through a dimension past the second level of cache, the pass collecting
+            // rows reads it faster: from 16 MB 0.78 to 0.63 of the time at half passing, 0.89
+            // to 0.74 at 90%; at 12 MB it lost at 90% (`bounded-gather`, `threshold-8mb`).
             None => {
                 plan.filter.is_some()
                     && (row.group_words() > 2
                         || passing < 0.2
-                        || read_through_one_dimension(asterism, plan) >= 24_000_000)
+                        || read_through_one_dimension(asterism, plan) >= 16_000_000)
             }
             Some(key) if indexes_array(key) => {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1)
