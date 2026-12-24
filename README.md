@@ -142,7 +142,8 @@ of comma-separated values per cell. `benches/auto.rs` compares the three modes o
 engine that has its code already, over kinds of key, numbers of aggregates, shares of
 rows passing and table sizes, also one line per cell. `benches/stars.rs` compares a
 query that reads attributes through a dimension with the same query over those values
-stored in the fact table, for dimensions of 1,000 to 10 million members.
+stored in the fact table, for dimensions of 1,000 to 30 million members, in each mode
+and at two shares of rows passing, and counts how often `Auto` compiled.
 
 ```sh
 cargo test
