@@ -109,7 +109,14 @@ impl Loop {
         let split = match key {
             // Without a group-by one sum gains only where few pass; more states at every
             // share timed, as a masked update of each costs more than a pass collecting rows.
-            None => plan.filter.is_some() && (row.group_words() > 2 || passing < 0.2),
+            // Reading through a large dimension, the pass collecting rows reads it faster,
+            // at half passing 0.63 to 0.69 of the time from 24 MB (`bounded-gather`).
+            None => {
+                plan.filter.is_some()
+                    && (row.group_words() > 2
+                        || passing < 0.2
+                        || read_through_one_dimension(asterism, plan) >= 24_000_000)
+            }
             Some(key) if indexes_array(key) => {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1)
             }
@@ -238,6 +245,17 @@ impl Codes {
             ProbingLoop::compile(shape.0.clone(), shape.1.clone())
         })
     }
+}
+
+/// The most bytes a plan reads through any one dimension: the rows of its table, times 8,
+/// times how many of its columns the plan reads.
+fn read_through_one_dimension(asterism: &Asterism, plan: &Plan) -> usize {
+    let mut bytes = HashMap::new();
+    for col in asterism.read_through_keys(plan) {
+        let (table, _) = asterism.table(col);
+        *bytes.entry(asterism.source(col).0).or_insert(0) += table.rows() * size_of::<i64>();
+    }
+    bytes.into_values().max().unwrap_or(0)
 }
 
 /// Adds the time spent making room and compiling to `compiling`, and to `dropped` a code

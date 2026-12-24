@@ -24,9 +24,10 @@ column with nulls. There are two ways to filter. One evaluates the filter withou
 and then does the same for every row, where one that fails changes nothing. The other
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
-Without a group-by the results stay in registers; where several aggregates are kept, or
-under a fifth of rows pass, a first loop over each batch collects the rows that pass,
-without a branch, and the results are added from those. With a group-by, the columns are read as the
+Without a group-by the results stay in registers; where several aggregates are kept,
+under a fifth of rows pass, or the plan reads at least 24 MB of one dimension's columns
+(its rows times 8 bytes times the columns read), a first loop over each batch collects
+the rows that pass, without a branch, and the results are added from those. With a group-by, the columns are read as the
 digits of one number: a string as its dictionary code, in base the dictionary size, and an
 `i64` as its distance from the column's smallest value, in base the column's range. A
 table finds the smallest and largest value of each `i64` column when it is built. An `i64`
