@@ -36,9 +36,9 @@ pub struct RowShape {
     /// then takes only those: without a group-by, or looking up every row's group in a
     /// hash table or an array in memory.
     pub split: bool,
-    /// Whether such a loop over an array then finds the group number of each row it
-    /// collected, in a loop of its own, so that the update reads it from the first level of
-    /// cache, not through a dimension.
+    /// Whether such a loop then finds the group number of each row it collected, or the
+    /// only word of a hash table's key, in a loop of its own, so that the update reads it
+    /// from the first level of cache, not through a dimension.
     pub numbered: bool,
 }
 
@@ -84,8 +84,8 @@ impl RowShape {
 /// which stay in the first level of cache. A starting point, as `Vectorised`'s batch.
 pub const BATCH_ROWS: usize = 1024;
 
-/// How many bytes after a collected row's offset its group number is, if the loop numbers
-/// rows (`RowShape::numbered`).
+/// How many bytes after a collected row's offset its group number or key word is, if the
+/// loop numbers rows (`RowShape::numbered`).
 pub const NUMBERS_AFTER: i32 = (BATCH_ROWS * size_of::<i64>()) as i32;
 
 /// The part of a loop that reads a row and updates its group.
@@ -97,7 +97,7 @@ pub struct RowCode<'a> {
     skips: bool,
 }
 
-/// What makes, in generated code, the group number of the row at a byte offset.
+/// What makes, in generated code, the group number or key word of the row at a byte offset.
 pub type Number<'a> = dyn Fn(&mut FunctionBuilder, ir::Value) -> ir::Value + 'a;
 
 /// What `RowCode::emit_collected` leaves for the rest of the loop to emit.

@@ -115,7 +115,10 @@ impl Loop {
         // 0.51 to 0.62 of the time with three states, 0.80 to 0.85 with a sum and 0.91 to
         // 0.99 with a count, at a half and at 90% passing; at a thousand members it lost
         // (`key-copy`).
-        let numbered = key.is_some_and(indexes_array)
+        // The same for a one-word key of a hash table, its word found apart and hashed in the
+        // loop that looks it up: from 48 MB 0.75 to 0.84 of the time, at a half and at 90%
+        // passing; hashing apart as well did worse (`hash-key`).
+        let numbered = key.is_some_and(numbers_apart)
             && plan.filter.is_some()
             && read_through_one_dimension(asterism, plan) >= 48_000_000;
         let split = match key {
@@ -168,7 +171,7 @@ impl Codes {
         let split = split && (key.is_none() || !keeps_current);
         row.shape.skips = skips && !split;
         row.shape.split = split;
-        row.shape.numbered = split && key.as_ref().is_some_and(indexes_array) && numbered;
+        row.shape.numbered = split && key.as_ref().is_some_and(numbers_apart) && numbered;
         let group_words = row.shape.group_words();
         // The key columns, and the count and states, of each group with a row that
         // passed.
@@ -343,6 +346,12 @@ pub fn beats_interpreting(
     // more again where its table is too large for the caches.
     let (rows_for_each, base) = if groups < 100_000.0 { (4.0, 0.0) } else { (16.0, 10_000.0) };
     sample::passing_and_changing(asterism, plan).0 * rows as f64 >= rows_for_each * groups + base
+}
+
+/// Whether a loop that collects rows first can find each one's group number, or its key's
+/// only word, in a loop of its own.
+fn numbers_apart(key: &Key) -> bool {
+    indexes_array(key) || key.layout().width() == 1
 }
 
 fn indexes_array(key: &Key) -> bool {
