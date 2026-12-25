@@ -111,7 +111,8 @@ impl ProbingLoop {
             // less one, so it stays inside. It writes only to slots, to `room`, and if it
             // collects rows first to `positions`, at most `BATCH_ROWS` of them, which is
             // its length then, and if it numbers them as many of each key word after those,
-            // as many times more as the key has words.
+            // as many times more as the key has words. Without a filter it takes each
+            // batch's own rows, which end at `bytes`, in place of offsets.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
                 let (key_columns, positions) = (key_columns.as_ptr(), positions.as_mut_ptr());

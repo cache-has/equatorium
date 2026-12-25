@@ -169,8 +169,9 @@ impl RegisterLoop {
         // the shape, and `key` describes each column of a key with the layout of the code.
         // A loop that collects rows first writes at most `BATCH_ROWS` of them to
         // `positions`, which is then that long, and one that numbers them as many group
-        // numbers after those, which is then twice that long. The caller answers for the
-        // rest.
+        // numbers after those, which is then twice that long. Without a filter it takes each
+        // batch's own rows, which end at `bytes`, in place of offsets. The caller answers
+        // for the rest.
         unsafe {
             let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
             let positions = positions.as_mut_ptr();

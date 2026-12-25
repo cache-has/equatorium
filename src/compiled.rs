@@ -118,12 +118,15 @@ impl Loop {
         // The same for the key of a hash table, its words found apart and hashed in the loop
         // that looks it up: from 48 MB 0.75 to 0.84 of the time with one word, 0.82 to 0.90
         // with two, at a half and at 90% passing; hashing apart as well did worse
-        // (`hash-key`, `multiword`). Without a filter, where every row is collected, from
-        // 48 MB 0.66 to 0.85 of the time with a sum and 0.39 to 0.73 with three states; with
-        // only a count it lost at 48 MB (`nofilter`).
+        // (`hash-key`, `multiword`). Without a filter, where every row is collected and no
+        // offsets are written, from 32 MB 0.64 to 0.90 of the time with a sum and 0.38 to
+        // 0.86 with three states; with only a count it lost at 32 MB (`nofilter`, `nd`).
+        let bytes = read_through_one_dimension(asterism, plan);
         let numbered = key.is_some()
-            && (plan.filter.is_some() || row.group_words() > 1)
-            && read_through_one_dimension(asterism, plan) >= 48_000_000;
+            && match plan.filter {
+                Some(_) => bytes >= 48_000_000,
+                None => row.group_words() > 1 && bytes >= 32_000_000,
+            };
         let split = match key {
             // Without a group-by one sum gains only where few pass; more states at every
             // share timed, as a masked update of each costs more than a pass collecting rows.
@@ -132,9 +135,7 @@ impl Loop {
             // to 0.74 at 90%; at 12 MB it lost at 90% (`bounded-gather`, `threshold-8mb`).
             None => {
                 plan.filter.is_some()
-                    && (row.group_words() > 2
-                        || passing < 0.2
-                        || read_through_one_dimension(asterism, plan) >= 16_000_000)
+                    && (row.group_words() > 2 || passing < 0.2 || bytes >= 16_000_000)
             }
             Some(key) if indexes_array(key) => {
                 passing < 0.6 && !(row.group_words() > 5 && passing < 0.1) || numbered
