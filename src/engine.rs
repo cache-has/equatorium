@@ -20,6 +20,11 @@ const HOT_ROWS: usize = 100_000;
 /// ever. A query then starts again as if it were new.
 const MAX_HISTORIES: usize = 1024;
 
+/// [`Engine::execute_from`] folds up a hierarchy only where the finer result has at most one
+/// group for this many fact rows. Fitted to `benches/fold.rs`: there such a fold beat the
+/// faster recompute at 30 rows a group and lost at 10.
+const FOLD_UP_ROWS_PER_GROUP: usize = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Interpret,
@@ -282,6 +287,52 @@ impl Engine {
             .collect();
         let result = result.fold(plan.output.clone(), &keys, &plan.aggs)?;
         Ok(Execution { result, backend: "fold", asterism: asterism.id() })
+    }
+
+    /// The result of `plan`, folded from `finer` (the result of `finer_plan`) where that is
+    /// expected to be cheaper, else run in `mode`; [`Execution::backend`] says which. A fold
+    /// that only removes keys is chosen whenever it applies; one up a hierarchy, which
+    /// looks each group up and sorts them again, only where the finer result has at most
+    /// one group for every 30 fact rows. A fold that is refused, or overflows, is run
+    /// instead.
+    ///
+    /// ```
+    /// use equatorium::{Aggregate, Asterism, Column, Engine, Mode, Query, Table, bind};
+    ///
+    /// let stores = Table::new(vec![
+    ///     ("id", Column::I64(vec![1, 2])),
+    ///     ("region", Column::I64(vec![10, 10])),
+    /// ])?;
+    /// let sales = Table::new(vec![("store", Column::I64((0..60).map(|i| 1 + i % 2).collect()))])?;
+    /// let asterism = Asterism::new(sales, vec![("store", stores, "id", "store")])?
+    ///     .with_hierarchy("geography", &["store.region", "store.id"])?;
+    /// let by_store = Query::new().group_by("store.id").aggregate(Aggregate::Count);
+    /// let by_region = asterism.roll_up(&by_store, "store.geography")?;
+    /// let (finer_plan, plan) = (bind(&asterism, &by_store)?, bind(&asterism, &by_region)?);
+    /// let engine = Engine::new()?;
+    /// let finer = engine.execute(&asterism, &finer_plan, Mode::Auto)?;
+    /// // Two stores over 60 sales: one group for every 30 rows.
+    /// let chosen = engine.execute_from(&asterism, &plan, Mode::Auto, &finer_plan, &finer)?;
+    /// assert_eq!(chosen.backend, "fold");
+    /// # Ok::<(), equatorium::Error>(())
+    /// ```
+    pub fn execute_from(
+        &self,
+        asterism: &Asterism,
+        plan: &Plan,
+        mode: Mode,
+        finer_plan: &Plan,
+        finer: &Execution,
+    ) -> Result<Execution, Error> {
+        let up_a_hierarchy = plan.keys.iter().any(|key| !finer_plan.keys.contains(key));
+        let few = finer.result.len().saturating_mul(FOLD_UP_ROWS_PER_GROUP) <= asterism.rows();
+        if !up_a_hierarchy || few {
+            match self.fold(asterism, plan, finer_plan, finer) {
+                Err(Error::Unsupported(_) | Error::Overflow(_)) => {}
+                folded => return folded,
+            }
+        }
+        self.execute(asterism, plan, mode)
     }
 }
 

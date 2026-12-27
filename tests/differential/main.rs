@@ -1385,7 +1385,8 @@ fn folding_agrees_with_reference() {
 }
 
 /// From each step of a walk, roll-ups to the top of the hierarchy, each folded from the
-/// result before it, the first from the step's own: against `Reference` over the facts.
+/// result before it, the first from the step's own, and each answered by `execute_from`
+/// from it too, whichever that chooses: against `Reference` over the facts.
 #[test]
 fn a_navigated_roll_up_folds() {
     let engine = Engine::new().unwrap();
@@ -1407,13 +1408,15 @@ fn a_navigated_roll_up_folds() {
                     Err(e) => panic!("seed {seed}: {e}"),
                 };
                 let plan = bind(&table, &query).unwrap();
+                let expected = Reference.execute(&table, &plan).unwrap();
+                let chosen = engine.execute_from(&table, &plan, Mode::Auto, &finer_plan, &finer);
+                assert_eq!(chosen.unwrap().result, expected, "seed {seed}, step {step}, chosen");
                 let folded = engine.fold(&table, &plan, &finer_plan, &finer);
                 assert_refused_for_a_null(&folded, seed);
                 let Ok(folded) = folded else {
                     refusals += 1;
                     break;
                 };
-                let expected = Reference.execute(&table, &plan).unwrap();
                 assert_eq!(folded.result, expected, "seed {seed}, step {step}\n{query:#?}");
                 folds += 1;
                 refolds += usize::from(step > 0);

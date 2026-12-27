@@ -267,3 +267,58 @@ fn a_level_is_read_from_the_nearest_finer_key() {
 fn a_finer_level_is_not_folded_down_to() {
     assert!(refused(fold_stores(&["store.region"], &["store.city"], &[])));
 }
+
+/// `stores` stores in one region, each with as many sales: `rows` in all.
+fn region_of(stores: i64, rows: i64) -> Asterism {
+    let table = Table::new(vec![
+        ("id", Column::I64((0..stores).collect())),
+        ("region", Column::I64(vec![7; stores as usize])),
+    ])
+    .unwrap();
+    let sales =
+        Table::new(vec![("store", Column::I64((0..rows).map(|i| i % stores).collect()))]).unwrap();
+    Asterism::new(sales, vec![("store", table, "id", "store")])
+        .unwrap()
+        .with_hierarchy("geography", &["store.region", "store.id"])
+        .unwrap()
+}
+
+/// Which backend `execute_from` chooses for `coarser` from `finer`, in `Interpret`.
+fn chosen(
+    table: &Asterism,
+    finer_keys: &[&str],
+    coarser: &[&str],
+    filter: Option<Pred>,
+) -> &'static str {
+    let engine = Engine::new().unwrap();
+    let query = |keys: &[&str]| Query { filter: filter.clone(), ..by(keys, &[Aggregate::Count]) };
+    let (finer_plan, fine) = finer(&engine, table, &by(finer_keys, &[Aggregate::Count]));
+    let plan = bind(table, &query(coarser)).unwrap();
+    let found = engine.execute_from(table, &plan, Mode::Interpret, &finer_plan, &fine).unwrap();
+    let expected = engine.execute(table, &plan, Mode::Interpret).unwrap();
+    assert_eq!(found.result, expected.result);
+    found.backend
+}
+
+/// Three stores over 90 sales is one group for every 30 rows; over 89, fewer rows a group.
+#[test]
+fn a_fold_up_a_hierarchy_is_chosen_from_one_group_for_every_30_rows() {
+    let up = |rows| chosen(&region_of(3, rows), &["store.id"], &["store.region"], None);
+    assert_eq!(up(90), "fold");
+    assert_eq!(up(89), "vectorised");
+}
+
+/// One sale a store, as many groups as rows: removing a key still folds.
+#[test]
+fn a_fold_that_removes_a_key_is_chosen_however_many_groups() {
+    let table = region_of(50, 50);
+    let found = chosen(&table, &["store.region", "store.id"], &["store.region"], None);
+    assert_eq!(found, "fold");
+}
+
+#[test]
+fn a_refused_fold_is_run_instead() {
+    let other_filter = Some(Pred::cmp("store", CmpOp::Lt, Literal::I64(2)));
+    let found = chosen(&region_of(3, 90), &["store.id"], &["store.region"], other_filter);
+    assert_eq!(found, "vectorised");
+}

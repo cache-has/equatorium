@@ -144,7 +144,11 @@ could lie under several values above, so such a fold is refused. A refused fold 
 unsupported plan, and `Engine::execute` can run the query. Folding is not always
 cheaper: in `benches/fold.rs` removing keys beat recomputing in every case timed, but a
 fold up a hierarchy lost once the finer groups reached a tenth of the fact rows, and ran
-up to 3.6 times slower with as many groups as rows.
+up to 3.6 times slower with as many groups as rows. `Engine::execute_from` takes the
+finer result too and chooses: it folds whenever only keys are removed, folds up a
+hierarchy only where the finer result has at most one group for every 30 fact rows
+(fitted to `benches/fold.rs`), and otherwise, or where a fold is refused, runs the query
+in the mode given; the result names which ran.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
