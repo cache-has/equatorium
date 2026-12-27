@@ -95,6 +95,24 @@ pub struct ResultSet {
     valid: Vec<Option<Vec<bool>>>,
     // Kept apart from the columns: a query of no columns still has its one group.
     len: usize,
+    /// For each aggregate that is an average, its sum and count of values for each group:
+    /// what it must keep to be folded, being algebraic (Gray et al. 1997, section 5). Empty
+    /// for a result built from rows.
+    averages: Vec<Option<Average>>,
+}
+
+/// Of each group, the sum of an average's values and their count.
+#[derive(Debug, Clone)]
+pub(crate) struct Average {
+    sums: Vec<f64>,
+    counts: Vec<i64>,
+}
+
+/// One aggregate of a group, as a backend hands it over: an average as its sum and count
+/// of values, which the result divides and keeps.
+pub(crate) enum Cell {
+    Value(Value),
+    Average { sum: f64, values: i64 },
 }
 
 impl ResultSet {
@@ -142,7 +160,7 @@ impl ResultSet {
                 valid.contains(&false).then_some(valid)
             })
             .collect();
-        Self { columns, n_keys, values, valid, len }
+        Self { columns, n_keys, values, valid, len, averages: vec![] }
     }
 
     /// For groups whose keys are still numbers: `keys` has one per group-by column, group
@@ -150,7 +168,7 @@ impl ResultSet {
     /// cheaper than sorting the rows. `aggregates` gives those of a group, in plan order.
     /// `columns` has, for each group-by column, the column (for its strings) and the
     /// number its nulls take, if it has nulls.
-    pub(crate) fn from_groups<I: IntoIterator<Item = Value>>(
+    pub(crate) fn from_groups<I: IntoIterator<Item = Cell>>(
         columns: &[(&Column, Option<i64>)],
         plan: &Plan,
         groups: usize,
@@ -222,9 +240,34 @@ impl ResultSet {
             | BoundAgg::Max(_, NumType::I64) => Values::I64(Vec::with_capacity(groups)),
             _ => Values::F64(Vec::with_capacity(groups)),
         }));
+        let mut averages: Vec<Option<Average>> = plan
+            .aggs
+            .iter()
+            .map(|agg| {
+                matches!(agg, BoundAgg::Avg(..)).then(|| Average {
+                    sums: Vec::with_capacity(groups),
+                    counts: Vec::with_capacity(groups),
+                })
+            })
+            .collect();
         for (at, &(_, group)) in order.iter().enumerate() {
             let columns = values[n_keys..].iter_mut().zip(&mut valid[n_keys..]);
-            for ((column, valid), value) in columns.zip(aggregates(group)) {
+            for (((column, valid), average), cell) in
+                columns.zip(&mut averages).zip(aggregates(group))
+            {
+                let value = match (cell, average) {
+                    (Cell::Value(value), None) => value,
+                    (cell, Some(average)) => {
+                        let (sum, n) = match cell {
+                            Cell::Average { sum, values } => (sum, values),
+                            Cell::Value(_) => (0.0, 0),
+                        };
+                        average.sums.push(sum);
+                        average.counts.push(n);
+                        if n == 0 { Value::Null } else { Value::F64(sum / n as f64) }
+                    }
+                    (Cell::Average { .. }, None) => unreachable!("only an average is handed so"),
+                };
                 let null = value == Value::Null;
                 if null || valid.is_some() {
                     valid.get_or_insert_with(|| vec![true; at]).push(!null);
@@ -232,7 +275,7 @@ impl ResultSet {
                 column.push(value);
             }
         }
-        Self { columns: plan.output.clone(), n_keys, values, valid, len: groups }
+        Self { columns: plan.output.clone(), n_keys, values, valid, len: groups, averages }
     }
 
     /// A global aggregate over no rows is one row, as in SQL: a count of 0, the rest null.
@@ -241,15 +284,19 @@ impl ResultSet {
             BoundAgg::Count => Value::I64(0),
             _ => Value::Null,
         };
-        Self::new(columns, 0, vec![aggs.iter().map(none).collect()])
+        let empty = |agg: &BoundAgg| {
+            matches!(agg, BoundAgg::Avg(..)).then(|| Average { sums: vec![0.0], counts: vec![0] })
+        };
+        let averages = aggs.iter().map(empty).collect();
+        Self { averages, ..Self::new(columns, 0, vec![aggs.iter().map(none).collect()]) }
     }
 
     /// The result grouped by `keys`, each a value and its validity for every group of this
     /// one (one of its key columns, or a column computed from one), computed from its
     /// groups: each aggregate of a run of groups that share those keys is folded as Gray et
     /// al. (1997, section 5) fold a sub-aggregate into its super-aggregate (`Iter_super`).
-    /// `aggs` are this result's, none an average, whose sum and count a result does not
-    /// keep. A null cell, a group with no values, folds as nothing.
+    /// `aggs` are this result's; an average folds from the sums and counts it keeps. A null
+    /// cell, a group with no values, folds as nothing.
     pub(crate) fn fold(
         &self,
         columns: Vec<String>,
@@ -285,11 +332,30 @@ impl ResultSet {
             let validity = key_valid.map(|v| runs.iter().map(|run| v[run[0]]));
             valid.push(validity.map(Iterator::collect).filter(|v: &Vec<bool>| v.contains(&false)));
         }
+        let mut averages = Vec::with_capacity(aggs.len());
         for (j, agg) in aggs.iter().enumerate() {
             let column = self.n_keys + j;
             let cell_valid = |g: usize| !self.is_null(column, g);
+            averages.push(None);
             let (folded, validity) = match (&self.values[column], agg) {
-                (_, BoundAgg::Avg(..)) => unreachable!("`Engine::fold` refuses an average"),
+                (_, BoundAgg::Avg(..)) => {
+                    let Average { sums, counts } = self.averages[j]
+                        .as_ref()
+                        .expect("every result the engine makes keeps its averages' sums");
+                    let all = |_| true;
+                    let add = |a: f64, b: f64| Some(a + b);
+                    let (sums, _) =
+                        fold_runs(sums, &runs, all, add).expect("floats do not overflow");
+                    let (counts, _) = fold_runs(counts, &runs, all, i64::checked_add)
+                        .expect("no more values than rows");
+                    let mean = sums.iter().zip(&counts).map(|(&sum, &n)| sum / n as f64);
+                    let validity: Vec<bool> = counts.iter().map(|&n| n > 0).collect();
+                    let validity = validity.contains(&false).then_some(validity);
+                    let mean = mean.zip(&counts).map(|(m, &n)| if n > 0 { m } else { 0.0 });
+                    let mean = Values::F64(mean.collect());
+                    averages[j] = Some(Average { sums, counts });
+                    (mean, validity)
+                }
                 (Values::I64(v), _) => {
                     let combine: fn(i64, i64) -> Option<i64> = match agg {
                         BoundAgg::Min(..) => |a, b| Some(a.min(b)),
@@ -317,7 +383,7 @@ impl ResultSet {
             values.push(folded);
             valid.push(validity);
         }
-        Ok(Self { columns, n_keys: keys.len(), values, valid, len: runs.len() })
+        Ok(Self { columns, n_keys: keys.len(), values, valid, len: runs.len(), averages })
     }
 
     /// The number of groups.

@@ -195,7 +195,8 @@ impl Engine {
     /// from the core group-by. Each of `plan`'s keys must be one of `finer_plan`'s, or a
     /// level of a hierarchy above one of them, read through the dependency checked when
     /// the hierarchy was declared; and both must have the same filter, literals included,
-    /// and the same aggregates, none an average. A group null at the finer level, or whose
+    /// and the same aggregates. An average is folded from the sum and count of values the
+    /// finer result keeps for it. A group null at the finer level, or whose
     /// members are null at a level between, may lie under several values above, so it is
     /// refused.
     /// [`Error::Unsupported`] says what does not hold; [`Engine::execute`] can then run
@@ -244,9 +245,6 @@ impl Engine {
         }
         if plan.aggs != finer_plan.aggs {
             return refuse("the aggregates differ");
-        }
-        if plan.aggs.iter().any(|agg| matches!(agg, BoundAgg::Avg(..))) {
-            return refuse("an average needs its sum and count, which a result does not keep");
         }
         enum Key {
             Finer(usize),

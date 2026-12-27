@@ -15,7 +15,8 @@ use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
 use super::columns::{self, Columns};
-use crate::{Asterism, BoundAgg, NumType, Plan, Value as ResultValue};
+use crate::result::Cell;
+use crate::{Asterism, BoundAgg, NumType, Plan, Value};
 
 /// What generated code fixes about a state. The column is an index into the plan's
 /// `Columns`.
@@ -94,22 +95,16 @@ pub fn states(
 }
 
 /// The results of a group, in the order of the plan, from its count and states.
-pub fn results(
-    outputs: &[Output],
-    states: &[State],
-    group: &[i64],
-) -> impl Iterator<Item = ResultValue> {
+pub fn results(outputs: &[Output], states: &[State], group: &[i64]) -> impl Iterator<Item = Cell> {
     let count = group[0];
     let values = move |values: Option<usize>| values.map_or(count, |state| group[1 + state]);
     outputs.iter().map(move |output| match *output {
-        Output::Count => ResultValue::I64(count),
-        Output::State(_, counted) | Output::Average(_, counted) if values(counted) == 0 => {
-            ResultValue::Null
-        }
-        Output::State(i, _) => states[i].kind.value(group[1 + i]),
+        Output::Count => Cell::Value(Value::I64(count)),
         Output::Average(i, counted) => {
-            ResultValue::F64(f64::from_bits(group[1 + i] as u64) / values(counted) as f64)
+            Cell::Average { sum: f64::from_bits(group[1 + i] as u64), values: values(counted) }
         }
+        Output::State(_, counted) if values(counted) == 0 => Cell::Value(Value::Null),
+        Output::State(i, _) => Cell::Value(states[i].kind.value(group[1 + i])),
     })
 }
 
@@ -139,14 +134,14 @@ impl Kind {
     }
 
     /// The value that a state stands for.
-    fn value(self, state: i64) -> ResultValue {
+    fn value(self, state: i64) -> Value {
         let constant = self.constant().unwrap_or(0);
         match self {
-            Kind::Sum | Kind::Values => ResultValue::I64(state),
-            Kind::Min | Kind::Max => ResultValue::I64(state ^ constant),
-            Kind::FloatSum(_) => ResultValue::F64(f64::from_bits(state as u64)),
-            Kind::FloatMin => ResultValue::F64(from_order(constant.wrapping_sub(state))),
-            Kind::FloatMax => ResultValue::F64(from_order(constant.wrapping_add(state))),
+            Kind::Sum | Kind::Values => Value::I64(state),
+            Kind::Min | Kind::Max => Value::I64(state ^ constant),
+            Kind::FloatSum(_) => Value::F64(f64::from_bits(state as u64)),
+            Kind::FloatMin => Value::F64(from_order(constant.wrapping_sub(state))),
+            Kind::FloatMax => Value::F64(from_order(constant.wrapping_add(state))),
         }
     }
 }

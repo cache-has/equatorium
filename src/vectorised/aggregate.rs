@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use super::{Batch, Groups, Selection};
+use crate::result::Cell;
 use crate::{Asterism, BoundAgg, DataType, Error, NumType, Plan, ResultSet, Value};
 
 pub(super) struct Aggregation<'a> {
@@ -121,14 +122,16 @@ impl<'a> Aggregation<'a> {
         ResultSet::from_groups(&columns, plan, groups.len(), &keys, |i| {
             let group = order.as_ref().map_or(i, |order| order[i]);
             states.iter().zip(&counts).map(move |(states, counts)| match states {
-                _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => Value::Null,
-                States::I64(v) => Value::I64(v[group]),
-                States::F64(v) => Value::F64(v[group]),
                 // Its own count is of rows, nulls too, where there are any.
                 States::Avg(v) => {
                     let n = counts.as_ref().map_or(v[group].1, |counts| counts[group]);
-                    Value::F64(v[group].0 / n as f64)
+                    Cell::Average { sum: v[group].0, values: n as i64 }
                 }
+                _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => {
+                    Cell::Value(Value::Null)
+                }
+                States::I64(v) => Cell::Value(Value::I64(v[group])),
+                States::F64(v) => Cell::Value(Value::F64(v[group])),
             })
         })
     }

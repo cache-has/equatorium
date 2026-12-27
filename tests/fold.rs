@@ -78,14 +78,33 @@ fn other_aggregates_do_not_fold() {
     assert!(refused(engine.fold(&table, &plan, &finer_plan, &fine)));
 }
 
+/// York's average of 4 over three sales and Leeds's of 10 over one make the north's 5.5,
+/// not 7: an average folds from its sum and count. Bath has no values, so the south's is
+/// Hull's alone. A folded result keeps them too, and folds again.
 #[test]
-fn an_average_does_not_fold() {
+fn an_average_folds_from_its_sum_and_count() {
     let engine = Engine::new().unwrap();
-    let table = sales();
+    let table = Asterism::from(
+        Table::with_nulls(vec![
+            ("region", strings(&["north", "north", "north", "north", "south", "south"]), None),
+            ("city", strings(&["york", "york", "york", "leeds", "bath", "hull"]), None),
+            (
+                "units",
+                Column::I64(vec![1, 2, 9, 10, 0, 6]),
+                Some(vec![true, true, true, true, false, true]),
+            ),
+        ])
+        .unwrap(),
+    );
     let average = [Aggregate::Avg("units".into())];
     let (finer_plan, fine) = finer(&engine, &table, &by(&["region", "city"], &average));
     let plan = bind(&table, &by(&["region"], &average)).unwrap();
-    assert!(refused(engine.fold(&table, &plan, &finer_plan, &fine)));
+    let by_region = engine.fold(&table, &plan, &finer_plan, &fine).unwrap();
+    let row = |r: &str, avg| vec![Value::Str(r.into()), Value::F64(avg)];
+    assert_eq!(by_region.result.rows(), [row("north", 5.5), row("south", 6.0)]);
+    let total = bind(&table, &by(&[], &average)).unwrap();
+    let all = engine.fold(&table, &total, &plan, &by_region).unwrap();
+    assert_eq!(all.result.rows(), [vec![Value::F64(28.0 / 5.0)]]);
 }
 
 #[test]

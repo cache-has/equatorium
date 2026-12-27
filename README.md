@@ -132,14 +132,16 @@ other.
 `Engine::fold` computes a query from the result of a finer one in hand, without reading
 the fact rows: each aggregate of the groups that share the coarser keys is combined from
 theirs, a sum of sums, of counts, a minimum of minima, a maximum of maxima, a null cell
-adding nothing. It applies where each key of the coarser query is a key of the finer one
-or a level of a hierarchy above one, the queries have the same filter, literals included,
-and the same aggregates, none an average, and the finer result was computed on the same
-asterism or a clone of it. A level above is read from the nearest finer level among the
-keys, through any member with the group's value there: the check made when the hierarchy
-was declared makes them all agree. A group null at that finer level, or whose members are
-null at a level between, could lie under several values above, so such a fold is refused.
-A refused fold is an unsupported plan, and `Engine::execute` can run the query.
+adding nothing. An average is folded from the sum and count of values that each result
+of `Vectorised` or `Compiled` keeps for it, and a folded result keeps them too. It
+applies where each key of the coarser query is a key of the finer one or a level of a
+hierarchy above one, the queries have the same filter, literals included, and the same
+aggregates, and the finer result was computed on the same asterism or a clone of it. A
+level above is read from the nearest finer level among the keys, through any member with
+the group's value there: the check made when the hierarchy was declared makes them all
+agree. A group null at that finer level, or whose members are null at a level between,
+could lie under several values above, so such a fold is refused. A refused fold is an
+unsupported plan, and `Engine::execute` can run the query.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

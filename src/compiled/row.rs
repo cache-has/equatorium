@@ -8,7 +8,8 @@ use cranelift::prelude::*;
 use super::aggregates::{Output, State, StateCode, results, states};
 use super::columns::{Columns, Kind, LoadedColumns};
 use super::filter::Condition;
-use crate::{Asterism, Plan, Value as ResultValue};
+use crate::result::Cell;
+use crate::{Asterism, Plan};
 
 /// The filter and aggregates of a plan.
 pub struct Row {
@@ -60,7 +61,7 @@ impl Row {
     }
 
     /// The results of a group, in the order of the plan, from its count and states.
-    pub fn results(&self, group: &[i64]) -> impl Iterator<Item = ResultValue> {
+    pub fn results(&self, group: &[i64]) -> impl Iterator<Item = Cell> {
         results(&self.outputs, &self.shape.states, group)
     }
 
