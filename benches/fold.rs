@@ -5,7 +5,8 @@
 //! 100,000, 1,048,576 or 10,485,760 fact rows, each of a member drawn at random; half
 //! pass, or no filter; one sum and one count. Arms: the fold of (region, city) into
 //! (region) by removing a key, the fold of (city) into (region) through the hierarchy, and
-//! the coarser query run in `Interpret` and in `Compile`. Warm: the finer result is
+//! the coarser query run in `Interpret` and in `Compile`; and `execute_from` from each
+//! finer result, which folds or runs the query in `Compile`. Warm: the finer result is
 //! computed before timing and not timed; code is compiled, the tables are in memory;
 //! `Compile` does not size its table. Each fold is checked equal to `Interpret` first.
 //! Prints the median, 10th and 90th percentile of the timed runs in microseconds.
@@ -93,9 +94,16 @@ fn main() {
                     let [median, p10, p90] = summary(&mut times);
                     println!("{rows},{cities},{filter},{arm},{median:.0},{p10:.0},{p90:.0}");
                 };
-                for (arm, finer_plan) in [("fold-removal", &both), ("fold-replacement", &city)] {
+                for (arm, finer_plan) in [("removal", &both), ("replacement", &city)] {
                     let finer = engine.execute(&table, finer_plan, Mode::Interpret).expect("runs");
-                    time(arm, &|| engine.fold(&table, &region, finer_plan, &finer).expect("folds"));
+                    time(&format!("fold-{arm}"), &|| {
+                        engine.fold(&table, &region, finer_plan, &finer).expect("folds")
+                    });
+                    time(&format!("chosen-{arm}"), &|| {
+                        engine
+                            .execute_from(&table, &region, Mode::Compile, finer_plan, &finer)
+                            .expect("runs")
+                    });
                 }
                 for mode in [Mode::Interpret, Mode::Compile] {
                     let run = || engine.execute(black_box(&table), &region, mode).expect("runs");
