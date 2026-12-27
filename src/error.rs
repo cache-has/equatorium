@@ -35,6 +35,13 @@ pub enum Error {
     Codegen(String),
     /// The environment asks for a mode that does not exist.
     InvalidMode(String),
+    /// Delimited text that does not parse, at a line counted from 1.
+    Csv {
+        line: usize,
+        message: String,
+    },
+    /// A separator that is empty or holds a quote or a line ending.
+    InvalidSeparator(String),
 }
 
 impl fmt::Display for Error {
@@ -60,6 +67,8 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported plan: {what}"),
             Error::Codegen(msg) => write!(f, "code generation failed: {msg}"),
             Error::InvalidMode(mode) => write!(f, "EQUATORIUM_MODE is `{mode}`"),
+            Error::Csv { line, message } => write!(f, "line {line}: {message}"),
+            Error::InvalidSeparator(s) => write!(f, "invalid separator `{s}`"),
         }
     }
 }

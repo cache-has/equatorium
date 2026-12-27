@@ -8,6 +8,7 @@
 mod asterism;
 mod column;
 mod compiled;
+mod csv;
 mod engine;
 mod error;
 mod hash;

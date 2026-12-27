@@ -94,6 +94,14 @@ demand. Groups are sorted by the group-by columns, strings in the order of their
 error. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
 else.
 
+`Table::from_csv` builds a table from delimited text, for mappings, imports and other
+supplements. The grammar is RFC 4180's with any separator in place of its comma (`|`,
+`\t`, `||`): a field in quotes may hold the separator and line endings, and `""` inside
+it is a quote. The first record names the columns; the caller's schema picks the ones to
+load and declares their types, so a code such as `007` stays a string. Other columns
+are skipped. An empty unquoted field is null and `""` is the empty string. The first
+error stops the load and names its physical line and column.
+
 A column may have nulls: `Table::with_nulls` takes, beside each column, which rows have
 a value. A comparison that reads a null is unknown, and `And`, `Or` and `Not` follow
 three-valued logic; a row passes only if the filter is true. Sums, minima, maxima and
