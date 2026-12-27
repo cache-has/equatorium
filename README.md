@@ -24,6 +24,9 @@ column with nulls. There are two ways to filter. One evaluates the filter withou
 and then does the same for every row, where one that fails changes nothing. The other
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
+A loop in cache can run 4-13% slower from where its first block falls against a 64-byte line,
+with the same instructions, so the generated function is moved a few bytes when a
+two-instruction block that starts a loop would cross one.
 Without a group-by the results stay in registers; where several aggregates are kept,
 under a fifth of rows pass, or the plan reads at least 16 MB of one dimension's columns
 (its rows times 8 bytes times the columns read), a first loop over each batch collects
