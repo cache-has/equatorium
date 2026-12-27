@@ -2,8 +2,8 @@
 //! harness reaches rarely or that need a value it does not generate.
 
 use equatorium::{
-    Aggregate, ArithOp, Asterism, Backend, Column, Compiled, Engine, Error, Expr, Literal, Mode,
-    Query, Reference, ResultSet, Table, Value, Vectorised, bind,
+    Aggregate, ArithOp, Asterism, Backend, CmpOp, Column, Compiled, Engine, Error, Expr, Literal,
+    Mode, Pred, Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
 const BACKENDS: [&dyn Backend; 3] = [&Reference, &Vectorised, &Compiled];
@@ -181,6 +181,11 @@ fn a_float_sum_does_not_see_the_nan_an_expression_makes_of_nulls() {
     let query = Query::new()
         .aggregate(Aggregate::Sum(quotient.clone()))
         .aggregate(Aggregate::Avg(quotient));
-    let found = run(&table, query).unwrap();
+    let found = run(&table, query.clone()).unwrap();
+    assert_eq!(found.rows(), [vec![Value::F64(1.5), Value::F64(1.5)]]);
+    // Also through the loops that mask or select a row by the filter, which the null
+    // row passes.
+    let passing = Pred::compare(int(0), CmpOp::Eq, int(0));
+    let found = run(&table, query.filter(passing)).unwrap();
     assert_eq!(found.rows(), [vec![Value::F64(1.5), Value::F64(1.5)]]);
 }

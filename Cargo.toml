@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "fold"
 harness = false
+
+[[bench]]
+name = "measures"
+harness = false

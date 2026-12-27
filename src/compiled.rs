@@ -234,7 +234,7 @@ impl Codes {
                 })
             }
         };
-        finished.map_err(|state| Error::Overflow(row.label_of(state).to_owned()))?;
+        finished.map_err(|state| Error::Overflow(row.label_of(plan, state).to_owned()))?;
         let count = groups.len() / group_words;
         let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
         let columns: Vec<_> =

@@ -88,9 +88,14 @@ pub fn states(
                 states.len() - 1
             })
         };
-        let mut read = vec![];
-        measure.columns(&mut read);
-        let nullable = read.iter().any(|&col| asterism.has_nulls(col));
+        let nullable = measure.column().map_or_else(
+            || {
+                let mut read = vec![];
+                measure.columns(&mut read);
+                read.iter().any(|&col| asterism.has_nulls(col))
+            },
+            |col| asterism.has_nulls(col),
+        );
         let values = nullable.then(|| place(State { kind: Kind::Values, measure: at }));
         let state = place(State { kind, measure: at });
         outputs.push(match agg {
@@ -310,7 +315,7 @@ impl<'a> StateCode<'a> {
                         None => value,
                     };
                     // Selected, not masked: a null row can be NaN (`a / b` of two 0s).
-                    let change = match valid_of(b, state.measure).filter(|_| computed) {
+                    let change = match computed.then(|| valid_of(b, state.measure)).flatten() {
                         Some(valid) => b.ins().select(valid, change, zero),
                         None => change,
                     };

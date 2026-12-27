@@ -18,8 +18,6 @@ pub struct Row {
     pub columns: Vec<usize>,
     pub literals: Vec<i64>,
     outputs: Vec<Output>,
-    /// Of each aggregate, its label in the plan's output.
-    labels: Vec<String>,
 }
 
 /// What generated code fixes about them. Code serves any plan of the same shape,
@@ -74,8 +72,7 @@ impl Row {
             split,
             numbered,
         };
-        let labels = plan.output[plan.keys.len()..].to_vec();
-        Some(Self { shape, columns: in_table, literals, outputs, labels })
+        Some(Self { shape, columns: in_table, literals, outputs })
     }
 
     /// The results of a group, in the order of the plan, from its count and states.
@@ -83,16 +80,14 @@ impl Row {
         results(&self.outputs, &self.shape.states, group)
     }
 
-    /// The label of an aggregate that a state is of.
-    pub fn label_of(&self, state: usize) -> &str {
+    /// The label in `plan` of an aggregate that a state is of.
+    pub fn label_of<'p>(&self, plan: &'p Plan, state: usize) -> &'p str {
         let of = |output: &Output| match *output {
-            Output::State(i, values) | Output::Average(i, values) => {
-                i == state || values == Some(state)
-            }
+            Output::State(i, _) | Output::Average(i, _) => i == state,
             Output::Count => false,
         };
         let aggregate = self.outputs.iter().position(of).expect("every state has an aggregate");
-        &self.labels[aggregate]
+        &plan.output[plan.keys.len() + aggregate]
     }
 }
 
@@ -481,9 +476,13 @@ impl<'a> RowCode<'a> {
         let valid_of = |b: &mut FunctionBuilder, column: usize| {
             row.valid[column].unwrap_or_else(|| self.columns.borrow().emit_valid(b, column, row.at))
         };
-        // Each measure once a row, however many states read it.
+        // A computed measure once a row, however many states read it. A column is loaded
+        // again for each, as values held across the states would not fit the registers.
         let values = RefCell::new(vec![None; self.measures.len()]);
         let value_of = |b: &mut FunctionBuilder, measure: usize| {
+            if let Expression::Column(column) = self.measures[measure] {
+                return column_of(b, column);
+            }
             if let Some(value) = values.borrow()[measure] {
                 return value;
             }
