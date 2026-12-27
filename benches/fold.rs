@@ -1,8 +1,9 @@
 //! A roll-up folded from the finer result in hand, against the same query recomputed
 //! from the fact rows. One dimension, `store`, with a hierarchy of region above city; the
 //! cities are its members, the regions a tenth as many, both integers spread wide (hash
-//! keys). 100,000, 1,048,576 or 10,485,760 fact rows, each of a member drawn at random;
-//! half pass, or no filter; one sum and one count. Arms: the fold of (region, city) into
+//! keys). 100, 10,000, 100,000 or 1,000,000 cities, and one for every 30 fact rows, over
+//! 100,000, 1,048,576 or 10,485,760 fact rows, each of a member drawn at random; half
+//! pass, or no filter; one sum and one count. Arms: the fold of (region, city) into
 //! (region) by removing a key, the fold of (city) into (region) through the hierarchy, and
 //! the coarser query run in `Interpret` and in `Compile`. Warm: the finer result is
 //! computed before timing and not timed; code is compiled, the tables are in memory;
@@ -29,7 +30,10 @@ fn main() {
     let mut state = 1;
     println!("rows,cities,filter,arm,median_us,p10_us,p90_us");
     for rows in ROWS {
-        for cities in CITIES.into_iter().filter(|&c| c <= rows) {
+        // And one city for every 30 rows, between a hundredth, where a fold up the hierarchy
+        // won every cell, and a tenth, where it lost one.
+        let cities = CITIES.into_iter().filter(|&c| c <= rows).chain([rows / 30]);
+        for cities in cities {
             let regions = cities / 10;
             let stores = Table::new(vec![
                 ("id", Column::I64((0..cities as i64).collect())),
