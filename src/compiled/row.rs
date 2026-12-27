@@ -493,13 +493,21 @@ impl<'a> RowCode<'a> {
             values.borrow_mut()[measure] = Some(value);
             value
         };
+        // Also once a row for a computed measure, whose sum and count of values both ask.
+        let valid = RefCell::new(vec![None; self.measures.len()]);
         let measure_valid = |b: &mut FunctionBuilder, measure: usize| {
+            let computed = !matches!(self.measures[measure], Expression::Column(_));
+            if let Some(known) = valid.borrow()[measure].filter(|_| computed) {
+                return known;
+            }
             let mut read = vec![];
             self.measures[measure].columns(&mut read);
             read.sort_unstable();
             read.dedup();
-            let valid: Vec<_> = read.into_iter().filter_map(|column| valid_of(b, column)).collect();
-            valid.into_iter().reduce(|all, valid| b.ins().band(all, valid))
+            let each: Vec<_> = read.into_iter().filter_map(|column| valid_of(b, column)).collect();
+            let all = each.into_iter().reduce(|all, valid| b.ins().band(all, valid));
+            valid.borrow_mut()[measure] = Some(all);
+            all
         };
         self.states.update(b, row.passes, value_of, measure_valid, old)
     }
