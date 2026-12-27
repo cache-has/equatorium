@@ -73,21 +73,25 @@ pub fn states(
     };
     let state = |(state, values)| Output::State(state, values);
     let average = |(state, values)| Output::Average(state, values);
-    let outputs = plan.aggs.iter().map(|agg| match *agg {
-        BoundAgg::Count => Output::Count,
-        BoundAgg::Sum(col, ty @ NumType::I64) => state(state_of(Kind::Sum, col, ty)),
-        BoundAgg::Min(col, ty @ NumType::I64) => state(state_of(Kind::Min, col, ty)),
-        BoundAgg::Max(col, ty @ NumType::I64) => state(state_of(Kind::Max, col, ty)),
-        BoundAgg::Sum(col, ty @ NumType::F64) => {
-            state(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
-        }
-        BoundAgg::Min(col, ty @ NumType::F64) => state(state_of(Kind::FloatMin, col, ty)),
-        BoundAgg::Max(col, ty @ NumType::F64) => state(state_of(Kind::FloatMax, col, ty)),
-        BoundAgg::Avg(col, ty @ NumType::I64) => {
-            average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
-        }
-        BoundAgg::Avg(col, ty @ NumType::F64) => {
-            average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+    let outputs = plan.aggs.iter().map(|agg| {
+        let Some(measure) = agg.measure() else { return Output::Count };
+        let col = measure.column().expect("`supported` refuses a measure over an expression");
+        match (agg, measure.ty()) {
+            (BoundAgg::Count, _) => unreachable!("a count has no measure"),
+            (BoundAgg::Sum(_), ty @ NumType::I64) => state(state_of(Kind::Sum, col, ty)),
+            (BoundAgg::Min(_), ty @ NumType::I64) => state(state_of(Kind::Min, col, ty)),
+            (BoundAgg::Max(_), ty @ NumType::I64) => state(state_of(Kind::Max, col, ty)),
+            (BoundAgg::Sum(_), ty @ NumType::F64) => {
+                state(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+            }
+            (BoundAgg::Min(_), ty @ NumType::F64) => state(state_of(Kind::FloatMin, col, ty)),
+            (BoundAgg::Max(_), ty @ NumType::F64) => state(state_of(Kind::FloatMax, col, ty)),
+            (BoundAgg::Avg(_), ty @ NumType::I64) => {
+                average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
+            }
+            (BoundAgg::Avg(_), ty @ NumType::F64) => {
+                average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
+            }
         }
     });
     let outputs = outputs.collect();

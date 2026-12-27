@@ -70,24 +70,13 @@ impl BoundPred {
 
     /// Every column the filter reads, once or more.
     pub(crate) fn columns(&self, columns: &mut Vec<usize>) {
-        fn expr(node: &BoundExpr, columns: &mut Vec<usize>) {
-            match node {
-                BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => columns.push(*col),
-                BoundExpr::Arith { left, right, .. } => {
-                    expr(left, columns);
-                    expr(right, columns);
-                }
-                BoundExpr::ToF64(inner) => expr(inner, columns),
-                BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => {}
-            }
-        }
         match self {
             BoundPred::CmpI64 { col, .. }
             | BoundPred::CmpF64 { col, .. }
             | BoundPred::CodeEq { col, .. } => columns.push(*col),
             BoundPred::Compare { left, right, .. } => {
-                expr(left, columns);
-                expr(right, columns);
+                left.columns(columns);
+                right.columns(columns);
             }
             BoundPred::And(a, b) | BoundPred::Or(a, b) => {
                 a.columns(columns);
@@ -99,15 +88,17 @@ impl BoundPred {
 }
 
 impl BoundAgg {
-    /// The column it reads; `Count` reads none.
-    pub(crate) fn column(&self) -> Option<usize> {
-        match *self {
+    /// The value it aggregates; `Count` has none.
+    pub fn measure(&self) -> Option<&BoundExpr> {
+        match self {
             BoundAgg::Count => None,
-            BoundAgg::Sum(col, _)
-            | BoundAgg::Min(col, _)
-            | BoundAgg::Max(col, _)
-            | BoundAgg::Avg(col, _) => Some(col),
+            BoundAgg::Sum(e) | BoundAgg::Min(e) | BoundAgg::Max(e) | BoundAgg::Avg(e) => Some(e),
         }
+    }
+
+    /// The type of its result, but for an average, which is always a float.
+    pub fn ty(&self) -> NumType {
+        self.measure().map_or(NumType::I64, BoundExpr::ty)
     }
 }
 
@@ -126,6 +117,27 @@ pub enum BoundExpr {
 }
 
 impl BoundExpr {
+    /// The column, if the expression is one and nothing more.
+    pub fn column(&self) -> Option<usize> {
+        match *self {
+            BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => Some(col),
+            _ => None,
+        }
+    }
+
+    /// Every column it reads, once or more.
+    pub fn columns(&self, columns: &mut Vec<usize>) {
+        match self {
+            BoundExpr::ColumnI64(col) | BoundExpr::ColumnF64(col) => columns.push(*col),
+            BoundExpr::Arith { left, right, .. } => {
+                left.columns(columns);
+                right.columns(columns);
+            }
+            BoundExpr::ToF64(inner) => inner.columns(columns),
+            BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => {}
+        }
+    }
+
     pub fn ty(&self) -> NumType {
         match self {
             BoundExpr::ColumnI64(_) | BoundExpr::LiteralI64(_) => NumType::I64,
@@ -137,13 +149,16 @@ impl BoundExpr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// An aggregate of a bound expression, whose type is its own. Integer operations in it
+/// cannot overflow on the rows with values, as in a filter; a sum over rows still can,
+/// and is checked while running.
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoundAgg {
     Count,
-    Sum(usize, NumType),
-    Min(usize, NumType),
-    Max(usize, NumType),
-    Avg(usize, NumType),
+    Sum(BoundExpr),
+    Min(BoundExpr),
+    Max(BoundExpr),
+    Avg(BoundExpr),
 }
 
 /// Columns are numbered across the asterism, as [`Asterism::index_of`] gives them.
@@ -173,39 +188,36 @@ pub fn bind(table: &Asterism, query: &Query) -> Result<Plan, Error> {
 
     let mut aggs = Vec::with_capacity(query.aggregates.len());
     for aggregate in &query.aggregates {
-        let (bound, label) = match aggregate {
-            Aggregate::Count => (BoundAgg::Count, "count".to_owned()),
-            Aggregate::Sum(c) => {
-                let (col, ty) = numeric(table, c, "sum")?;
-                (BoundAgg::Sum(col, ty), format!("sum({c})"))
+        let (make, func, expr): (fn(BoundExpr) -> BoundAgg, _, _) = match aggregate {
+            Aggregate::Count => {
+                aggs.push(BoundAgg::Count);
+                output.push("count".to_owned());
+                continue;
             }
-            Aggregate::Min(c) => {
-                let (col, ty) = numeric(table, c, "min")?;
-                (BoundAgg::Min(col, ty), format!("min({c})"))
-            }
-            Aggregate::Max(c) => {
-                let (col, ty) = numeric(table, c, "max")?;
-                (BoundAgg::Max(col, ty), format!("max({c})"))
-            }
-            Aggregate::Avg(c) => {
-                let (col, ty) = numeric(table, c, "avg")?;
-                (BoundAgg::Avg(col, ty), format!("avg({c})"))
-            }
+            Aggregate::Sum(e) => (BoundAgg::Sum, "sum", e),
+            Aggregate::Min(e) => (BoundAgg::Min, "min", e),
+            Aggregate::Max(e) => (BoundAgg::Max, "max", e),
+            Aggregate::Avg(e) => (BoundAgg::Avg, "avg", e),
         };
-        aggs.push(bound);
+        // The outermost parentheses of `Display` only repeat the call's.
+        let text = expr.to_string();
+        let text = match expr {
+            Expr::Arith(..) => &text[1..text.len() - 1],
+            _ => &text,
+        };
+        let label = format!("{func}({text})");
+        let bound = match bind_expr(table, expr) {
+            Ok((bound, _)) => bound,
+            Err(Error::TypeMismatch(why)) => {
+                return Err(Error::TypeMismatch(format!("{label}: {why}")));
+            }
+            Err(e) => return Err(e),
+        };
+        aggs.push(make(bound));
         output.push(label);
     }
 
     Ok(Plan { filter, keys, aggs, output })
-}
-
-fn numeric(table: &Asterism, name: &str, func: &str) -> Result<(usize, NumType), Error> {
-    let col = table.index_of(name)?;
-    match table.column(col).data_type() {
-        DataType::I64 => Ok((col, NumType::I64)),
-        DataType::F64 => Ok((col, NumType::F64)),
-        DataType::Str => Err(Error::TypeMismatch(format!("{func}() of string column `{name}`"))),
-    }
 }
 
 fn bind_pred(table: &Asterism, pred: &Pred) -> Result<BoundPred, Error> {

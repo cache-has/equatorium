@@ -3,18 +3,22 @@
 
 use std::borrow::Cow;
 
+use super::expr::{self, Values};
 use super::{Batch, Groups, Selection};
 use crate::result::Cell;
-use crate::{Asterism, BoundAgg, DataType, Error, NumType, Plan, ResultSet, Value};
+use crate::{Asterism, BoundAgg, BoundExpr, DataType, Error, NumType, Plan, ResultSet, Value};
 
 pub(super) struct Aggregation<'a> {
     plan: &'a Plan,
     groups: Groups,
     /// One entry per aggregate in the plan.
     states: Vec<States>,
-    /// For an aggregate of a column with nulls, how many values each group has had: with
-    /// none, its result is null.
+    /// For an aggregate whose measure reads columns with nulls, how many values each group
+    /// has had: with none, its result is null.
     counts: Vec<Option<Vec<u64>>>,
+    /// Of each aggregate, the columns with nulls its measure reads: a row's value is null
+    /// if any of them is.
+    nullable: Vec<Vec<usize>>,
     /// Of each key column, the number its nulls take, if it has nulls.
     null_keys: Vec<Option<i64>>,
 }
@@ -31,19 +35,28 @@ impl<'a> Aggregation<'a> {
         let states = plan
             .aggs
             .iter()
-            .map(|agg| match agg {
-                BoundAgg::Avg(..) => States::Avg(Vec::new()),
-                BoundAgg::Sum(_, NumType::F64)
-                | BoundAgg::Min(_, NumType::F64)
-                | BoundAgg::Max(_, NumType::F64) => States::F64(Vec::new()),
-                _ => States::I64(Vec::new()),
+            .map(|agg| match (agg, agg.ty()) {
+                (BoundAgg::Avg(_), _) => States::Avg(Vec::new()),
+                (_, NumType::F64) => States::F64(Vec::new()),
+                (_, NumType::I64) => States::I64(Vec::new()),
             })
             .collect();
-        let counts = (plan.aggs.iter())
-            .map(|agg| agg.column().filter(|&col| asterism.has_nulls(col)).map(|_| Vec::new()))
+        let nullable: Vec<Vec<usize>> = (plan.aggs.iter())
+            .map(|agg| {
+                let mut columns = vec![];
+                if let Some(measure) = agg.measure() {
+                    measure.columns(&mut columns);
+                }
+                columns.retain(|&col| asterism.has_nulls(col));
+                columns.sort_unstable();
+                columns.dedup();
+                columns
+            })
             .collect();
+        let counts = nullable.iter().map(|cols| (!cols.is_empty()).then(Vec::new)).collect();
         let null_keys = plan.keys.iter().map(|&col| asterism.null_key(col)).collect();
-        Self { plan, groups: Groups::new(asterism, &plan.keys), states, counts, null_keys }
+        let groups = Groups::new(asterism, &plan.keys);
+        Self { plan, groups, states, counts, nullable, null_keys }
     }
 
     // Inlined into the loop over batches, it made that loop 1 to 5% slower at a million
@@ -54,7 +67,9 @@ impl<'a> Aggregation<'a> {
         let n_groups = self.groups.len();
         let labels = &self.plan.output[self.plan.keys.len()..];
         let aggregates = self.states.iter_mut().zip(&self.plan.aggs).zip(&mut self.counts);
-        for (((states, agg), counts), label) in aggregates.zip(labels) {
+        for ((((states, agg), counts), label), nullable) in
+            aggregates.zip(labels).zip(&self.nullable)
+        {
             let update = |states, selected, group_of: &[usize]| {
                 update(states, agg, label, batch, selected, group_of, n_groups)
             };
@@ -62,20 +77,30 @@ impl<'a> Aggregation<'a> {
                 update(states, selected, &group_of)?;
                 continue;
             };
-            let col = agg.column().expect("only an aggregate of a column has counts");
-            let bits = batch.validity(col).expect("counts are for nulls");
-            let valid = selected.valid(bits);
+            let bits: Vec<_> = nullable
+                .iter()
+                .map(|&col| batch.validity(col).expect("counts are for nulls"))
+                .collect();
+            let has_value = |row| bits.iter().all(|bits| bits.get(row));
+            let mut valid = selected.valid(bits[0]);
+            for &bits in &bits[1..] {
+                for (valid, also) in valid.iter_mut().zip(selected.valid(bits)) {
+                    *valid &= also;
+                }
+            }
             counts.resize(n_groups, 0);
             for (&group, &valid) in group_of.iter().zip(&valid) {
                 counts[group] += u64::from(valid);
             }
-            if matches!(agg, BoundAgg::Sum(..) | BoundAgg::Avg(..)) {
+            let of_a_column = agg.measure().and_then(BoundExpr::column).is_some();
+            if of_a_column && matches!(agg, BoundAgg::Sum(_) | BoundAgg::Avg(_)) {
                 // A null row holds 0, which adds nothing; an average divides by `counts`.
+                // Computed from 0s, an expression can be anything, so it is narrowed.
                 update(states, selected, &group_of)?;
                 continue;
             }
-            // A minimum or maximum skips nulls: only the selected rows with a value.
-            let rows = selected.filter(|row| bits.get(row));
+            // Skips nulls: only the selected rows with a value.
+            let rows = selected.filter(has_value);
             let groups: Vec<usize> =
                 group_of.iter().zip(&valid).filter(|(_, valid)| **valid).map(|(&g, _)| g).collect();
             update(states, &rows, &groups)?;
@@ -146,41 +171,48 @@ fn update(
     group_of: &[usize],
     n_groups: usize,
 ) -> Result<(), Error> {
-    let i64s = |col| selected.gather(batch.i64s(col), |v| v);
-    let f64s = |col| selected.gather(batch.f64s(col), |v| v);
-    match (states, *agg) {
+    // A column's vector is the column itself, so its values are gathered as before.
+    fn gathered<T: Copy, U>(selected: &Selection, values: Values<T>, as_u: fn(T) -> U) -> Vec<U> {
+        match values {
+            Values::Scalar(v) => (0..selected.len()).map(|_| as_u(v)).collect(),
+            Values::Vector(v) => selected.gather(&v, as_u),
+        }
+    }
+    let i64s = |e| gathered(selected, expr::i64s(batch, e), |v| v);
+    let f64s = |e| gathered(selected, expr::f64s(batch, e), |v| v);
+    match (states, agg) {
         (States::I64(s), BoundAgg::Count) => {
             s.resize(n_groups, 0);
             for &group in group_of {
                 s[group] += 1;
             }
         }
-        (States::I64(s), BoundAgg::Sum(col, _)) => {
+        (States::I64(s), BoundAgg::Sum(e)) => {
             s.resize(n_groups, 0);
-            for (&group, v) in group_of.iter().zip(i64s(col)) {
+            for (&group, v) in group_of.iter().zip(i64s(e)) {
                 s[group] =
                     s[group].checked_add(v).ok_or_else(|| Error::Overflow(label.to_owned()))?;
             }
         }
-        (States::I64(s), BoundAgg::Min(col, _)) => {
-            fold(s, n_groups, i64::MAX, group_of, i64s(col), |m, v| *m = (*m).min(v));
+        (States::I64(s), BoundAgg::Min(e)) => {
+            fold(s, n_groups, i64::MAX, group_of, i64s(e), |m, v| *m = (*m).min(v));
         }
-        (States::I64(s), BoundAgg::Max(col, _)) => {
-            fold(s, n_groups, i64::MIN, group_of, i64s(col), |m, v| *m = (*m).max(v));
+        (States::I64(s), BoundAgg::Max(e)) => {
+            fold(s, n_groups, i64::MIN, group_of, i64s(e), |m, v| *m = (*m).max(v));
         }
-        (States::F64(s), BoundAgg::Sum(col, _)) => {
-            fold(s, n_groups, 0.0, group_of, f64s(col), |sum, v| *sum += v);
+        (States::F64(s), BoundAgg::Sum(e)) => {
+            fold(s, n_groups, 0.0, group_of, f64s(e), |sum, v| *sum += v);
         }
-        (States::F64(s), BoundAgg::Min(col, _)) => {
-            fold(s, n_groups, f64::INFINITY, group_of, f64s(col), |m, v| *m = m.min(v));
+        (States::F64(s), BoundAgg::Min(e)) => {
+            fold(s, n_groups, f64::INFINITY, group_of, f64s(e), |m, v| *m = m.min(v));
         }
-        (States::F64(s), BoundAgg::Max(col, _)) => {
-            fold(s, n_groups, f64::NEG_INFINITY, group_of, f64s(col), |m, v| *m = m.max(v));
+        (States::F64(s), BoundAgg::Max(e)) => {
+            fold(s, n_groups, f64::NEG_INFINITY, group_of, f64s(e), |m, v| *m = m.max(v));
         }
-        (States::Avg(s), BoundAgg::Avg(col, ty)) => {
-            let values = match ty {
-                NumType::I64 => selected.gather(batch.i64s(col), |v| v as f64),
-                NumType::F64 => f64s(col),
+        (States::Avg(s), BoundAgg::Avg(e)) => {
+            let values = match e.ty() {
+                NumType::I64 => gathered(selected, expr::i64s(batch, e), |v| v as f64),
+                NumType::F64 => f64s(e),
             };
             fold(s, n_groups, (0.0, 0), group_of, values, |(sum, n), v| {
                 *sum += v;

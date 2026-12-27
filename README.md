@@ -76,6 +76,14 @@ compares the result as it would a column. `Compiled` builds the expression into 
 generated loop, every operator on every row; its code depends on the operators, their
 types and the columns they read, not on the literals.
 
+A sum, minimum, maximum or average takes an `Expr` too, such as
+`Aggregate::Sum(Expr::arith(ArithOp::Mul, Expr::column("price"), Expr::column("units")))`,
+labelled `sum(price * units)`; a column name converts into one. Its arithmetic is
+typed and proved by `bind` as a filter's is; a sum over its rows is still checked
+while running. Its value is null on a row where any column it reads is null.
+`Vectorised` computes it over the whole batch, then takes the selected rows. `Compiled`
+does not yet run a measure over an expression, and returns `Error::Unsupported`.
+
 All backends give the same result for a plan. A `ResultSet` holds a vector for each
 column, one entry per group; a string key holds codes into its table's strings, which it
 shares rather than copies, so it outlives the table. `row` and `rows` build cells on

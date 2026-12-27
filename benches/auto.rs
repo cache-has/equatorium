@@ -102,9 +102,9 @@ fn generate(cell: &Cell, state: &mut u64) -> (Asterism, Query) {
     for i in 0..cell.aggregates {
         let name = format!("value{i}");
         query = query.aggregate(match i {
-            2 => Aggregate::Min(name.clone()),
-            3 => Aggregate::Max(name.clone()),
-            _ => Aggregate::Sum(name.clone()),
+            2 => Aggregate::Min(name.clone().into()),
+            3 => Aggregate::Max(name.clone().into()),
+            _ => Aggregate::Sum(name.clone().into()),
         });
         columns.push((name, Column::I64(random(1000))));
     }

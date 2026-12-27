@@ -120,9 +120,9 @@ fn auto_is_not_misled_by_rare_keys() {
 fn only_auto_runs_a_plan_that_cannot_be_compiled() {
     // More different aggregates than generated code has room for.
     let columns: Vec<_> = (0..65).map(|i| (format!("x{i}"), Column::I64(vec![1]))).collect();
-    let query = columns
-        .iter()
-        .fold(Query::new(), |query, (name, _)| query.aggregate(Aggregate::Sum(name.clone())));
+    let query = columns.iter().fold(Query::new(), |query, (name, _)| {
+        query.aggregate(Aggregate::Sum(name.clone().into()))
+    });
     let table = Asterism::from(Table::new(columns).unwrap());
     let plan = bind(&table, &query).unwrap();
     let engine = Engine::new().unwrap();
@@ -140,9 +140,9 @@ fn auto_interprets_a_plan_of_too_many_states_for_its_nulls() {
     let columns: Vec<_> = (0..40)
         .map(|i| (format!("x{i}"), Column::I64(vec![1; rows]), Some(valid.clone())))
         .collect();
-    let query = columns
-        .iter()
-        .fold(Query::new(), |query, (name, ..)| query.aggregate(Aggregate::Sum(name.clone())));
+    let query = columns.iter().fold(Query::new(), |query, (name, ..)| {
+        query.aggregate(Aggregate::Sum(name.clone().into()))
+    });
     let table = Asterism::from(Table::with_nulls(columns).unwrap());
     let plan = bind(&table, &query).unwrap();
     let engine = Engine::new().unwrap();

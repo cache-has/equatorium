@@ -116,6 +116,6 @@ fn plan(table: &Asterism, columns: &[Vec<i64>], shape: usize, state: &mut u64) -
     sample.sort_unstable();
     let query = Query::new()
         .filter(Pred::compare(chain, comparison, Expr::Literal(Literal::I64(sample[SAMPLE / 2]))))
-        .aggregate(Aggregate::Sum(NAMES[0].to_owned()));
+        .aggregate(Aggregate::Sum(NAMES[0].into()));
     bind(table, &query).expect("the chain stays in range")
 }

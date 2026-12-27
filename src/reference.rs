@@ -44,8 +44,9 @@ impl Backend for Reference {
             let key: Vec<Option<i64>> =
                 plan.keys.iter().map(|&col| key_part(table, col, row)).collect();
             let accs = groups.entry(key).or_insert_with(|| plan.aggs.iter().map(init).collect());
-            for (acc, agg) in accs.iter_mut().zip(&plan.aggs) {
-                update(table, acc, agg, row)?;
+            let labels = &plan.output[plan.keys.len()..];
+            for ((acc, agg), label) in accs.iter_mut().zip(&plan.aggs).zip(labels) {
+                update(table, acc, agg, label, row)?;
             }
         }
 
@@ -136,13 +137,6 @@ fn f64_at(table: &Cells, col: usize, row: usize) -> Option<f64> {
     }
 }
 
-fn num_at(table: &Cells, col: usize, ty: NumType, row: usize) -> Option<f64> {
-    match ty {
-        NumType::I64 => i64_at(table, col, row).map(|v| v as f64),
-        NumType::F64 => f64_at(table, col, row),
-    }
-}
-
 fn compare<T: PartialOrd>(op: CmpOp, a: T, b: T) -> bool {
     match op {
         CmpOp::Eq => a == b,
@@ -213,7 +207,7 @@ fn eval_i64(table: &Cells, expr: &BoundExpr, row: usize) -> Result<Option<i64>, 
                 ArithOp::Mul => a.checked_mul(b),
                 ArithOp::Div => unreachable!("bind makes every division a float one"),
             };
-            let overflow = || Error::Overflow(format!("arithmetic in the filter, row {row}"));
+            let overflow = || Error::Overflow(format!("arithmetic, row {row}"));
             Some(result.ok_or_else(overflow)?)
         }
         _ => unreachable!("bind gave this expression the type I64"),
@@ -239,62 +233,73 @@ fn eval_f64(table: &Cells, expr: &BoundExpr, row: usize) -> Result<Option<f64>, 
 }
 
 fn init(agg: &BoundAgg) -> Acc {
-    match agg {
-        BoundAgg::Count => Acc::Count(0),
-        BoundAgg::Sum(_, NumType::I64) => Acc::SumI64 { sum: 0, n: 0 },
-        BoundAgg::Sum(_, NumType::F64) => Acc::SumF64 { sum: 0.0, n: 0 },
-        BoundAgg::Min(_, NumType::I64) => Acc::MinI64 { min: i64::MAX, n: 0 },
-        BoundAgg::Min(_, NumType::F64) => Acc::MinF64 { min: f64::INFINITY, n: 0 },
-        BoundAgg::Max(_, NumType::I64) => Acc::MaxI64 { max: i64::MIN, n: 0 },
-        BoundAgg::Max(_, NumType::F64) => Acc::MaxF64 { max: f64::NEG_INFINITY, n: 0 },
-        BoundAgg::Avg(..) => Acc::Avg { sum: 0.0, n: 0 },
+    match (agg, agg.ty()) {
+        (BoundAgg::Count, _) => Acc::Count(0),
+        (BoundAgg::Sum(_), NumType::I64) => Acc::SumI64 { sum: 0, n: 0 },
+        (BoundAgg::Sum(_), NumType::F64) => Acc::SumF64 { sum: 0.0, n: 0 },
+        (BoundAgg::Min(_), NumType::I64) => Acc::MinI64 { min: i64::MAX, n: 0 },
+        (BoundAgg::Min(_), NumType::F64) => Acc::MinF64 { min: f64::INFINITY, n: 0 },
+        (BoundAgg::Max(_), NumType::I64) => Acc::MaxI64 { max: i64::MIN, n: 0 },
+        (BoundAgg::Max(_), NumType::F64) => Acc::MaxF64 { max: f64::NEG_INFINITY, n: 0 },
+        (BoundAgg::Avg(_), _) => Acc::Avg { sum: 0.0, n: 0 },
     }
 }
 
-/// A null value is skipped: it changes neither the state nor its count of values.
-fn update(table: &Cells, acc: &mut Acc, agg: &BoundAgg, row: usize) -> Result<(), Error> {
+/// A null value is skipped: it changes neither the state nor its count of values. A
+/// value is null if any column its expression reads is.
+fn update(
+    table: &Cells,
+    acc: &mut Acc,
+    agg: &BoundAgg,
+    label: &str,
+    row: usize,
+) -> Result<(), Error> {
+    let i64_of = |e| eval_i64(table, e, row);
+    let f64_of = |e| eval_f64(table, e, row);
     match (acc, agg) {
         (Acc::Count(n), BoundAgg::Count) => *n += 1,
-        (Acc::SumI64 { sum, n }, BoundAgg::Sum(col, _)) => {
-            if let Some(v) = i64_at(table, *col, row) {
-                *sum = sum.checked_add(v).ok_or_else(|| {
-                    Error::Overflow(format!("sum({})", table.asterism.name(*col)))
-                })?;
+        (Acc::SumI64 { sum, n }, BoundAgg::Sum(e)) => {
+            if let Some(v) = i64_of(e)? {
+                *sum = sum.checked_add(v).ok_or_else(|| Error::Overflow(label.to_owned()))?;
                 *n += 1;
             }
         }
-        (Acc::SumF64 { sum, n }, BoundAgg::Sum(col, _)) => {
-            if let Some(v) = f64_at(table, *col, row) {
+        (Acc::SumF64 { sum, n }, BoundAgg::Sum(e)) => {
+            if let Some(v) = f64_of(e)? {
                 *sum += v;
                 *n += 1;
             }
         }
-        (Acc::MinI64 { min, n }, BoundAgg::Min(col, _)) => {
-            if let Some(v) = i64_at(table, *col, row) {
+        (Acc::MinI64 { min, n }, BoundAgg::Min(e)) => {
+            if let Some(v) = i64_of(e)? {
                 *min = (*min).min(v);
                 *n += 1;
             }
         }
-        (Acc::MinF64 { min, n }, BoundAgg::Min(col, _)) => {
-            if let Some(v) = f64_at(table, *col, row) {
+        (Acc::MinF64 { min, n }, BoundAgg::Min(e)) => {
+            if let Some(v) = f64_of(e)? {
                 *min = min.min(v);
                 *n += 1;
             }
         }
-        (Acc::MaxI64 { max, n }, BoundAgg::Max(col, _)) => {
-            if let Some(v) = i64_at(table, *col, row) {
+        (Acc::MaxI64 { max, n }, BoundAgg::Max(e)) => {
+            if let Some(v) = i64_of(e)? {
                 *max = (*max).max(v);
                 *n += 1;
             }
         }
-        (Acc::MaxF64 { max, n }, BoundAgg::Max(col, _)) => {
-            if let Some(v) = f64_at(table, *col, row) {
+        (Acc::MaxF64 { max, n }, BoundAgg::Max(e)) => {
+            if let Some(v) = f64_of(e)? {
                 *max = max.max(v);
                 *n += 1;
             }
         }
-        (Acc::Avg { sum, n }, BoundAgg::Avg(col, ty)) => {
-            if let Some(v) = num_at(table, *col, *ty, row) {
+        (Acc::Avg { sum, n }, BoundAgg::Avg(e)) => {
+            let value = match e.ty() {
+                NumType::I64 => i64_of(e)?.map(|v| v as f64),
+                NumType::F64 => f64_of(e)?,
+            };
+            if let Some(v) = value {
                 *sum += v;
                 *n += 1;
             }

@@ -88,24 +88,29 @@ impl Case {
     /// Any filter over columns of all types or none, with any group-by, and one to five
     /// aggregates. More of each than in `from_seed`.
     pub fn any_filter(seed: u64) -> Self {
-        Self::with_filter(seed, comparison, false, false)
+        Self::with_filter(seed, comparison, false, false, false)
     }
 
     /// The same with arithmetic in most comparisons, and up to two columns near where
     /// arithmetic overflows. Some of these `bind` rejects, as their integer arithmetic
     /// could overflow on the table.
     pub fn expressions(seed: u64) -> Self {
-        Self::with_filter(seed, arithmetic, true, false)
+        Self::with_filter(seed, arithmetic, true, false, false)
     }
 
     /// As `expressions`, with nulls in most columns: none, all, at random at a rate from
     /// 1 in 64 to 63 in 64, or in runs.
     pub fn nulls(seed: u64) -> Self {
-        Self::with_filter(seed, arithmetic, true, true)
+        Self::with_filter(seed, arithmetic, true, true, false)
+    }
+
+    /// As `nulls`, with about one aggregate in three over an expression.
+    pub fn measures(seed: u64) -> Self {
+        Self::with_filter(seed, arithmetic, true, true, true)
     }
 
     /// The validity is drawn last, so that a seed gives the same table without nulls.
-    fn with_filter(seed: u64, leaf: Leaf, edges: bool, nulls: bool) -> Self {
+    fn with_filter(seed: u64, leaf: Leaf, edges: bool, nulls: bool, measures: bool) -> Self {
         let mut rng = Rng(seed);
         let mut columns = columns(&mut rng);
         if edges {
@@ -114,7 +119,7 @@ impl Case {
                 columns.push((format!("e{i}"), edge_column(&mut rng, rows)));
             }
         }
-        let query = any_query(&mut rng, &columns, leaf);
+        let query = any_query(&mut rng, &columns, leaf, measures);
         let columns = columns.into_iter().map(|(name, column)| {
             let valid = nulls.then(|| validity(&mut rng, column.len())).flatten();
             (name, column, valid)
@@ -131,6 +136,15 @@ impl Case {
     /// misses its dimension in none, all or some of the rows, and has nulls as any column.
     /// The query is `nulls`'s, over the fact table's columns and every dimension's.
     pub fn star(seed: u64) -> Self {
+        Self::star_with(seed, false)
+    }
+
+    /// As `star`, with about one aggregate in three over an expression.
+    pub fn star_measures(seed: u64) -> Self {
+        Self::star_with(seed, true)
+    }
+
+    fn star_with(seed: u64, measures: bool) -> Self {
         let mut rng = Rng(seed);
         let mut fact = columns(&mut rng);
         let rows = fact[0].1.len();
@@ -190,7 +204,7 @@ impl Case {
             fact.push((foreign_key.clone(), foreign));
             dimensions.push((name, table, foreign_key));
         }
-        let query = any_query(&mut rng, &named, arithmetic);
+        let query = any_query(&mut rng, &named, arithmetic, measures);
         let fact = fact.into_iter().map(|(name, column)| {
             let valid = validity(&mut rng, column.len());
             (name, column, valid)
@@ -237,7 +251,7 @@ impl Case {
         // Sometimes one column is both filtered and summed.
         let summed = usize::from(!is_summable(&columns[0].1) || rng.below(4) > 0);
         let mut query =
-            Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone()));
+            Query::new().filter(filter).aggregate(Aggregate::Sum(columns[summed].0.clone().into()));
         let keys = keys(&mut rng, rows);
         let repeats_one = keys.len() > 1 && rng.below(8) == 0;
         for (i, key) in keys.into_iter().enumerate() {
@@ -371,7 +385,7 @@ pub fn levels(seed: u64, break_one: bool) -> Levels {
     let mut named = fact.clone();
     named.extend(dimension(&values).into_iter().map(|(c, column, _)| (format!("d0.{c}"), column)));
     let levels: Vec<String> = names.iter().map(|c| format!("d0.{c}")).collect();
-    let mut query = any_query(&mut rng, &named, arithmetic);
+    let mut query = any_query(&mut rng, &named, arithmetic, false);
     let level = rng.below(n);
     match rng.below(3) {
         0 => query.group_by = levels[..=level].to_vec(),
@@ -445,8 +459,9 @@ pub fn coarser(seed: u64, table: &Asterism, query: &Query) -> Query {
     Query { group_by: keys, ..query.clone() }
 }
 
-/// Any filter of up to three levels or none, up to three keys and one to five aggregates.
-fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf) -> Query {
+/// Any filter of up to three levels or none, up to three keys and one to five aggregates,
+/// with `measures` about one in three over an expression.
+fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf, measures: bool) -> Query {
     let mut query = Query::new();
     if rng.below(8) > 0 {
         let depth = rng.below(4);
@@ -458,9 +473,16 @@ fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf) -> Query {
     }
     let numeric: Vec<_> = columns.iter().filter(|(_, c)| !matches!(c, Column::Dict(_))).collect();
     for _ in 0..1 + rng.below(5) {
+        if measures && rng.below(3) == 0 {
+            let measure = measure(rng, &numeric);
+            // Sometimes again with other literals: code for one shape, states for both.
+            let again = (rng.below(4) == 0).then(|| other_literals(&measure, &numeric));
+            query.aggregates.extend([measure].into_iter().chain(again));
+            continue;
+        }
         let (name, column) = *rng.pick(&numeric);
         let aggregate = if rng.below(4) == 0 && is_summable(column) {
-            Aggregate::Avg(name.clone())
+            Aggregate::Avg(name.clone().into())
         } else {
             count_sum_min_or_max(rng, name, column)
         };
@@ -469,12 +491,89 @@ fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf) -> Query {
     query
 }
 
+/// An aggregate of an expression of one or two levels. A sum or an average only if its
+/// values stay within `MAX_SUMMABLE` steps of 2^-10, so that summed in any order the total
+/// is exact; else a minimum or maximum, which takes any value, NaN and infinities too.
+fn measure(rng: &mut Rng, numeric: &[&(String, Column)]) -> Aggregate {
+    let depth = 1 + rng.below(2);
+    let expr = expr(rng, numeric, depth);
+    let summable = bound(&expr, numeric).is_some_and(|(steps, _)| steps <= MAX_SUMMABLE.into());
+    match rng.below(4) {
+        0 if summable => Aggregate::Sum(expr),
+        1 if summable => Aggregate::Avg(expr),
+        0 | 2 => Aggregate::Min(expr),
+        _ => Aggregate::Max(expr),
+    }
+}
+
+/// The same aggregate with each literal changed by one, or a minimum if the change would
+/// make a sum or an average inexact.
+fn other_literals(aggregate: &Aggregate, numeric: &[&(String, Column)]) -> Aggregate {
+    fn changed(expr: &Expr) -> Expr {
+        match expr {
+            Expr::Literal(Literal::I64(v)) => Expr::Literal(Literal::I64(v ^ 1)),
+            Expr::Literal(Literal::F64(v)) => Expr::Literal(Literal::F64(v + 1.0)),
+            Expr::Arith(op, a, b) => Expr::arith(*op, changed(a), changed(b)),
+            _ => expr.clone(),
+        }
+    }
+    let summable = |e: &Expr| bound(e, numeric).is_some_and(|(n, _)| n <= MAX_SUMMABLE.into());
+    match aggregate {
+        Aggregate::Sum(e) if summable(&changed(e)) => Aggregate::Sum(changed(e)),
+        Aggregate::Avg(e) if summable(&changed(e)) => Aggregate::Avg(changed(e)),
+        Aggregate::Max(e) => Aggregate::Max(changed(e)),
+        Aggregate::Sum(e) | Aggregate::Avg(e) | Aggregate::Min(e) => Aggregate::Min(changed(e)),
+        Aggregate::Count => Aggregate::Count,
+    }
+}
+
+/// The largest magnitude an expression can take over the stored values, as a number of
+/// steps of 2^-scale with `scale` 0 or 10, from each column's largest magnitude: not by
+/// `bind`'s corners, and over every row stored, nulls' too, whatever the join. `None`
+/// with a division, a float that is not a whole number of steps of 2^-10, or a finer step.
+fn bound(expr: &Expr, numeric: &[&(String, Column)]) -> Option<(i128, u32)> {
+    fn float(values: impl Iterator<Item = f64>) -> Option<(i128, u32)> {
+        let mut largest = 0;
+        for v in values {
+            let steps = v * 1024.0;
+            if !steps.is_finite() || steps.fract() != 0.0 || steps.abs() > 2f64.powi(100) {
+                return None;
+            }
+            largest = largest.max((steps as i128).abs());
+        }
+        Some((largest, 10))
+    }
+    Some(match expr {
+        Expr::Column(name) => match &numeric.iter().find(|(n, _)| n == name)?.1 {
+            Column::I64(v) => (v.iter().map(|x| i128::from(*x).abs()).max().unwrap_or(0), 0),
+            Column::F64(v) => float(v.iter().copied())?,
+            Column::Dict(_) => unreachable!("only numeric columns are passed"),
+        },
+        Expr::Literal(Literal::I64(v)) => (i128::from(*v).abs(), 0),
+        Expr::Literal(Literal::F64(v)) => float([*v].into_iter())?,
+        Expr::Literal(Literal::Str(_)) => unreachable!("arithmetic takes numbers"),
+        Expr::Arith(op, a, b) => {
+            let ((a, sa), (b, sb)) = (bound(a, numeric)?, bound(b, numeric)?);
+            match op {
+                ArithOp::Add | ArithOp::Sub => {
+                    let scale = sa.max(sb);
+                    let a = a.checked_mul(1 << (scale - sa))?;
+                    let b = b.checked_mul(1 << (scale - sb))?;
+                    (a.checked_add(b)?, scale)
+                }
+                ArithOp::Mul if sa + sb <= 10 => (a.checked_mul(b)?, sa + sb),
+                ArithOp::Mul | ArithOp::Div => return None,
+            }
+        }
+    })
+}
+
 fn count_sum_min_or_max(rng: &mut Rng, name: &str, column: &Column) -> Aggregate {
     match rng.below(4) {
         0 => Aggregate::Count,
-        1 if is_summable(column) => Aggregate::Sum(name.to_owned()),
-        2 => Aggregate::Min(name.to_owned()),
-        _ => Aggregate::Max(name.to_owned()),
+        1 if is_summable(column) => Aggregate::Sum(name.into()),
+        2 => Aggregate::Min(name.into()),
+        _ => Aggregate::Max(name.into()),
     }
 }
 
@@ -697,10 +796,10 @@ fn query(rng: &mut Rng, columns: &[(String, Column)]) -> Query {
     for _ in 0..1 + rng.below(4) {
         query = query.aggregate(match rng.below(5) {
             0 => Aggregate::Count,
-            1 => Aggregate::Sum(rng.pick(&summable).0.clone()),
-            2 => Aggregate::Avg(rng.pick(&summable).0.clone()),
-            3 => Aggregate::Min(rng.pick(&numeric).0.clone()),
-            _ => Aggregate::Max(rng.pick(&numeric).0.clone()),
+            1 => Aggregate::Sum(rng.pick(&summable).0.clone().into()),
+            2 => Aggregate::Avg(rng.pick(&summable).0.clone().into()),
+            3 => Aggregate::Min(rng.pick(&numeric).0.clone().into()),
+            _ => Aggregate::Max(rng.pick(&numeric).0.clone().into()),
         });
     }
     query

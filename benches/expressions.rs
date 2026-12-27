@@ -147,6 +147,6 @@ fn generate(float: bool, nodes: usize, rows: usize, state: &mut u64) -> (Asteris
     );
     let query = Query::new()
         .filter(Pred::compare(chain, CmpOp::Gt, Expr::Literal(literal)))
-        .aggregate(Aggregate::Sum(names[0].to_owned()));
+        .aggregate(Aggregate::Sum(names[0].into()));
     (table, query)
 }

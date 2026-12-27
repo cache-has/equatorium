@@ -92,6 +92,18 @@ impl Expr {
     }
 }
 
+impl From<&str> for Expr {
+    fn from(column: &str) -> Self {
+        Expr::column(column)
+    }
+}
+
+impl From<String> for Expr {
+    fn from(column: String) -> Self {
+        Expr::Column(column)
+    }
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -148,11 +160,29 @@ impl Pred {
     }
 }
 
+/// A measure: an aggregate of a value computed per row, such as `sum(price * units)`.
+/// A column name converts into an [`Expr`], so `Aggregate::Sum("units".into())` sums a
+/// column.
+///
+/// ```
+/// use equatorium::{Aggregate, ArithOp, Asterism, Backend, Column, Expr, Query, Reference, Table, Value, bind};
+///
+/// let sales = Asterism::from(Table::new(vec![
+///     ("price", Column::I64(vec![3, 5])),
+///     ("units", Column::I64(vec![10, 2])),
+/// ])?);
+/// let revenue = Expr::arith(ArithOp::Mul, Expr::column("price"), Expr::column("units"));
+/// let plan = bind(&sales, &Query::new().aggregate(Aggregate::Sum(revenue)))?;
+/// let result = Reference.execute(&sales, &plan)?;
+/// assert_eq!(result.columns, ["sum(price * units)"]);
+/// assert_eq!(result.rows(), vec![vec![Value::I64(40)]]);
+/// # Ok::<(), equatorium::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum Aggregate {
     Count,
-    Sum(String),
-    Min(String),
-    Max(String),
-    Avg(String),
+    Sum(Expr),
+    Min(Expr),
+    Max(Expr),
+    Avg(Expr),
 }

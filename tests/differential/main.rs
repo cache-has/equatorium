@@ -67,6 +67,18 @@ fn vectorised_agrees_with_reference_on_expressions() {
 }
 
 #[test]
+fn reference_agrees_with_itself_on_measures() {
+    assert_agrees(&Reference, Case::measures, SEEDS);
+    assert_agrees(&Reference, Case::star_measures, SEEDS);
+}
+
+#[test]
+fn vectorised_agrees_with_reference_on_measures() {
+    assert_agrees(&Vectorised, Case::measures, SEEDS);
+    assert_agrees(&Vectorised, Case::star_measures, SEEDS);
+}
+
+#[test]
 fn vectorised_agrees_with_reference_on_stars() {
     assert_agrees(&Vectorised, Case::star, SEEDS);
 }
@@ -448,7 +460,7 @@ fn generated_filtered_sums_cover_the_edges() {
             ("a power of two", rows > 30 && rows.is_power_of_two()),
             ("one below a power of two", rows > 30 && (rows + 1).is_power_of_two()),
             ("one above a power of two", rows > 30 && (rows - 1).is_power_of_two()),
-            ("one column for both", plan.aggs == [BoundAgg::Sum(col, NumType::I64)]),
+            ("one column for both", plan.aggs == [BoundAgg::Sum(BoundExpr::ColumnI64(col))]),
         ];
         seen.extend(edges.iter().filter(|(_, hit)| *hit).map(|(name, _)| name.to_string()));
     }
@@ -462,7 +474,7 @@ fn generated_grouped_sums_cover_the_edges() {
     for seed in SEEDS {
         let Case { table, query } = Case::grouped_sum(seed);
         let plan = bind(&table, &query).unwrap();
-        let (Some(BoundPred::CmpI64 { .. }), [key], [BoundAgg::Sum(_, NumType::I64)]) =
+        let (Some(BoundPred::CmpI64 { .. }), [key], [BoundAgg::Sum(BoundExpr::ColumnI64(_))]) =
             (&plan.filter, &plan.keys[..], &plan.aggs[..])
         else {
             panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
@@ -504,8 +516,11 @@ fn generated_sums_by_integer_cover_the_edges() {
     for seed in SEEDS {
         let Case { table, query } = Case::sum_by_integer(seed);
         let plan = bind(&table, &query).unwrap();
-        let (Some(BoundPred::CmpI64 { col, op, value }), [key], [BoundAgg::Sum(_, NumType::I64)]) =
-            (&plan.filter, &plan.keys[..], &plan.aggs[..])
+        let (
+            Some(BoundPred::CmpI64 { col, op, value }),
+            [key],
+            [BoundAgg::Sum(BoundExpr::ColumnI64(_))],
+        ) = (&plan.filter, &plan.keys[..], &plan.aggs[..])
         else {
             panic!("seed {seed}: not a filtered sum with one key: {plan:?}")
         };
@@ -752,8 +767,8 @@ fn generated_aggregates_cover_the_edges() {
             keys if keys.iter().all(is_string) && possible <= 4096.0 => "array",
             _ => "hash table",
         };
-        let column = |agg: &BoundAgg| match *agg {
-            BoundAgg::Sum(col, _) | BoundAgg::Min(col, _) | BoundAgg::Max(col, _) => Some(col),
+        let column = |agg: &BoundAgg| match agg {
+            BoundAgg::Sum(e) | BoundAgg::Min(e) | BoundAgg::Max(e) => e.column(),
             _ => None,
         };
         let columns: Vec<usize> = plan.aggs.iter().filter_map(column).collect();
@@ -825,10 +840,14 @@ fn generated_filters_cover_the_edges() {
         }
         for agg in &plan.aggs {
             match agg {
-                BoundAgg::Avg(_, ty) => seen.insert(format!("average of {ty:?}")),
-                BoundAgg::Sum(_, NumType::F64) => seen.insert("sum of F64".to_owned()),
-                BoundAgg::Min(_, NumType::F64) => seen.insert("minimum of F64".to_owned()),
-                BoundAgg::Max(_, NumType::F64) => seen.insert("maximum of F64".to_owned()),
+                BoundAgg::Avg(e) => seen.insert(format!("average of {:?}", e.ty())),
+                BoundAgg::Sum(e) if e.ty() == NumType::F64 => seen.insert("sum of F64".to_owned()),
+                BoundAgg::Min(e) if e.ty() == NumType::F64 => {
+                    seen.insert("minimum of F64".to_owned())
+                }
+                BoundAgg::Max(e) if e.ty() == NumType::F64 => {
+                    seen.insert("maximum of F64".to_owned())
+                }
                 _ => false,
             };
         }
@@ -909,6 +928,97 @@ fn generated_expressions_cover_the_edges() {
     assert_eq!(seen.len(), 28, "only generated: {seen:#?}");
 }
 
+/// What the backends are checked on where an aggregate is of an expression.
+#[test]
+fn generated_measures_cover_the_edges() {
+    fn shape(node: &BoundExpr) -> String {
+        match node {
+            BoundExpr::LiteralI64(_) | BoundExpr::LiteralF64(_) => format!("{:?}", node.ty()),
+            BoundExpr::Arith { op, ty, left, right } => {
+                format!("({} {op:?} {ty:?} {})", shape(left), shape(right))
+            }
+            BoundExpr::ToF64(inner) => format!("f({})", shape(inner)),
+            _ => format!("{node:?}"),
+        }
+    }
+    fn converts(node: &BoundExpr) -> bool {
+        match node {
+            BoundExpr::ToF64(_) => true,
+            BoundExpr::Arith { left, right, .. } => converts(left) || converts(right),
+            _ => false,
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut bound = 0;
+    for seed in SEEDS {
+        let Case { table, query } = Case::measures(seed);
+        let measured: Vec<String> = (query.aggregates.iter())
+            .filter_map(|agg| match agg {
+                Aggregate::Sum(e) | Aggregate::Min(e) | Aggregate::Max(e) | Aggregate::Avg(e) => {
+                    matches!(e, Expr::Arith(..)).then(|| e.to_string())
+                }
+                Aggregate::Count => None,
+            })
+            .collect();
+        let plan = match bind(&table, &query) {
+            Ok(plan) => plan,
+            Err(Error::Overflow(what)) => {
+                if measured.iter().any(|e| what.contains(e.as_str())) {
+                    seen.insert("a measure rejected by its interval".to_owned());
+                }
+                continue;
+            }
+            Err(e) => panic!("seed {seed}: {e}"),
+        };
+        bound += 1;
+        let mut shapes = BTreeMap::new();
+        for agg in &plan.aggs {
+            let Some(measure) = agg.measure().filter(|m| m.column().is_none()) else { continue };
+            let kind = format!("{agg:?}");
+            seen.insert(format!("{} of an expression", &kind[..3]));
+            seen.insert(format!("a measure of {:?}", measure.ty()));
+            if converts(measure) {
+                seen.insert("a conversion in a measure".to_owned());
+            }
+            let mut columns = vec![];
+            measure.columns(&mut columns);
+            columns.sort_unstable();
+            columns.dedup();
+            match columns.iter().filter(|&&col| table.fact().has_nulls(col)).count() {
+                0 => {}
+                1 => _ = seen.insert("a measure over a nullable column".to_owned()),
+                _ => _ = seen.insert("a measure over two nullable columns".to_owned()),
+            }
+            if shapes.insert(shape(measure), measure).is_some_and(|other| other != measure) {
+                seen.insert("two measures of one shape".to_owned());
+            }
+        }
+        let result = Reference
+            .execute(&table, &plan)
+            .unwrap_or_else(|e| panic!("seed {seed}: reference failed: {e}"));
+        for row in result.rows() {
+            if row.iter().any(|v| matches!(v, Value::F64(x) if !x.is_finite())) {
+                seen.insert("an infinite or NaN result".to_owned());
+            }
+        }
+    }
+    for seed in SEEDS {
+        let Case { table, query } = Case::star_measures(seed);
+        let Ok(plan) = bind(&table, &query) else { continue };
+        for measure in plan.aggs.iter().filter_map(BoundAgg::measure) {
+            let mut columns = vec![];
+            measure.columns(&mut columns);
+            if measure.column().is_none() && columns.iter().any(|&c| table.name(c).contains('.')) {
+                seen.insert("a measure over a dimension's column".to_owned());
+            }
+        }
+    }
+    assert!(bound * 2 >= SEEDS.end as usize, "only {bound} of {} bind", SEEDS.end);
+    // Four aggregates, two types, a conversion, a rejection, one and two nullable
+    // columns, two shapes alike, a result not finite, a dimension's column.
+    assert_eq!(seen.len(), 13, "only generated: {seen:#?}");
+}
+
 /// What the backends are checked on where there are nulls.
 #[test]
 fn generated_nulls_cover_the_edges() {
@@ -975,13 +1085,10 @@ fn generated_nulls_cover_the_edges() {
                 seen.insert(format!("null {kind} in a result"));
             }
         }
-        for &col in plan.keys.iter().chain(plan.aggs.iter().filter_map(|agg| match agg {
-            BoundAgg::Count => None,
-            BoundAgg::Sum(col, _)
-            | BoundAgg::Min(col, _)
-            | BoundAgg::Max(col, _)
-            | BoundAgg::Avg(col, _) => Some(col),
-        })) {
+        let measured = plan.aggs.iter().filter_map(BoundAgg::measure);
+        let mut read = plan.keys.clone();
+        measured.for_each(|measure| measure.columns(&mut read));
+        for col in read {
             if (0..table.fact().rows()).all(|row| !table.fact().is_valid(col, row))
                 && table.fact().rows() > 0
             {
@@ -1059,14 +1166,10 @@ fn generated_stars_cover_the_edges() {
             }
             read.extend(columns);
         }
-        let aggregated = plan.aggs.iter().filter_map(|agg| match *agg {
-            BoundAgg::Count => None,
-            BoundAgg::Sum(col, _)
-            | BoundAgg::Min(col, _)
-            | BoundAgg::Max(col, _)
-            | BoundAgg::Avg(col, _) => Some(col),
-        });
-        let aggregated: Vec<usize> = aggregated.collect();
+        let mut aggregated = vec![];
+        for measure in plan.aggs.iter().filter_map(BoundAgg::measure) {
+            measure.columns(&mut aggregated);
+        }
         if aggregated.iter().any(|&col| dimension(col).is_some()) {
             seen.insert("an attribute aggregated".to_owned());
         }

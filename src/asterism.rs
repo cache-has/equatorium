@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::hash::IntMap;
 use crate::result::Built;
-use crate::{Column, DataType, Error, Plan, Query, ResultSet, Table, Values};
+use crate::{BoundAgg, Column, DataType, Error, Plan, Query, ResultSet, Table, Values};
 
 /// The queryable model: a fact table, and for each foreign key of it a dimension table
 /// with one row per member. A query names a fact column by its name and a dimension's
@@ -540,7 +540,9 @@ impl Asterism {
     /// The dimensions' columns a plan reads, each once, in order.
     pub(crate) fn read_through_keys(&self, plan: &Plan) -> Vec<usize> {
         let mut columns = plan.keys.clone();
-        columns.extend(plan.aggs.iter().filter_map(|agg| agg.column()));
+        for measure in plan.aggs.iter().filter_map(BoundAgg::measure) {
+            measure.columns(&mut columns);
+        }
         if let Some(filter) = &plan.filter {
             filter.columns(&mut columns);
         }

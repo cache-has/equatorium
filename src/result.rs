@@ -233,12 +233,9 @@ impl ResultSet {
                 }
             })
             .collect();
-        values.extend(plan.aggs.iter().map(|agg| match agg {
-            BoundAgg::Count
-            | BoundAgg::Sum(_, NumType::I64)
-            | BoundAgg::Min(_, NumType::I64)
-            | BoundAgg::Max(_, NumType::I64) => Values::I64(Vec::with_capacity(groups)),
-            _ => Values::F64(Vec::with_capacity(groups)),
+        values.extend(plan.aggs.iter().map(|agg| match (agg, agg.ty()) {
+            (BoundAgg::Avg(_), _) | (_, NumType::F64) => Values::F64(Vec::with_capacity(groups)),
+            (_, NumType::I64) => Values::I64(Vec::with_capacity(groups)),
         }));
         let mut averages: Vec<Option<Average>> = plan
             .aggs

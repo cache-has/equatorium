@@ -390,14 +390,19 @@ fn fingerprint(plan: &Plan) -> u64 {
         filter(&mut hash, pred);
     }
     for agg in &plan.aggs {
-        let (kind, col, ty) = match *agg {
-            BoundAgg::Count => (7, 0, 0),
-            BoundAgg::Sum(col, ty) => (8, col, ty as u64),
-            BoundAgg::Min(col, ty) => (9, col, ty as u64),
-            BoundAgg::Max(col, ty) => (10, col, ty as u64),
-            BoundAgg::Avg(col, ty) => (11, col, ty as u64),
-        };
-        add(&mut hash, &[kind, col as u64, ty]);
+        add(
+            &mut hash,
+            &[match agg {
+                BoundAgg::Count => 7,
+                BoundAgg::Sum(_) => 8,
+                BoundAgg::Min(_) => 9,
+                BoundAgg::Max(_) => 10,
+                BoundAgg::Avg(_) => 11,
+            }],
+        );
+        if let Some(measure) = agg.measure() {
+            expr(&mut hash, measure);
+        }
     }
     add(&mut hash, &[12]);
     for &key in &plan.keys {

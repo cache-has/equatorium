@@ -25,7 +25,7 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 use std::time::{Duration, Instant};
 
-use crate::{Asterism, Backend, Error, Plan, ResultSet};
+use crate::{Asterism, Backend, BoundAgg, Error, Plan, ResultSet};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -316,6 +316,9 @@ fn get_or_compile<'a, K: Eq + Hash, V>(
 /// This backend covers every plan whose aggregates need at most 64 states: one for each
 /// different aggregate, counts aside, and one counting the values of each column with nulls.
 pub fn supported(plan: &Plan, asterism: &Asterism) -> Result<Row, Error> {
+    if plan.aggs.iter().filter_map(BoundAgg::measure).any(|m| m.column().is_none()) {
+        return Err(unsupported("a measure over an expression"));
+    }
     Row::of(plan, asterism).ok_or_else(|| unsupported("the aggregates need over 64 states"))
 }
 
@@ -667,10 +670,10 @@ mod tests {
                 )))),
             ];
             let (sum, min, max, avg) = (
-                |c: &str| Aggregate::Sum(name(c)),
-                |c: &str| Aggregate::Min(name(c)),
-                |c: &str| Aggregate::Max(name(c)),
-                |c: &str| Aggregate::Avg(name(c)),
+                |c: &str| Aggregate::Sum(name(c).into()),
+                |c: &str| Aggregate::Min(name(c).into()),
+                |c: &str| Aggregate::Max(name(c).into()),
+                |c: &str| Aggregate::Avg(name(c).into()),
             );
             let aggregates: [Vec<Aggregate>; 5] = [
                 vec![],
