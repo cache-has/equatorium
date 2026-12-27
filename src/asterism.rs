@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Column, DataType, Error, Plan, Query, Table};
 
@@ -39,7 +40,7 @@ use crate::{Column, DataType, Error, Plan, Query, Table};
 /// ]);
 /// # Ok::<(), equatorium::Error>(())
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Asterism {
     fact: Table,
     dimensions: Vec<Dimension>,
@@ -50,6 +51,19 @@ pub struct Asterism {
     sources: Vec<(Option<usize>, usize)>,
     /// By name (`dimension.hierarchy`), its levels' names, coarsest first.
     hierarchies: Vec<(String, Vec<String>)>,
+    /// Unique to this asterism and its clones, which hold the same rows, as tables never
+    /// change: what a result names to say where it came from. An address would not do, as
+    /// a result outlives its asterism and a new one may take the address.
+    id: u64,
+}
+
+/// Two asterisms of the same tables and hierarchies are equal, whatever their ids.
+impl PartialEq for Asterism {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { fact, dimensions, names, sources, hierarchies, id: _ } = self;
+        (fact, dimensions, names, sources, hierarchies)
+            == (&other.fact, &other.dimensions, &other.names, &other.sources, &other.hierarchies)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,7 +180,9 @@ impl Asterism {
                 return Err(Error::DuplicateColumn(name.clone()));
             }
         }
-        Ok(Self { fact, dimensions: built, names, sources, hierarchies: vec![] })
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { fact, dimensions: built, names, sources, hierarchies: vec![], id })
     }
 
     /// Declares a hierarchy of one dimension: its levels by name, coarsest first, as Gray
@@ -349,6 +365,10 @@ impl Asterism {
     }
 
     /// The fact table's rows: those a query runs over.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn rows(&self) -> usize {
         self.fact.rows()
     }

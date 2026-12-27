@@ -32,6 +32,8 @@ pub struct Execution {
     pub result: ResultSet,
     /// The name of the backend that ran.
     pub backend: &'static str,
+    /// `Asterism::id` of the asterism it ran on, which a fold checks.
+    asterism: u64,
 }
 
 /// Runs queries, from one thread. Code generated for one query serves every later one
@@ -132,7 +134,7 @@ impl Engine {
 
     fn compile(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
         let (result, _) = self.codes.borrow_mut().execute(asterism, plan, None)?;
-        Ok(Execution { result, backend: Compiled.name() })
+        Ok(Execution { result, backend: Compiled.name(), asterism: asterism.id() })
     }
 
     fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
@@ -183,7 +185,77 @@ impl Engine {
         };
         history.groups = Some(result.len());
         history.passing = Some(passed as f64 / asterism.rows() as f64);
-        Ok(Execution { result, backend })
+        Ok(Execution { result, backend, asterism: asterism.id() })
+    }
+
+    /// The result of `plan` computed from `finer`, the result of `finer_plan`, without
+    /// reading the fact rows, as Gray et al. (1997, section 5) compute a super-aggregate
+    /// from the core group-by. `plan`'s keys must be some of `finer_plan`'s, and both must
+    /// have the same filter, literals included, and the same aggregates, none an average.
+    /// [`Error::Unsupported`] says what does not hold; [`Engine::execute`] can then run
+    /// `plan`. `finer_plan` must be the plan `finer` ran: its filter is not in the result to
+    /// check.
+    ///
+    /// ```
+    /// use equatorium::{Aggregate, Asterism, Column, DictColumn, Engine, Mode, Query, Table, bind};
+    ///
+    /// let strings = |s: &[&str]| Column::Dict(DictColumn::from_strs(s).unwrap());
+    /// let sales = Asterism::from(Table::new(vec![
+    ///     ("region", strings(&["north", "north", "south"])),
+    ///     ("city", strings(&["york", "leeds", "bath"])),
+    ///     ("units", Column::I64(vec![3, 4, 5])),
+    /// ])?);
+    /// let by_city = Query::new()
+    ///     .group_by("region")
+    ///     .group_by("city")
+    ///     .aggregate(Aggregate::Sum("units".into()));
+    /// let by_region = Query { group_by: vec!["region".into()], ..by_city.clone() };
+    /// let (finer_plan, plan) = (bind(&sales, &by_city)?, bind(&sales, &by_region)?);
+    /// let engine = Engine::new()?;
+    /// let finer = engine.execute(&sales, &finer_plan, Mode::Auto)?;
+    /// let folded = engine.fold(&sales, &plan, &finer_plan, &finer)?;
+    /// assert_eq!(folded.backend, "fold");
+    /// assert_eq!(folded.result, engine.execute(&sales, &plan, Mode::Auto)?.result);
+    /// # Ok::<(), equatorium::Error>(())
+    /// ```
+    pub fn fold(
+        &self,
+        asterism: &Asterism,
+        plan: &Plan,
+        finer_plan: &Plan,
+        finer: &Execution,
+    ) -> Result<Execution, Error> {
+        let refuse = |why: &str| Err(Error::Unsupported(format!("no fold: {why}")));
+        if finer.asterism != asterism.id() {
+            return refuse("the finer result is of another asterism");
+        }
+        let result = &finer.result;
+        if (&finer_plan.output, finer_plan.keys.len()) != (&result.columns, result.n_keys) {
+            return refuse("the finer plan is not the one the finer result ran");
+        }
+        if plan.filter != finer_plan.filter {
+            return refuse("the filters differ");
+        }
+        if plan.aggs != finer_plan.aggs {
+            return refuse("the aggregates differ");
+        }
+        if plan.aggs.iter().any(|agg| matches!(agg, BoundAgg::Avg(..))) {
+            return refuse("an average needs its sum and count, which a result does not keep");
+        }
+        let mut keys = Vec::with_capacity(plan.keys.len());
+        for &key in &plan.keys {
+            match finer_plan.keys.iter().position(|&k| k == key) {
+                Some(at) => keys.push(at),
+                None => {
+                    return refuse(&format!(
+                        "`{}` is not a key of the finer result",
+                        asterism.name(key)
+                    ));
+                }
+            }
+        }
+        let result = result.fold(plan.output.clone(), &keys, &plan.aggs)?;
+        Ok(Execution { result, backend: "fold", asterism: asterism.id() })
     }
 }
 
@@ -258,7 +330,8 @@ fn fingerprint(plan: &Plan) -> u64 {
 }
 
 fn interpret(asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
-    Ok(Execution { result: Vectorised.run(asterism, plan)?.0, backend: Vectorised.name() })
+    let result = Vectorised.run(asterism, plan)?.0;
+    Ok(Execution { result, backend: Vectorised.name(), asterism: asterism.id() })
 }
 
 #[cfg(test)]

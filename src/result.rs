@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::{BoundAgg, Column, DictColumn, NumType, Plan};
+use crate::{BoundAgg, Column, DictColumn, Error, NumType, Plan};
 
 /// One cell of a result, built on demand by [`ResultSet::row`].
 #[derive(Debug, Clone, PartialEq)]
@@ -157,13 +157,8 @@ impl ResultSet {
         keys: &[i64],
         aggregates: impl Fn(usize) -> I,
     ) -> Self {
-        // A global aggregate over no rows is one row, as in SQL: a count of 0, the rest null.
         if plan.keys.is_empty() && groups == 0 {
-            let none = |agg: &BoundAgg| match agg {
-                BoundAgg::Count => Value::I64(0),
-                _ => Value::Null,
-            };
-            return Self::new(plan.output.clone(), 0, vec![plan.aggs.iter().map(none).collect()]);
+            return Self::of_no_rows(plan.output.clone(), &plan.aggs);
         }
         let n_keys = plan.keys.len();
         let key = |group: usize| &keys[group * n_keys..][..n_keys];
@@ -240,6 +235,105 @@ impl ResultSet {
         Self { columns: plan.output.clone(), n_keys, values, valid, len: groups }
     }
 
+    /// A global aggregate over no rows is one row, as in SQL: a count of 0, the rest null.
+    fn of_no_rows(columns: Vec<String>, aggs: &[BoundAgg]) -> Self {
+        let none = |agg: &BoundAgg| match agg {
+            BoundAgg::Count => Value::I64(0),
+            _ => Value::Null,
+        };
+        Self::new(columns, 0, vec![aggs.iter().map(none).collect()])
+    }
+
+    /// The result grouped by `keys`, some of this one's key columns, computed from its
+    /// groups: each aggregate of a run of groups that share those keys is folded as Gray et
+    /// al. (1997, section 5) fold a sub-aggregate into its super-aggregate (`Iter_super`).
+    /// `aggs` are this result's, none an average, whose sum and count a result does not
+    /// keep. A null cell, a group with no values, folds as nothing.
+    pub(crate) fn fold(
+        &self,
+        columns: Vec<String>,
+        keys: &[usize],
+        aggs: &[BoundAgg],
+    ) -> Result<Self, Error> {
+        if keys.is_empty() && self.len == 0 {
+            return Ok(Self::of_no_rows(columns, aggs));
+        }
+        let in_order = |a: usize, b: usize| {
+            let mut order = keys.iter().map(|&k| self.cmp_cells(k, a, b));
+            order.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+        };
+        let mut order: Vec<usize> = (0..self.len).collect();
+        order.sort_by(|&a, &b| in_order(a, b));
+        let mut runs: Vec<&[usize]> = vec![];
+        let mut start = 0;
+        for end in 1..=order.len() {
+            if end == order.len() || in_order(order[end - 1], order[end]).is_ne() {
+                runs.push(&order[start..end]);
+                start = end;
+            }
+        }
+        let mut values = Vec::with_capacity(columns.len());
+        let mut valid = Vec::with_capacity(columns.len());
+        for &k in keys {
+            let firsts = runs.iter().map(|run| run[0]);
+            values.push(match &self.values[k] {
+                Values::I64(v) => Values::I64(firsts.map(|g| v[g]).collect()),
+                Values::Str(d) => Values::Str(d.sharing(firsts.map(|g| d.codes()[g]).collect())),
+                Values::F64(_) => unreachable!("bind refuses a float key"),
+            });
+            let validity = self.valid[k].as_ref().map(|v| runs.iter().map(|run| v[run[0]]));
+            valid.push(validity.map(Iterator::collect).filter(|v: &Vec<bool>| v.contains(&false)));
+        }
+        for (j, agg) in aggs.iter().enumerate() {
+            let column = self.n_keys + j;
+            let cell_valid = |g: usize| !self.is_null(column, g);
+            let (folded, validity) = match (&self.values[column], agg) {
+                (_, BoundAgg::Avg(..)) => unreachable!("`Engine::fold` refuses an average"),
+                (Values::I64(v), _) => {
+                    let combine: fn(i64, i64) -> Option<i64> = match agg {
+                        BoundAgg::Min(..) => |a, b| Some(a.min(b)),
+                        BoundAgg::Max(..) => |a, b| Some(a.max(b)),
+                        _ => i64::checked_add,
+                    };
+                    let (folded, validity) =
+                        fold_runs(v, &runs, cell_valid, combine).ok_or_else(|| {
+                            Error::Overflow(format!("the fold of `{}`", self.columns[column]))
+                        })?;
+                    (Values::I64(folded), validity)
+                }
+                (Values::F64(v), BoundAgg::Sum(..) | BoundAgg::Min(..) | BoundAgg::Max(..)) => {
+                    let combine: fn(f64, f64) -> f64 = match agg {
+                        BoundAgg::Sum(..) => |a, b| a + b,
+                        BoundAgg::Min(..) => f64::min,
+                        _ => f64::max,
+                    };
+                    let folded = fold_runs(v, &runs, cell_valid, |a, b| Some(combine(a, b)));
+                    let (folded, validity) = folded.expect("floats do not overflow");
+                    (Values::F64(folded), validity)
+                }
+                _ => unreachable!("a count is an integer, and bind gives an aggregate a number"),
+            };
+            values.push(folded);
+            valid.push(validity);
+        }
+        Ok(Self { columns, n_keys: keys.len(), values, valid, len: runs.len() })
+    }
+
+    /// Of two groups, the order of their cells in key column `column`, a null last.
+    fn cmp_cells(&self, column: usize, a: usize, b: usize) -> Ordering {
+        match (self.is_null(column, a), self.is_null(column, b)) {
+            (false, false) => match &self.values[column] {
+                Values::I64(v) => v[a].cmp(&v[b]),
+                Values::Str(d) => {
+                    let string = |g: usize| &d.values()[d.codes()[g] as usize];
+                    string(a).cmp(string(b))
+                }
+                Values::F64(_) => unreachable!("bind refuses a float key"),
+            },
+            (a_null, b_null) => a_null.cmp(&b_null),
+        }
+    }
+
     /// The number of groups.
     pub fn len(&self) -> usize {
         self.len
@@ -314,4 +408,30 @@ fn cmp_keys(a: &[Value], b: &[Value]) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+type Folded<T> = (Vec<T>, Option<Vec<bool>>);
+
+/// For each run of groups, `combine` over the cells that have a value, and the validity:
+/// a run with no value holds 0 and is null. `None` if `combine` overflowed.
+fn fold_runs<T: Copy + Default>(
+    cells: &[T],
+    runs: &[&[usize]],
+    valid: impl Fn(usize) -> bool,
+    combine: impl Fn(T, T) -> Option<T>,
+) -> Option<Folded<T>> {
+    let mut folded = Vec::with_capacity(runs.len());
+    let mut validity = Vec::with_capacity(runs.len());
+    for run in runs {
+        let mut acc = None;
+        for &g in run.iter().filter(|&&g| valid(g)) {
+            acc = Some(match acc {
+                None => cells[g],
+                Some(a) => combine(a, cells[g])?,
+            });
+        }
+        folded.push(acc.unwrap_or_default());
+        validity.push(acc.is_some());
+    }
+    Some((folded, validity.contains(&false).then_some(validity)))
 }

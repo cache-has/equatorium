@@ -129,6 +129,14 @@ key already or there is none, so a roll-up of a drill-down is the query again. F
 and aggregates stay. The result is an ordinary group-by, which every backend runs as any
 other.
 
+`Engine::fold` computes a query from the result of a finer one in hand, without reading
+the fact rows: each aggregate of the groups that share the coarser keys is combined from
+theirs, a sum of sums, of counts, a minimum of minima, a maximum of maxima, a null cell
+adding nothing. It applies where the coarser query groups by some of the finer one's keys,
+in any order, has the same filter, literals included, and the same aggregates, none an
+average, and the finer result was computed on the same asterism or a clone of it. Else it
+is refused as unsupported, and `Engine::execute` can run the query.
+
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
 backend that ran. The engine keeps generated code, which depends on the shape of the

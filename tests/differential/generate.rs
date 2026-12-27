@@ -425,6 +425,18 @@ pub fn walk(seed: u64, table: &Asterism, query: Query) -> Vec<Query> {
     path
 }
 
+/// `query` grouped by some of its keys, each kept or not, in any order.
+pub fn coarser(seed: u64, query: &Query) -> Query {
+    // Not the stream that made the case.
+    let mut rng = Rng(seed.rotate_left(32));
+    let mut keys: Vec<String> =
+        query.group_by.iter().filter(|_| rng.below(2) == 0).cloned().collect();
+    for i in (1..keys.len()).rev() {
+        keys.swap(i, rng.below(i + 1));
+    }
+    Query { group_by: keys, ..query.clone() }
+}
+
 /// Any filter of up to three levels or none, up to three keys and one to five aggregates.
 fn any_query(rng: &mut Rng, columns: &[(String, Column)], leaf: Leaf) -> Query {
     let mut query = Query::new();

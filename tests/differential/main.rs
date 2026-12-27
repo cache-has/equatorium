@@ -1290,6 +1290,78 @@ fn a_finer_result_folds_into_the_coarser_one() {
     assert!(folded >= SEEDS.end as usize, "only {folded} pairs folded");
 }
 
+/// A query grouped by some of the keys of a case's query, its averages made sums, folded
+/// from the finer result an engine gives in any mode, against `Reference` over the facts.
+#[test]
+fn folding_agrees_with_reference() {
+    let engine = Engine::new().unwrap();
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        for generate in [Case::star as Generator, Case::hierarchy] {
+            let Case { table, mut query } = generate(seed);
+            for aggregate in &mut query.aggregates {
+                if let Aggregate::Avg(column) = aggregate {
+                    *aggregate = Aggregate::Sum(column.clone());
+                }
+            }
+            let coarse = generate::coarser(seed, &query);
+            let (finer_plan, plan) = match (bind(&table, &query), bind(&table, &coarse)) {
+                (Ok(finer_plan), Ok(plan)) => (finer_plan, plan),
+                (Err(Error::Overflow(_)), _) => continue,
+                (Err(e), _) | (_, Err(e)) => panic!("seed {seed}: {e}"),
+            };
+            let mode = [Mode::Interpret, Mode::Compile, Mode::Auto][seed as usize % 3];
+            let finer = engine.execute(&table, &finer_plan, mode).unwrap();
+            let folded = engine
+                .fold(&table, &plan, &finer_plan, &finer)
+                .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{coarse:#?}"));
+            let expected = Reference.execute(&table, &plan).unwrap();
+            assert_eq!(folded.result, expected, "seed {seed}: {mode:?}\n{coarse:#?}");
+
+            let (fine, coarse) = (&finer.result, &coarse.group_by);
+            let kept: Vec<&String> = query.group_by.iter().filter(|k| coarse.contains(k)).collect();
+            seen.insert(match coarse.len() {
+                0 if fine.n_keys > 0 => "no key kept",
+                0 => "no key in either",
+                n if n == fine.n_keys => "every key kept",
+                _ => "some keys kept",
+            });
+            if coarse.iter().zip(kept).any(|(a, b)| a != b) {
+                seen.insert("keys reordered");
+            }
+            if fine.is_empty() {
+                seen.insert("no finer groups");
+            }
+            if (0..fine.n_keys).any(|k| fine.validity(k).is_some()) {
+                seen.insert("a null finer key");
+            }
+            if (fine.n_keys..fine.columns.len()).any(|c| fine.validity(c).is_some()) {
+                seen.insert("a null aggregate");
+            }
+            if folded.result.len() < fine.len() {
+                seen.insert("groups merged");
+            }
+            seen.insert(finer.backend);
+        }
+    }
+    let edges = [
+        "no key kept",
+        "every key kept",
+        "no key in either",
+        "some keys kept",
+        "keys reordered",
+        "no finer groups",
+        "a null finer key",
+        "a null aggregate",
+        "groups merged",
+        "vectorised",
+        "compiled",
+    ];
+    for edge in edges {
+        assert!(seen.contains(edge), "no case with {edge}");
+    }
+}
+
 #[test]
 fn generated_hierarchies_cover_the_edges() {
     let mut seen = BTreeSet::new();
