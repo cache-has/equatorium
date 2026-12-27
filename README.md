@@ -97,9 +97,11 @@ else.
 `Table::from_csv` builds a table from delimited text, for mappings, imports and other
 supplements. The grammar is RFC 4180's with any separator in place of its comma (`|`,
 `\t`, `||`): a field in quotes may hold the separator and line endings, and `""` inside
-it is a quote. The first record names the columns; the caller's schema picks the ones to
-load and declares their types, so a code such as `007` stays a string. Other columns
-are skipped. An empty unquoted field is null and `""` is the empty string. The first
+it is a quote. The caller's schema picks the fields to load by position, names them and
+declares their types, so a code such as `007` stays a string; other fields are skipped.
+Whether the first record is a header is the caller's choice per file. `csv_header`
+reads a first record's names, from a header file or a data file, so a position can be
+found by name in a file with many fields. An empty unquoted field is null and `""` is the empty string. The first
 error stops the load and names its physical line and column.
 
 A column may have nulls: `Table::with_nulls` takes, beside each column, which rows have

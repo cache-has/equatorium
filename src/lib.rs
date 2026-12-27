@@ -22,6 +22,7 @@ mod vectorised;
 pub use asterism::Asterism;
 pub use column::{Column, DataType, DictColumn};
 pub use compiled::Compiled;
+pub use csv::csv_header;
 pub use engine::{Engine, Execution, Mode};
 pub use error::Error;
 pub use plan::{BoundAgg, BoundExpr, BoundPred, NumType, Plan, bind};

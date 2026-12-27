@@ -1,4 +1,4 @@
-use equatorium::{Column, DataType, Error, Table};
+use equatorium::{Column, DataType, Error, Table, csv_header};
 
 const SEPARATORS: [&str; 6] = [",", "|", "\t", ";", "||", "::"];
 
@@ -24,7 +24,8 @@ fn line_of(result: Result<Table, Error>) -> usize {
 #[test]
 fn quotes_hold_separators_quotes_and_line_endings() {
     let text = "a|b\n\"x|y\"|\"say \"\"hi\"\"\"\n\"two\r\nlines\"|plain\n";
-    let table = Table::from_csv(text, "|", &[("a", DataType::Str), ("b", DataType::Str)]).unwrap();
+    let schema = [(0, "a", DataType::Str), (1, "b", DataType::Str)];
+    let table = Table::from_csv(text, "|", true, &schema).unwrap();
     assert_eq!(strs(&table, 0), [Some("x|y"), Some("two\r\nlines")]);
     assert_eq!(strs(&table, 1), [Some("say \"hi\""), Some("plain")]);
 }
@@ -32,7 +33,8 @@ fn quotes_hold_separators_quotes_and_line_endings() {
 #[test]
 fn crlf_lf_a_byte_order_mark_and_no_final_line_ending() {
     let text = "\u{feff}id,n\r\n1,2\n3,4";
-    let table = Table::from_csv(text, ",", &[("id", DataType::I64), ("n", DataType::I64)]).unwrap();
+    let schema = [(0, "id", DataType::I64), (1, "n", DataType::I64)];
+    let table = Table::from_csv(text, ",", true, &schema).unwrap();
     assert_eq!(ints(&table, 0), [Some(1), Some(3)]);
     assert_eq!(ints(&table, 1), [Some(2), Some(4)]);
 }
@@ -40,57 +42,78 @@ fn crlf_lf_a_byte_order_mark_and_no_final_line_ending() {
 #[test]
 fn an_empty_field_is_null_and_quoted_empty_is_the_empty_string() {
     let text = "s,n\n,\n\"\",5\n";
-    let table = Table::from_csv(text, ",", &[("s", DataType::Str), ("n", DataType::I64)]).unwrap();
+    let schema = [(0, "s", DataType::Str), (1, "n", DataType::I64)];
+    let table = Table::from_csv(text, ",", true, &schema).unwrap();
     assert_eq!(strs(&table, 0), [None, Some("")]);
     assert_eq!(ints(&table, 1), [None, Some(5)]);
-    let quoted_number = Table::from_csv("n\n\"\"\n", ",", &[("n", DataType::I64)]);
+    let quoted_number = Table::from_csv("n\n\"\"\n", ",", true, &[(0, "n", DataType::I64)]);
     assert_eq!(line_of(quoted_number), 2);
 }
 
 #[test]
-fn the_schema_picks_and_orders_columns_and_numbers_are_trimmed() {
+fn the_schema_picks_orders_and_repeats_fields_and_numbers_are_trimmed() {
     let text = "a;b;c\n 1 ;x;\t2.5\n";
-    let schema = [("c", DataType::F64), ("a", DataType::I64)];
-    let table = Table::from_csv(text, ";", &schema).unwrap();
-    assert_eq!((table.width(), table.name(0), table.name(1)), (2, "c", "a"));
+    let schema = [(2, "c", DataType::F64), (0, "a", DataType::I64), (0, "a2", DataType::Str)];
+    let table = Table::from_csv(text, ";", true, &schema).unwrap();
+    assert_eq!((table.width(), table.name(0), table.name(1)), (3, "c", "a"));
     assert_eq!(table.column(0), &Column::F64(vec![2.5]));
     assert_eq!(ints(&table, 1), [Some(1)]);
+    assert_eq!(strs(&table, 2), [Some(" 1 ")]);
+}
+
+#[test]
+fn without_a_header_the_first_record_is_data() {
+    let text = "7|pear|3\n9|fig|\n";
+    let schema = [(2, "units", DataType::I64), (0, "sku", DataType::I64)];
+    let table = Table::from_csv(text, "|", false, &schema).unwrap();
+    assert_eq!(ints(&table, 0), [Some(3), None]);
+    assert_eq!(ints(&table, 1), [Some(7), Some(9)]);
+    let with = Table::from_csv(text, "|", true, &schema).unwrap();
+    assert_eq!(ints(&with, 1), [Some(9)]);
+    assert_eq!(Table::from_csv("", "|", false, &schema).unwrap().rows(), 0);
+}
+
+#[test]
+fn a_header_file_gives_the_names_by_position() {
+    let names = csv_header("\u{feff}id||\"a||b\"||\r\n1||2||3\n", "||").unwrap();
+    assert_eq!(names, ["id", "a||b", ""]);
+    assert_eq!(csv_header("", ",").unwrap_err().to_string(), "line 1: no header");
+    assert_eq!(csv_header("a\n", "").unwrap_err(), Error::InvalidSeparator(String::new()));
 }
 
 #[test]
 fn a_header_alone_is_an_empty_table() {
-    let table = Table::from_csv("a||b\n", "||", &[("b", DataType::F64)]).unwrap();
+    let table = Table::from_csv("a||b\n", "||", true, &[(1, "b", DataType::F64)]).unwrap();
     assert_eq!(table.rows(), 0);
 }
 
 #[test]
 fn errors_name_the_physical_line() {
-    let schema = [("a", DataType::Str), ("n", DataType::I64)];
+    let schema = [(0, "a", DataType::Str), (1, "n", DataType::I64)];
     // The bad number is on line 4: the quoted field before it spans lines 2 and 3.
-    assert_eq!(line_of(Table::from_csv("a,n\n\"x\ny\",1\nz,1 000\n", ",", &schema)), 4);
-    let err = Table::from_csv("a,n\nx,12,50\n", ",", &schema).unwrap_err();
+    assert_eq!(line_of(Table::from_csv("a,n\n\"x\ny\",1\nz,1 000\n", ",", true, &schema)), 4);
+    let err = Table::from_csv("a,n\nx,12,50\n", ",", true, &schema).unwrap_err();
     assert_eq!(err.to_string(), "line 2: 3 fields, expected 2");
-    let err = Table::from_csv("a,n\nx,$5\n", ",", &schema).unwrap_err();
+    let err = Table::from_csv("a,n\nx,$5\n", ",", true, &schema).unwrap_err();
     assert_eq!(err.to_string(), "line 2: column `n`: `$5` is not an integer");
-    assert_eq!(line_of(Table::from_csv("a,n\nx\"y,1\n", ",", &schema)), 2);
-    assert_eq!(line_of(Table::from_csv("a,n\n\"x\"y,1\n", ",", &schema)), 2);
-    assert_eq!(line_of(Table::from_csv("a,n\n\"x,1\n", ",", &schema)), 2);
-    assert_eq!(line_of(Table::from_csv("", ",", &schema)), 1);
+    assert_eq!(line_of(Table::from_csv("a,n\nx\"y,1\n", ",", true, &schema)), 2);
+    assert_eq!(line_of(Table::from_csv("a,n\n\"x\"y,1\n", ",", true, &schema)), 2);
+    assert_eq!(line_of(Table::from_csv("a,n\n\"x,1\n", ",", true, &schema)), 2);
+    assert_eq!(line_of(Table::from_csv("x,$5\n", ",", false, &schema)), 1);
+    let err = Table::from_csv("", ",", true, &schema).unwrap_err();
+    assert_eq!(err.to_string(), "line 1: no header");
 }
 
 #[test]
-fn header_and_separator_errors() {
-    let schema = [("a", DataType::I64)];
-    assert_eq!(
-        Table::from_csv("b\n1\n", ",", &schema).unwrap_err(),
-        Error::UnknownColumn("a".into())
-    );
-    assert_eq!(
-        Table::from_csv("a,a\n1,2\n", ",", &schema).unwrap_err(),
-        Error::DuplicateColumn("a".into())
-    );
+fn schema_and_separator_errors() {
+    // Checked at the first record, whether or not any data follows it.
+    let err = Table::from_csv("a\n", ",", true, &[(1, "b", DataType::I64)]).unwrap_err();
+    assert_eq!(err.to_string(), "line 1: column `b` is field 1 of 1, from 0");
+    let twice = [(0, "a", DataType::I64), (0, "a", DataType::Str)];
+    let err = Table::from_csv("a\n1\n", ",", true, &twice).unwrap_err();
+    assert_eq!(err, Error::DuplicateColumn("a".into()));
     for bad in ["", "\"", "\n", ",\r"] {
-        let err = Table::from_csv("a\n1\n", bad, &schema).unwrap_err();
+        let err = Table::from_csv("a\n1\n", bad, true, &[(0, "a", DataType::I64)]).unwrap_err();
         assert_eq!(err, Error::InvalidSeparator(bad.into()));
     }
 }
@@ -180,13 +203,14 @@ fn generated_tables_read_back_as_written() {
         let rows = [0, 1, 2, 17, 300][rng.below(5)];
         let columns: Vec<Generated> =
             (0..1 + rng.below(5)).map(|_| generated(&mut rng, rows)).collect();
-        let names: Vec<String> = (0..columns.len()).map(|c| format!("c{c}")).collect();
-        let ending = ["\n", "\r\n"][rng.below(2)];
-        let mut text = if rng.below(4) == 0 { "\u{feff}".to_owned() } else { String::new() };
-        text += &names.join(separator);
-        let mut last_empty = false;
+        let header = rng.below(2) == 0;
+        let mut lines: Vec<String> = Vec::new();
+        if header {
+            lines.push(
+                (0..columns.len()).map(|c| format!("c{c}")).collect::<Vec<_>>().join(separator),
+            );
+        }
         for row in 0..rows {
-            text += ending;
             let fields: Vec<String> = (columns.iter())
                 .map(|column| match column {
                     Generated::I64(v) => {
@@ -198,29 +222,38 @@ fn generated_tables_read_back_as_written() {
                     Generated::Str(v) => field(&mut rng, separator, v[row].clone(), true),
                 })
                 .collect();
-            let line = fields.join(separator);
-            last_empty = line.is_empty();
-            text += &line;
+            lines.push(fields.join(separator));
         }
-        // An empty last line is a record only if a line ending follows it.
-        if last_empty || rng.below(2) == 0 {
+        let ending = ["\n", "\r\n"][rng.below(2)];
+        let mut text = if rng.below(4) == 0 { "\u{feff}".to_owned() } else { String::new() };
+        text += &lines.join(ending);
+        // An empty last line is a record only if a line ending follows it, and a line
+        // ending alone is a record.
+        if lines.last().is_some_and(|last| last.is_empty() || rng.below(2) == 0) {
             text += ending;
         }
-        let schema: Vec<(&str, DataType)> = (names.iter().zip(&columns))
-            .map(|(name, column)| {
-                let ty = match column {
+        // Some of the fields, in a random order.
+        let mut picked: Vec<usize> = (0..columns.len()).collect();
+        for i in (1..picked.len()).rev() {
+            picked.swap(i, rng.below(i + 1));
+        }
+        picked.truncate(1 + rng.below(columns.len()));
+        let names: Vec<String> = picked.iter().map(|at| format!("t{at}")).collect();
+        let schema: Vec<(usize, &str, DataType)> = (picked.iter().zip(&names))
+            .map(|(&at, name)| {
+                let ty = match columns[at] {
                     Generated::I64(_) => DataType::I64,
                     Generated::F64(_) => DataType::F64,
                     Generated::Str(_) => DataType::Str,
                 };
-                (name.as_str(), ty)
+                (at, name.as_str(), ty)
             })
             .collect();
-        let table = Table::from_csv(&text, separator, &schema)
+        let table = Table::from_csv(&text, separator, header, &schema)
             .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text:?}"));
         assert_eq!(table.rows(), rows, "seed {seed}: {text:?}");
-        for (c, column) in columns.iter().enumerate() {
-            match (column, table.column(c)) {
+        for (c, &at) in picked.iter().enumerate() {
+            match (&columns[at], table.column(c)) {
                 (Generated::I64(v), Column::I64(_)) => {
                     assert_eq!(&ints(&table, c), v, "seed {seed}, column {c}");
                 }
