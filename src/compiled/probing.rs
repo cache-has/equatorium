@@ -7,6 +7,7 @@
 //! Boncz et al.: "MonetDB/X100", CIDR 2005): no lookups for rows that fail, and no branch
 //! on the filter to guess.
 
+use std::cell::RefCell;
 use std::mem::transmute;
 
 use cranelift::codegen::Context;
@@ -20,7 +21,7 @@ use super::columns::addresses;
 use super::groups::{COUNT, HashGroups};
 use super::jit::{self, CodeMemory};
 use super::key::{ColumnArgument, Key, Layout};
-use super::row::{BATCH_ROWS, NUMBERS_AFTER, Number, Row, RowCode, RowShape};
+use super::row::{BATCH_ROWS, Fresh, Kept, NUMBERS_AFTER, Number, Row, RowCode, RowShape, Start};
 use crate::hash::{MIX, MIX_LAST_SHIFT, factor};
 use crate::{Asterism, Error};
 
@@ -111,8 +112,9 @@ impl ProbingLoop {
             // less one, so it stays inside. It writes only to slots, to `room`, and if it
             // collects rows first to `positions`, at most `BATCH_ROWS` of them, which is
             // its length then, and if it numbers them as many of each key word after those,
-            // as many times more as the key has words. Without a filter it takes each
-            // batch's own rows, which end at `bytes`, in place of offsets.
+            // as many times more as the key has words, and to a stack slot of its own
+            // frame. Without a filter it takes each batch's own rows, which end at
+            // `bytes`, in place of offsets.
             let status = unsafe {
                 let (columns, literals) = (columns.as_ptr(), row.literals.as_ptr());
                 let (key_columns, positions) = (key_columns.as_ptr(), positions.as_mut_ptr());
@@ -206,19 +208,59 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     let group_words = row.group_words();
     let group_types = row.group_types();
     let code = RowCode::new(&mut b, row, columns, literals, false);
-    let key_columns = layout.emit_columns(&mut b, key_columns);
-    // Made here, as they would otherwise be rebuilt on every row.
-    let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);
-    let mix_factors = MIX.map(|(shift, factor)| (shift, constant(factor)));
-    let word_factors: Vec<_> = (1..layout.width()).map(|word| constant(factor(word))).collect();
+    let key_list = key_columns;
+    let key_columns = RefCell::new(layout.emit_columns(&mut b, key_list));
+    let factors = |b: &mut FunctionBuilder| {
+        let mut constant = |factor: u64| b.ins().iconst(types::I64, factor as i64);
+        let mix_factors = MIX.map(|(shift, factor)| (shift, constant(factor)));
+        let word_factors: Vec<_> = (1..layout.width()).map(|word| constant(factor(word))).collect();
+        (mix_factors, word_factors)
+    };
+    // Made before the loop, as they would otherwise be rebuilt on every row; a loop that
+    // collects rows makes them at the start of the loop that takes them.
+    let one_pass_factors = (!row.split).then(|| factors(&mut b));
     // A row goes on to the next at `go_on` with `after`: `head` with the row, or in a loop
     // that collects rows first, `take` with the position after its own.
     debug_assert!(!(row.split && row.skips), "a loop that collects rows first skips none");
     let numbered = row.numbered;
-    let (row, at, go_on, after) = if row.split {
-        let number = |b: &mut FunctionBuilder, at| layout.emit(b, &key_columns, at);
+    let fresh = row.split.then(|| {
+        let kept = [
+            (columns, Kept::Columns),
+            (literals, Kept::Literals),
+            (positions, Kept::Positions),
+            (bytes, Kept::Bytes),
+            (key_list, Kept::KeyColumns),
+            (slots, Kept::Slots),
+            (mask, Kept::Mask),
+            (room, Kept::Room),
+        ];
+        Fresh::new(&mut b, &kept)
+    });
+    // The probe's own values, made at the start of the loop that takes collected rows.
+    let taking = RefCell::new(None);
+    let at_start = |b: &mut FunctionBuilder, start: Start| {
+        let fresh = fresh.as_ref().expect("only a loop with `fresh` has a start");
+        if start == Start::Numbering || !numbered {
+            let list = fresh.load(b, Kept::KeyColumns);
+            *key_columns.borrow_mut() = layout.emit_columns(b, list);
+        }
+        if start == Start::Taking {
+            let [positions, slots, mask] =
+                [Kept::Positions, Kept::Slots, Kept::Mask].map(|place| fresh.load(b, place));
+            *taking.borrow_mut() = Some((positions, slots, mask, factors(b)));
+        }
+    };
+    let (row, at, go_on, after) = if let Some(fresh) = &fresh {
+        let number = |b: &mut FunctionBuilder, at| layout.emit(b, &key_columns.borrow(), at);
         let number = numbered.then_some(&number as &Number);
-        let collected = code.emit_collected(&mut b, (start, bytes, positions), done, &[], number);
+        let collected = code.emit_collected(
+            &mut b,
+            (start, bytes, positions),
+            done,
+            &[],
+            number,
+            Some((fresh, &at_start)),
+        );
         (collected.row, collected.at, collected.go_on, collected.after)
     } else {
         let before = b.ins().iadd_imm_s(start, -row_bytes);
@@ -233,6 +275,10 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
         b.switch_to_block(body);
         (code.filter(&mut b, at, head, &[at.into()]), at, head, at)
     };
+    let (positions, slots, mask, (mix_factors, word_factors)) = match taking.take() {
+        Some(taking) => taking,
+        None => (positions, slots, mask, one_pass_factors.expect("made for the one-pass loop")),
+    };
     let words = if numbered {
         // `after` is one past the row's place among those collected.
         let place = b.ins().ishl_imm_u(after, i64::from(row_bytes.ilog2()));
@@ -241,7 +287,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
         let words = 1..=layout.width() as i32;
         words.map(|word| b.ins().load(types::I64, memory, place, offset(word))).collect()
     } else {
-        layout.emit(&mut b, &key_columns, at)
+        layout.emit(&mut b, &key_columns.borrow(), at)
     };
     // The same function as `hash::hash`, whose factor for the first word is 1.
     let mut hash = words[0];
@@ -292,6 +338,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     };
 
     b.switch_to_block(new);
+    let room = fresh.as_ref().map_or(room, |fresh| fresh.load(&mut b, Kept::Room));
     let left = b.ins().load(pointer, memory, room, 0);
     b.ins().brif(left, claim, &[], full, &[]);
 
@@ -307,6 +354,7 @@ fn emit(ctx: &mut Context, target: TargetFrontendConfig, layout: &Layout, row: &
     b.ins().return_(&[at]);
 
     b.switch_to_block(done);
+    let bytes = fresh.as_ref().map_or(bytes, |fresh| fresh.load(&mut b, Kept::Bytes));
     b.ins().return_(&[bytes]);
 
     b.seal_all_blocks();

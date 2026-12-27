@@ -121,10 +121,10 @@ impl Loop {
         // (`hash-key`, `multiword`). Without a filter, where every row is collected and no
         // offsets are written, from 32 MB 0.64 to 0.90 of the time with a sum and 0.38 to
         // 0.86 with three states; with only a count it lost at 32 MB (`nofilter`, `nd`).
-        // With three words or four it paid only up to 3M members and lost from 10M, up to
-        // 1.10 of the time at half passing (`wide`).
+        // With three words or four it lost from 10M (`wide`), until each loop loaded its own
+        // values at its start: then 0.85 to 0.93 of the time at 10M and 30M (`fresh`).
         let bytes = read_through_one_dimension(asterism, plan);
-        let numbered = key.is_some_and(|key| indexes_array(key) || key.layout().width() <= 2)
+        let numbered = key.is_some()
             && match plan.filter {
                 Some(_) => bytes >= 48_000_000,
                 None => row.group_words() > 1 && bytes >= 32_000_000,

@@ -108,6 +108,8 @@ pub struct LoadedColumns<'a> {
     validity: Vec<Option<ir::Value>>,
     /// Of the positions of each column of a dimension.
     positions: Vec<Option<ir::Value>>,
+    /// Which columns have nulls and which are a dimension's.
+    marks: (&'a [bool], &'a [bool]),
 }
 
 impl<'a> LoadedColumns<'a> {
@@ -115,7 +117,7 @@ impl<'a> LoadedColumns<'a> {
     pub fn new(
         b: &mut FunctionBuilder,
         kinds: &'a [Kind],
-        (nullable, through): (&[bool], &[bool]),
+        marks @ (nullable, through): (&'a [bool], &'a [bool]),
         addresses: ir::Value,
     ) -> Self {
         let pointer = b.func.dfg.value_type(addresses);
@@ -137,7 +139,13 @@ impl<'a> LoadedColumns<'a> {
         };
         let validity = marked(nullable);
         let positions = marked(through);
-        Self { addresses: columns, kinds, validity, positions }
+        Self { addresses: columns, kinds, validity, positions, marks }
+    }
+
+    /// Loads the addresses again, here, from the list at `addresses`, for the code that
+    /// follows.
+    pub fn reload(&mut self, b: &mut FunctionBuilder, addresses: ir::Value) {
+        *self = Self::new(b, self.kinds, self.marks, addresses);
     }
 
     /// Where the column has its value for the row at `at`: there, or for a dimension's

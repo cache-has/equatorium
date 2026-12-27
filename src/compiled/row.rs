@@ -1,5 +1,7 @@
 //! What a plan does with each row, apart from finding its group.
 
+use std::cell::RefCell;
+
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
@@ -91,8 +93,9 @@ pub const NUMBERS_AFTER: i32 = (BATCH_ROWS * size_of::<i64>()) as i32;
 /// The part of a loop that reads a row and updates its group.
 pub struct RowCode<'a> {
     condition: &'a Condition,
-    columns: LoadedColumns<'a>,
-    literals: Vec<ir::Value>,
+    /// Loaded again at the start of each loop that collects rows, with `Fresh`.
+    columns: RefCell<LoadedColumns<'a>>,
+    literals: RefCell<Vec<ir::Value>>,
     states: StateCode<'a>,
     skips: bool,
 }
@@ -100,6 +103,73 @@ pub struct RowCode<'a> {
 /// What makes, in generated code, the group number or the key words of the row at a byte
 /// offset.
 pub type Number<'a> = dyn Fn(&mut FunctionBuilder, ir::Value) -> Vec<ir::Value> + 'a;
+
+/// What a loop that collects rows keeps in a stack slot of the function, for each of its
+/// loops to load what it uses at its own start, once a batch. Kept in registers through
+/// all three loops instead, with keys of three and four words they pushed what the first
+/// loop uses to the stack, reloaded on every row at about 1.1 ns a row each from 10M
+/// members (`wide-counters`). Loaded at each loop's start, the first loop reloads nothing,
+/// and the loop that reads the key itself ran at 0.69 to 0.81 of the time from 10M
+/// members with three and four words, 0.93 to 0.96 with two (`fresh`).
+pub struct Fresh {
+    slot: ir::StackSlot,
+}
+
+/// The places of `Fresh`: the function's arguments, and what the loop over batches would
+/// otherwise carry through the loops inside it.
+#[derive(Clone, Copy)]
+pub enum Kept {
+    Columns,
+    Literals,
+    Positions,
+    Bytes,
+    KeyColumns,
+    Slots,
+    Mask,
+    Room,
+    /// Where the next batch starts.
+    Next,
+    /// Where this batch starts.
+    First,
+    /// How many rows of this batch were collected.
+    Collected,
+}
+
+impl Fresh {
+    /// Stores `kept` in a new slot.
+    pub fn new(b: &mut FunctionBuilder, kept: &[(ir::Value, Kept)]) -> Self {
+        let bytes = (Kept::Collected as u32 + 1) * size_of::<i64>() as u32;
+        let slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+        let fresh = Self { slot };
+        for &(value, place) in kept {
+            fresh.store(b, value, place);
+        }
+        fresh
+    }
+
+    pub fn load(&self, b: &mut FunctionBuilder, place: Kept) -> ir::Value {
+        b.ins().stack_load(types::I64, types::I64, self.slot, Self::offset(place))
+    }
+
+    fn store(&self, b: &mut FunctionBuilder, value: ir::Value, place: Kept) {
+        b.ins().stack_store(types::I64, value, self.slot, Self::offset(place));
+    }
+
+    fn offset(place: Kept) -> i32 {
+        place as i32 * size_of::<i64>() as i32
+    }
+}
+
+/// Where `RowCode::emit_collected` has the caller define its own values, with `Fresh`: at
+/// the start of the loop that numbers rows, and of the loop that takes them.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Start {
+    Numbering,
+    Taking,
+}
+
+pub type AtStart<'a> = dyn Fn(&mut FunctionBuilder, Start) + 'a;
 
 /// What `RowCode::emit_collected` leaves for the rest of the loop to emit.
 pub struct Collected {
@@ -144,13 +214,13 @@ impl<'a> RowCode<'a> {
     ) -> Self {
         Self {
             condition: &shape.condition,
-            columns: LoadedColumns::new(
+            columns: RefCell::new(LoadedColumns::new(
                 b,
                 &shape.kinds,
                 (&shape.nullable, &shape.through),
                 columns,
-            ),
-            literals: shape.condition.emit_literals(b, literals),
+            )),
+            literals: RefCell::new(shape.condition.emit_literals(b, literals)),
             states: StateCode::new(b, &shape.states, one_group),
             skips: shape.skips,
         }
@@ -164,11 +234,13 @@ impl<'a> RowCode<'a> {
     /// The rows from byte offset `start` to `bytes`, a batch at a time: a first loop writes
     /// the offset of each row that passes to `positions`, without a branch, and a second
     /// takes them in order. Without a filter there is no first loop, and the second takes
-    /// the batch's rows themselves. Emitted from the current block; after the last batch it goes to
-    /// `done`. `carried` are values a row changes, the states of a group kept in registers:
-    /// the loops pass them on, and `done` receives them. With `number`, a loop between them
-    /// writes, `BATCH_ROWS` words after each offset and every `BATCH_ROWS` words after
-    /// that, what `number` makes of its row.
+    /// the batch's rows themselves. Emitted from the current block; after the last batch it
+    /// goes to `done`. `carried` are values a row changes, the states of a group kept in
+    /// registers: the loops pass them on, and `done` receives them. With `number`, a loop
+    /// between them writes, `BATCH_ROWS` words after each offset and every `BATCH_ROWS`
+    /// words after that, what `number` makes of its row. With `fresh`, which holds
+    /// `start`, `bytes` and `positions`, each loop loads what it uses from it at its start,
+    /// and `at_start` has the caller define its own values there.
     pub fn emit_collected(
         &self,
         b: &mut FunctionBuilder,
@@ -176,6 +248,7 @@ impl<'a> RowCode<'a> {
         done: Block,
         carried: &[ir::Value],
         number: Option<&Number>,
+        fresh: Option<(&Fresh, &AtStart)>,
     ) -> Collected {
         let pointer = b.func.dfg.value_type(start);
         let memory = MemFlagsData::trusted();
@@ -184,11 +257,22 @@ impl<'a> RowCode<'a> {
         let with = |first: ir::Value, values: &[ir::Value]| -> Vec<ir::BlockArg> {
             [first].iter().chain(values).map(|&value| value.into()).collect()
         };
+        // With `fresh` the loop over batches carries no offset: the slot has the next start.
+        let to_batch = |first: ir::Value, values: &[ir::Value]| -> Vec<ir::BlockArg> {
+            let first = fresh.is_none().then_some(first);
+            first.iter().chain(values).map(|&value| value.into()).collect()
+        };
         let [batch, fill, from, take, body] = [(); 5].map(|()| b.create_block());
-        b.ins().jump(batch, &with(start, carried));
+        if let Some((fresh, _)) = fresh {
+            fresh.store(b, start, Kept::Next);
+        }
+        b.ins().jump(batch, &to_batch(start, carried));
 
         b.switch_to_block(batch);
-        let first = b.append_block_param(batch, pointer);
+        let (first, bytes) = match fresh {
+            Some((fresh, _)) => (fresh.load(b, Kept::Next), fresh.load(b, Kept::Bytes)),
+            None => (b.append_block_param(batch, pointer), bytes),
+        };
         let at_batch: Vec<_> = types.iter().map(|&ty| b.append_block_param(batch, ty)).collect();
         let at_done: Vec<_> = types.iter().map(|&ty| b.append_block_param(done, ty)).collect();
         let more = b.ins().icmp(IntCC::UnsignedLessThan, first, bytes);
@@ -198,6 +282,16 @@ impl<'a> RowCode<'a> {
         b.switch_to_block(fill);
         let end = b.ins().iadd_imm_s(first, BATCH_ROWS as i64 * row_bytes);
         let end = b.ins().umin(end, bytes);
+        let mut positions = positions;
+        if let Some((fresh, _)) = fresh {
+            fresh.store(b, first, Kept::First);
+            fresh.store(b, end, Kept::Next);
+            positions = fresh.load(b, Kept::Positions);
+            let columns = fresh.load(b, Kept::Columns);
+            self.columns.borrow_mut().reload(b, columns);
+            let literals = fresh.load(b, Kept::Literals);
+            *self.literals.borrow_mut() = self.condition.emit_literals(b, literals);
+        }
         let zero = b.ins().iconst(pointer, 0);
         // Writing and reading offsets that are only the rows' own cost 0.21 to 0.30 ns a
         // row, 0.80 to 0.97 of the time grouped through a dimension (`nd`).
@@ -229,7 +323,16 @@ impl<'a> RowCode<'a> {
             b.ins().jump(test, &[at.into(), count.into()]);
             collected
         };
-        let row_at = |b: &mut FunctionBuilder, offset: ir::Value| {
+        // Each later loop's own batch start, offsets and count.
+        let own = |b: &mut FunctionBuilder| match fresh {
+            Some((fresh, _)) => (
+                fresh.load(b, Kept::First),
+                fresh.load(b, Kept::Positions),
+                fresh.load(b, Kept::Collected),
+            ),
+            None => (first, positions, collected),
+        };
+        let row_at = |b: &mut FunctionBuilder, offset: ir::Value, (first, positions, _)| {
             if unfiltered {
                 b.ins().iadd(first, offset)
             } else {
@@ -239,19 +342,26 @@ impl<'a> RowCode<'a> {
         };
 
         b.switch_to_block(from);
+        if let Some((fresh, _)) = fresh {
+            fresh.store(b, collected, Kept::Collected);
+        }
         if let Some(number) = number {
+            if let Some((_, at_start)) = fresh {
+                at_start(b, Start::Numbering);
+            }
+            let own_batch = own(b);
             // Only here does a row wait on what it reads through a dimension, with nothing
             // else waiting on it (`key-copy`).
             let [test, write, after] = [(); 3].map(|()| b.create_block());
             b.ins().jump(test, &[zero.into()]);
             b.switch_to_block(test);
             let index = b.append_block_param(test, pointer);
-            let left = b.ins().icmp(IntCC::UnsignedLessThan, index, collected);
+            let left = b.ins().icmp(IntCC::UnsignedLessThan, index, own_batch.2);
             b.ins().brif(left, write, &[], after, &[]);
             b.switch_to_block(write);
             let offset = b.ins().ishl_imm_u(index, i64::from(row_bytes.ilog2()));
-            let place = b.ins().iadd(positions, offset);
-            let at = row_at(b, offset);
+            let place = b.ins().iadd(own_batch.1, offset);
+            let at = row_at(b, offset, own_batch);
             for (word, after) in number(b, at).into_iter().zip(1..) {
                 b.ins().store(memory, word, place, after * NUMBERS_AFTER);
             }
@@ -259,19 +369,25 @@ impl<'a> RowCode<'a> {
             b.ins().jump(test, &[next.into()]);
             b.switch_to_block(after);
         }
+        if let Some((fresh, at_start)) = fresh {
+            let columns = fresh.load(b, Kept::Columns);
+            self.columns.borrow_mut().reload(b, columns);
+            at_start(b, Start::Taking);
+        }
+        let own_batch = own(b);
         b.ins().jump(take, &with(zero, &at_batch));
 
         b.switch_to_block(take);
         let position = b.append_block_param(take, pointer);
         let states: Vec<_> = types.iter().map(|&ty| b.append_block_param(take, ty)).collect();
-        let left = b.ins().icmp(IntCC::UnsignedLessThan, position, collected);
-        b.ins().brif(left, body, &[], batch, &with(end, &states));
+        let left = b.ins().icmp(IntCC::UnsignedLessThan, position, own_batch.2);
+        b.ins().brif(left, body, &[], batch, &to_batch(end, &states));
 
         b.switch_to_block(body);
         let offset = b.ins().ishl_imm_u(position, i64::from(row_bytes.ilog2()));
-        let at = row_at(b, offset);
+        let at = row_at(b, offset, own_batch);
         let after = b.ins().iadd_imm_s(position, 1);
-        let row = FilteredRow::unread(at, self.columns.len());
+        let row = FilteredRow::unread(at, self.columns.borrow().len());
         Collected { row, at, go_on: take, after, states, at_done }
     }
 
@@ -285,17 +401,18 @@ impl<'a> RowCode<'a> {
         arguments: &[ir::BlockArg],
     ) -> FilteredRow {
         if *self.condition == Condition::Always {
-            return FilteredRow::unread(at, self.columns.len());
+            return FilteredRow::unread(at, self.columns.borrow().len());
         }
-        let mut values = vec![None; self.columns.len()];
+        let mut values = vec![None; self.columns.borrow().len()];
         let mut value_of = |b: &mut FunctionBuilder, column: usize| {
-            *values[column].get_or_insert_with(|| self.columns.emit_value(b, column, at))
+            *values[column].get_or_insert_with(|| self.columns.borrow().emit_value(b, column, at))
         };
-        let mut valid = vec![None; self.columns.len()];
+        let mut valid = vec![None; self.columns.borrow().len()];
         let mut valid_of = |b: &mut FunctionBuilder, column: usize| {
-            *valid[column].get_or_insert_with(|| self.columns.emit_valid(b, column, at))
+            *valid[column].get_or_insert_with(|| self.columns.borrow().emit_valid(b, column, at))
         };
-        let mut literals = self.literals.iter().copied();
+        let literals = self.literals.borrow();
+        let mut literals = literals.iter().copied();
         let passes = self.condition.emit(b, &mut value_of, &mut valid_of, &mut literals);
         if !self.skips {
             return FilteredRow { at, passes: Some(passes), values, valid };
@@ -317,10 +434,11 @@ impl<'a> RowCode<'a> {
         old: &[ir::Value],
     ) -> (Vec<ir::Value>, Option<ir::Value>) {
         let value_of = |b: &mut FunctionBuilder, column: usize| {
-            row.values[column].unwrap_or_else(|| self.columns.emit_value(b, column, row.at))
+            row.values[column]
+                .unwrap_or_else(|| self.columns.borrow().emit_value(b, column, row.at))
         };
         let valid_of = |b: &mut FunctionBuilder, column: usize| {
-            row.valid[column].unwrap_or_else(|| self.columns.emit_valid(b, column, row.at))
+            row.valid[column].unwrap_or_else(|| self.columns.borrow().emit_valid(b, column, row.at))
         };
         self.states.update(b, row.passes, value_of, valid_of, old)
     }

@@ -313,7 +313,7 @@ fn emit(
         let number = |b: &mut FunctionBuilder, at| vec![emit_key(b, at)[0]];
         let number = numbered.then_some(&number as &Number);
         let collected =
-            code.emit_collected(&mut b, (from, bytes, positions), done, &carried, number);
+            code.emit_collected(&mut b, (from, bytes, positions), done, &carried, number, None);
         at_done = collected.at_done;
         let Collected { row, at, go_on, after, states, .. } = collected;
         (states, groups, vec![], at, row, go_on, after)
