@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 
-use crate::{Column, DataType, Error, Plan, Table};
+use crate::{Column, DataType, Error, Plan, Query, Table};
 
 /// The queryable model: a fact table, and for each foreign key of it a dimension table
 /// with one row per member. A query names a fact column by its name and a dimension's
@@ -84,6 +84,11 @@ impl<'a> KeyValue<'a> {
             Column::F64(_) => unreachable!("keys and levels are never floats"),
         })
     }
+}
+
+/// Of a hierarchy's levels, the finest a query's keys name.
+fn finest(levels: &[String], keys: &[String]) -> Option<usize> {
+    levels.iter().rposition(|level| keys.contains(level))
 }
 
 /// The values that rows `rows` read: in place without positions, else copied through them.
@@ -248,6 +253,72 @@ impl Asterism {
     /// A hierarchy's levels, coarsest first, by its name `dimension.hierarchy`.
     pub fn hierarchy(&self, name: &str) -> Option<&[String]> {
         self.hierarchies.iter().find(|(n, _)| n == name).map(|(_, levels)| &levels[..])
+    }
+
+    /// The query one level finer in a hierarchy: its next level after the finest the query
+    /// groups by is added after that key, keeping the coarser ones, as Gray et al. (1997)
+    /// drill down from a sub-total; the coarsest level is added last if the query groups by
+    /// none. Filters and aggregates stay.
+    ///
+    /// ```
+    /// use equatorium::{Aggregate, Asterism, Column, DictColumn, Error, Query, Table};
+    ///
+    /// let strings = |s: &[&str]| Column::Dict(DictColumn::from_strs(s).unwrap());
+    /// let stores = Table::new(vec![
+    ///     ("id", Column::I64(vec![1, 2])),
+    ///     ("city", strings(&["York", "Bath"])),
+    ///     ("region", strings(&["north", "south"])),
+    /// ])?;
+    /// let sales = Table::new(vec![("store", Column::I64(vec![1, 2, 1]))])?;
+    /// let asterism = Asterism::new(sales, vec![("store", stores, "id", "store")])?
+    ///     .with_hierarchy("geography", &["store.region", "store.city"])?;
+    /// let total = Query::new().aggregate(Aggregate::Count);
+    /// let by_region = asterism.drill_down(&total, "store.geography")?;
+    /// assert_eq!(by_region.group_by, ["store.region"]);
+    /// let by_city = asterism.drill_down(&by_region, "store.geography")?;
+    /// assert_eq!(by_city.group_by, ["store.region", "store.city"]);
+    /// assert!(matches!(asterism.drill_down(&by_city, "store.geography"), Err(Error::NoLevel(_))));
+    /// assert_eq!(asterism.roll_up(&by_city, "store.geography")?, by_region);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn drill_down(&self, query: &Query, hierarchy: &str) -> Result<Query, Error> {
+        let levels = self.levels(hierarchy)?;
+        let mut query = query.clone();
+        let keys = &mut query.group_by;
+        match finest(levels, keys) {
+            None => keys.push(levels[0].clone()),
+            Some(i) => {
+                let next = levels.get(i + 1).ok_or_else(|| {
+                    Error::NoLevel(format!("`{}` is the finest of `{hierarchy}`", levels[i]))
+                })?;
+                let at = keys.iter().rposition(|k| *k == levels[i]).expect("`finest` found it");
+                keys.insert(at + 1, next.clone());
+            }
+        }
+        Ok(query)
+    }
+
+    /// The query one level coarser in a hierarchy: the finest level the query groups by
+    /// becomes the level above it, or is removed where that is a key already or there is
+    /// none above (Gray et al.'s ALL for this dimension). `roll_up` of `drill_down` is the
+    /// query again. Every key of the finest level goes.
+    pub fn roll_up(&self, query: &Query, hierarchy: &str) -> Result<Query, Error> {
+        let levels = self.levels(hierarchy)?;
+        let mut query = query.clone();
+        let keys = &mut query.group_by;
+        let i = finest(levels, keys).ok_or_else(|| {
+            Error::NoLevel(format!("the query groups by no level of `{hierarchy}`"))
+        })?;
+        let at = keys.iter().position(|k| *k == levels[i]).expect("`finest` found it");
+        keys.retain(|k| *k != levels[i]);
+        if i > 0 && !keys.contains(&levels[i - 1]) {
+            keys.insert(at, levels[i - 1].clone());
+        }
+        Ok(query)
+    }
+
+    fn levels(&self, hierarchy: &str) -> Result<&[String], Error> {
+        self.hierarchy(hierarchy).ok_or_else(|| Error::UnknownHierarchy(hierarchy.to_owned()))
     }
 
     pub fn fact(&self) -> &Table {

@@ -214,6 +214,13 @@ impl Case {
         Self { table, query }
     }
 
+    /// `hierarchy`, its query at the end of `walk`.
+    pub fn navigated(seed: u64) -> Self {
+        let Case { table, query } = Case::hierarchy(seed);
+        let query = walk(seed, &table, query).pop().expect("the walk starts at the query");
+        Self { table, query }
+    }
+
     fn sum(seed: u64, keys: fn(&mut Rng, usize) -> Vec<Column>) -> Self {
         let mut rng = Rng(seed);
         let rows = row_count(&mut rng);
@@ -395,6 +402,27 @@ pub fn levels(seed: u64, break_one: bool) -> Levels {
     let table = Asterism::new(fact, vec![("d0", dimension, "key", "fk0")])
         .expect("keys are unique and integers");
     Levels { table, levels, broken, query }
+}
+
+/// `query`, then each query of a walk of up to 12 steps up or down hierarchy `d0.h`,
+/// staying where a step has no level to go to.
+pub fn walk(seed: u64, table: &Asterism, query: Query) -> Vec<Query> {
+    // Not the stream that made the case, which the walk would repeat.
+    let mut rng = Rng(!seed);
+    let mut path = vec![query];
+    for _ in 0..rng.below(13) {
+        let from = path.last().expect("not empty");
+        let step = match rng.below(2) {
+            0 => table.drill_down(from, "d0.h"),
+            _ => table.roll_up(from, "d0.h"),
+        };
+        path.push(match step {
+            Ok(query) => query,
+            Err(equatorium::Error::NoLevel(_)) => from.clone(),
+            Err(e) => panic!("seed {seed}: {e}"),
+        });
+    }
+    path
 }
 
 /// Any filter of up to three levels or none, up to three keys and one to five aggregates.

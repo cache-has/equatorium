@@ -1107,6 +1107,56 @@ fn compiled_agrees_with_reference_on_hierarchies() {
     assert_agrees(&Compiled, Case::hierarchy, SEEDS);
 }
 
+#[test]
+fn vectorised_agrees_with_reference_along_drill_and_roll_paths() {
+    assert_agrees(&Vectorised, Case::navigated, SEEDS);
+}
+
+#[test]
+fn compiled_agrees_with_reference_along_drill_and_roll_paths() {
+    assert_agrees(&Compiled, Case::navigated, SEEDS);
+}
+
+/// At every step of every walk, and the walks cover the edges.
+#[test]
+fn rolling_up_a_drill_down_gives_the_query_again() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::hierarchy(seed);
+        let levels = table.hierarchy("d0.h").expect("declared").to_vec();
+        let path = generate::walk(seed, &table, query);
+        seen.insert(format!("a walk of {} steps", (path.len() - 1).min(2)));
+        for query in &path {
+            let keys = &query.group_by;
+            let present: Vec<&String> = levels.iter().filter(|l| keys.contains(l)).collect();
+            match present.as_slice() {
+                [] => seen.insert("no level".to_owned()),
+                [one] if *one != &levels[0] => {
+                    seen.insert("one level, not the coarsest".to_owned())
+                }
+                _ if present.len() == levels.len() && levels.len() > 1 => {
+                    seen.insert("every level".to_owned())
+                }
+                _ => false,
+            };
+            match table.drill_down(query, "d0.h") {
+                Ok(drilled) => {
+                    let back = table.roll_up(&drilled, "d0.h").unwrap();
+                    assert_eq!(&back, query, "seed {seed}: drilled {:?}", drilled.group_by);
+                }
+                Err(Error::NoLevel(_)) => {
+                    assert_eq!(present.last(), levels.last().as_ref(), "seed {seed}");
+                    seen.insert("the finest level".to_owned());
+                }
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+        }
+    }
+    // Walks of none, one and more steps; no level; one level, not the coarsest; every
+    // level; the finest level.
+    assert_eq!(seen.len(), 7, "only generated: {seen:#?}");
+}
+
 /// A column's value at a row of its own table.
 fn value_at(table: &Table, column: usize, row: usize) -> Value {
     match table.column(column) {

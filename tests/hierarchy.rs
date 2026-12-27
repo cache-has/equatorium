@@ -1,6 +1,9 @@
 //! The rules for declaring a hierarchy, one test each.
 
-use equatorium::{Asterism, Column, DictColumn, Error, Table};
+use equatorium::{
+    Aggregate, Asterism, Backend, CmpOp, Column, DictColumn, Error, Literal, Pred, Query,
+    Reference, Table, Value, bind,
+};
 
 fn strings(items: &[&str]) -> Column {
     Column::Dict(DictColumn::from_strs(items).unwrap())
@@ -135,4 +138,113 @@ fn a_level_is_a_known_integer_or_string_attribute() {
     assert_eq!(unknown, Err(Error::UnknownColumn("store.town".into())));
     let float = uk().with_hierarchy("h", &["store.region", "store.size"]);
     assert!(matches!(float, Err(Error::TypeMismatch(_))));
+}
+
+fn geography() -> Asterism {
+    uk().with_hierarchy("geography", &GEOGRAPHY).unwrap()
+}
+
+fn grouped(keys: &[&str]) -> Query {
+    let filter = Pred::cmp("store", CmpOp::Gt, Literal::I64(0));
+    let query = Query::new().filter(filter).aggregate(Aggregate::Count);
+    keys.iter().fold(query, |query, key| query.group_by(key))
+}
+
+fn drill(keys: &[&str]) -> Result<Vec<String>, Error> {
+    Ok(geography().drill_down(&grouped(keys), "store.geography")?.group_by)
+}
+
+fn roll(keys: &[&str]) -> Result<Vec<String>, Error> {
+    Ok(geography().roll_up(&grouped(keys), "store.geography")?.group_by)
+}
+
+#[test]
+fn a_drill_down_from_no_level_adds_the_coarsest_last() {
+    assert_eq!(drill(&[]).unwrap(), ["store.country"]);
+    assert_eq!(drill(&["store.id"]).unwrap(), ["store.id", "store.country"]);
+}
+
+/// From a sub-total to the rows under it, as Gray et al. 1997 report them.
+#[test]
+fn a_drill_down_keeps_the_coarser_keys() {
+    assert_eq!(drill(&["store.region"]).unwrap(), ["store.region", "store.city"]);
+    let keys = drill(&["store.country", "store.id", "store.region"]).unwrap();
+    assert_eq!(keys, ["store.country", "store.id", "store.region", "store.city"]);
+    let keys = drill(&["store.region", "store.id", "store.country"]).unwrap();
+    assert_eq!(keys, ["store.region", "store.city", "store.id", "store.country"]);
+}
+
+#[test]
+fn there_is_no_drill_down_from_the_finest_level() {
+    assert!(matches!(drill(&["store.country", "store.city"]), Err(Error::NoLevel(_))));
+}
+
+#[test]
+fn a_roll_up_takes_the_finest_level_to_the_one_above() {
+    assert_eq!(roll(&["store.city"]).unwrap(), ["store.region"]);
+    assert_eq!(roll(&["store.id", "store.city"]).unwrap(), ["store.id", "store.region"]);
+    assert_eq!(roll(&["store.country", "store.city"]).unwrap(), ["store.country", "store.region"]);
+}
+
+#[test]
+fn a_roll_up_to_a_key_already_there_removes_the_finest() {
+    assert_eq!(roll(&["store.region", "store.city"]).unwrap(), ["store.region"]);
+    assert_eq!(
+        roll(&["store.city", "store.id", "store.region"]).unwrap(),
+        ["store.id", "store.region"]
+    );
+}
+
+/// Gray et al.'s ALL: the dimension is not grouped.
+#[test]
+fn a_roll_up_from_the_coarsest_level_removes_it() {
+    assert_eq!(roll(&["store.country"]).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_roll_up_removes_every_key_of_the_finest_level() {
+    assert_eq!(
+        roll(&["store.city", "store.id", "store.city"]).unwrap(),
+        ["store.region", "store.id"]
+    );
+}
+
+#[test]
+fn there_is_no_roll_up_from_no_level() {
+    assert!(matches!(roll(&["store.id"]), Err(Error::NoLevel(_))));
+}
+
+#[test]
+fn a_hierarchy_is_navigated_by_its_name() {
+    let unknown = geography().roll_up(&grouped(&["store.city"]), "geography");
+    assert_eq!(unknown, Err(Error::UnknownHierarchy("geography".into())));
+}
+
+#[test]
+fn navigating_keeps_the_filter_and_aggregates() {
+    let query = grouped(&["store.region"]);
+    let drilled = geography().drill_down(&query, "store.geography").unwrap();
+    assert_eq!((drilled.filter, drilled.aggregates), (query.filter, query.aggregates));
+}
+
+/// Rolled up from cities, the result is the regions', whose total a missing store's null
+/// region keeps.
+#[test]
+fn a_rolled_up_query_runs_as_any_group_by() {
+    let asterism = geography();
+    let rolled = asterism.roll_up(&grouped(&["store.city"]), "store.geography").unwrap();
+    let run = |query: &Query| {
+        Reference.execute(&asterism, &bind(&asterism, query).unwrap()).unwrap().rows()
+    };
+    assert_eq!(run(&rolled), run(&grouped(&["store.region"])));
+    assert_eq!(
+        run(&rolled),
+        [vec![Value::Str("north".into()), Value::I64(2)], vec![Value::Null, Value::I64(1)]]
+    );
+}
+
+#[test]
+fn a_drill_down_from_a_level_grouped_twice_follows_its_last_key() {
+    let keys = drill(&["store.region", "store.id", "store.region"]).unwrap();
+    assert_eq!(keys, ["store.region", "store.id", "store.region", "store.city"]);
 }

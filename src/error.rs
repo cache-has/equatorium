@@ -23,6 +23,9 @@ pub enum Error {
         coarser: String,
         rows: [usize; 2],
     },
+    UnknownHierarchy(String),
+    /// No level to drill down or roll up to.
+    NoLevel(String),
     /// A string column has more distinct values than a `u32` code can name.
     TooManyStrings,
     Overflow(String),
@@ -49,6 +52,8 @@ impl fmt::Display for Error {
                 f,
                 "rows {a} and {b} share a value of `{finer}` but not of `{coarser}` above it"
             ),
+            Error::UnknownHierarchy(name) => write!(f, "unknown hierarchy `{name}`"),
+            Error::NoLevel(msg) => write!(f, "no level: {msg}"),
             Error::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
             Error::TooManyStrings => write!(f, "more than u32::MAX distinct strings in a column"),
             Error::Overflow(what) => write!(f, "integer overflow in {what}"),

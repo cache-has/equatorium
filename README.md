@@ -121,8 +121,13 @@ A hierarchy is a chain of a dimension's attributes, coarsest first, declared wit
 several, sharing levels. When it is declared the engine checks that each member with a
 value at a level has one value, possibly null, at the level above; a member null at a
 level is not constrained above it. Data that breaks this is refused with the two member
-rows that disagree. Rolling up or drilling down is grouping by a coarser or finer level,
-which every backend runs as any other group-by.
+rows that disagree. `Asterism::drill_down` and `roll_up` take a query to the query one
+level finer or coarser in a named hierarchy. A drill-down adds the level below the finest
+one the query groups by and keeps the coarser keys, so regions become regions and cities.
+A roll-up turns the finest level into the one above it, or removes it where that one is a
+key already or there is none, so a roll-up of a drill-down is the query again. Filters
+and aggregates stay. The result is an ordinary group-by, which every backend runs as any
+other.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
