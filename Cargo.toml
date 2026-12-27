@@ -41,3 +41,7 @@ harness = false
 [[bench]]
 name = "stars"
 harness = false
+
+[[bench]]
+name = "fold"
+harness = false
