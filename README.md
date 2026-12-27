@@ -141,7 +141,10 @@ level above is read from the nearest finer level among the keys, through any mem
 the group's value there: the check made when the hierarchy was declared makes them all
 agree. A group null at that finer level, or whose members are null at a level between,
 could lie under several values above, so such a fold is refused. A refused fold is an
-unsupported plan, and `Engine::execute` can run the query.
+unsupported plan, and `Engine::execute` can run the query. Folding is not always
+cheaper: in `benches/fold.rs` removing keys beat recomputing in every case timed, but a
+fold up a hierarchy lost once the finer groups reached a tenth of the fact rows, and ran
+up to 3.6 times slower with as many groups as rows.
 
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the

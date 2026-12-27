@@ -203,6 +203,13 @@ impl Engine {
     /// `plan`. `finer_plan` must be the plan `finer` ran: its filter is not in the result to
     /// check.
     ///
+    /// Folding is not always cheaper than recomputing. In `benches/fold.rs` (an Apple M5
+    /// Max), removing keys beat the faster recompute in every case timed, by 1.1 to 1.7
+    /// times with as many finer groups as fact rows and by far more with fewer; a fold up a
+    /// hierarchy, which looks each group's value up and sorts the groups again, lost from
+    /// finer groups at a tenth of the fact rows (0.7 to 1.0 of a recompute's speed) and ran
+    /// up to 3.6 times slower with as many groups as rows.
+    ///
     /// ```
     /// use equatorium::{Aggregate, Asterism, Column, DictColumn, Engine, Mode, Query, Table, bind};
     ///
