@@ -252,21 +252,16 @@ impl ResultSet {
             .collect();
         for (at, &(_, group)) in order.iter().enumerate() {
             let columns = values[n_keys..].iter_mut().zip(&mut valid[n_keys..]);
-            for (((column, valid), average), cell) in
-                columns.zip(&mut averages).zip(aggregates(group))
-            {
-                let value = match (cell, average) {
-                    (Cell::Value(value), None) => value,
-                    (cell, Some(average)) => {
-                        let (sum, n) = match cell {
-                            Cell::Average { sum, values } => (sum, values),
-                            Cell::Value(_) => (0.0, 0),
-                        };
+            // Only an average reaches `averages`, so a plan without one does no work for them.
+            for (j, ((column, valid), cell)) in columns.zip(aggregates(group)).enumerate() {
+                let value = match cell {
+                    Cell::Value(value) => value,
+                    Cell::Average { sum, values: n } => {
+                        let average = averages[j].as_mut().expect("only an average is handed so");
                         average.sums.push(sum);
                         average.counts.push(n);
                         if n == 0 { Value::Null } else { Value::F64(sum / n as f64) }
                     }
-                    (Cell::Average { .. }, None) => unreachable!("only an average is handed so"),
                 };
                 let null = value == Value::Null;
                 if null || valid.is_some() {
