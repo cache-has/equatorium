@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Column, DataType, Error, Plan, Query, Table};
+use crate::result::Built;
+use crate::{Column, DataType, Error, Plan, Query, ResultSet, Table, Values};
 
 /// The queryable model: a fact table, and for each foreign key of it a dimension table
 /// with one row per member. A query names a fact column by its name and a dimension's
@@ -49,8 +50,7 @@ pub struct Asterism {
     /// Of every column, by its number: the dimension it is in (`None` for the fact table)
     /// and its index there.
     sources: Vec<(Option<usize>, usize)>,
-    /// By name (`dimension.hierarchy`), its levels' names, coarsest first.
-    hierarchies: Vec<(String, Vec<String>)>,
+    hierarchies: Vec<Hierarchy>,
     /// Unique to this asterism and its clones, which hold the same rows, as tables never
     /// change: what a result names to say where it came from. An address would not do, as
     /// a result outlives its asterism and a new one may take the address.
@@ -79,6 +79,27 @@ pub(crate) struct Dimension {
     /// For each fact row, the row of `table` that is its member, the row of nulls where it
     /// has none (Valduriez 1987, a join index): found once, as the tables never change.
     pub(crate) positions: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Hierarchy {
+    /// `dimension.hierarchy`.
+    name: String,
+    /// Coarsest first, by name and by column number.
+    levels: Vec<String>,
+    columns: Vec<usize>,
+    /// For each level but the coarsest, a member row with each of its values, kept from
+    /// the check: the dependency it checked makes any such member's coarser values those
+    /// of every member with that value.
+    members: Vec<Members>,
+}
+
+/// Of each value of a level, a row of the dimension's table that has it.
+#[derive(Debug, Clone, PartialEq)]
+enum Members {
+    I64(HashMap<i64, u32>),
+    /// By the level's code: codes are dense, so a vector, `u32::MAX` where no member has it.
+    Str(Vec<u32>),
 }
 
 /// A key of either type, compared by value: string keys are matched by their strings, so
@@ -237,10 +258,11 @@ impl Asterism {
             }
         }
         let name = format!("{}.{name}", self.dimensions[d].name);
-        if self.hierarchies.iter().any(|(n, _)| *n == name) {
+        if self.hierarchies.iter().any(|h| h.name == name) {
             return invalid("declared twice".into());
         }
         let table = &self.dimensions[d].table;
+        let mut members = Vec::with_capacity(columns.len() - 1);
         for pair in columns.windows(2) {
             let ((_, coarser), (_, finer)) = (self.sources[pair[0]], self.sources[pair[1]]);
             let mut above = HashMap::with_capacity(table.rows());
@@ -261,14 +283,32 @@ impl Asterism {
                     Some(_) => {}
                 }
             }
+            let rows = above.into_iter().map(|(value, (_, row))| (value, row as u32));
+            members.push(match table.column(finer) {
+                Column::Dict(d) => {
+                    let mut by_code = vec![u32::MAX; d.values().len()];
+                    for (_, row) in rows {
+                        by_code[d.codes()[row as usize] as usize] = row;
+                    }
+                    Members::Str(by_code)
+                }
+                _ => Members::I64(
+                    rows.map(|(value, row)| match value {
+                        KeyValue::I64(v) => (v, row),
+                        KeyValue::Str(_) => unreachable!("an integer column has integer values"),
+                    })
+                    .collect(),
+                ),
+            });
         }
-        self.hierarchies.push((name, levels.iter().map(|&l| l.to_owned()).collect()));
+        let levels = levels.iter().map(|&l| l.to_owned()).collect();
+        self.hierarchies.push(Hierarchy { name, levels, columns, members });
         Ok(self)
     }
 
     /// A hierarchy's levels, coarsest first, by its name `dimension.hierarchy`.
     pub fn hierarchy(&self, name: &str) -> Option<&[String]> {
-        self.hierarchies.iter().find(|(n, _)| n == name).map(|(_, levels)| &levels[..])
+        self.hierarchies.iter().find(|h| h.name == name).map(|h| &h.levels[..])
     }
 
     /// The query one level finer in a hierarchy: its next level after the finest the query
@@ -333,6 +373,64 @@ impl Asterism {
         Ok(query)
     }
 
+    /// Key column `coarser`, a level of a hierarchy, for each group of `result`, read from
+    /// the result's key at the nearest finer level of that hierarchy (`keys` are its key
+    /// columns) through a member with the group's value there. `None` if no key is such a
+    /// level. `Err` says why a group cannot be mapped: a null finer value, or a null at a
+    /// level between, may lie under several values above, as a member null at a level is
+    /// not constrained above it.
+    pub(crate) fn level_above(
+        &self,
+        coarser: usize,
+        keys: &[usize],
+        result: &ResultSet,
+    ) -> Option<Result<Built, String>> {
+        let (h, top, finer, at) = self.hierarchies.iter().find_map(|h| {
+            let top = h.columns.iter().position(|&c| c == coarser)?;
+            let at = |l: usize| keys.iter().position(|&k| k == h.columns[l]).map(|at| (l, at));
+            let (finer, at) = (top + 1..h.columns.len()).find_map(at)?;
+            Some((h, top, finer, at))
+        })?;
+        let (table, _) = self.table(coarser);
+        let column = |level: usize| self.sources[h.columns[level]].1;
+        let (values, valid) = (&result.values()[at], result.validity(at));
+        let mut rows = Vec::with_capacity(result.len());
+        for group in 0..result.len() {
+            if valid.is_some_and(|valid| !valid[group]) {
+                return Some(Err(format!(
+                    "a group null at `{}` may lie under several values of `{}`",
+                    h.levels[finer], h.levels[top]
+                )));
+            }
+            let row = match (&h.members[finer - 1], values, table.column(column(finer))) {
+                (Members::I64(members), Values::I64(v), _) => members.get(&v[group]).copied(),
+                (Members::Str(by_code), Values::Str(d), Column::Dict(level)) => {
+                    let code = level.code_of(&d.values()[d.codes()[group] as usize]);
+                    code.map(|c| by_code[c as usize]).filter(|&row| row != u32::MAX)
+                }
+                _ => unreachable!("a result's key has its column's type"),
+            };
+            let Some(row) = row.map(|row| row as usize) else {
+                return Some(Err(format!("no member has group {group}'s `{}`", h.levels[finer])));
+            };
+            if let Some(l) = (top + 1..finer).find(|&l| !table.is_valid(column(l), row)) {
+                return Some(Err(format!(
+                    "members null at `{}` may lie under several values of `{}`",
+                    h.levels[l], h.levels[top]
+                )));
+            }
+            rows.push(row);
+        }
+        let above = column(top);
+        let mapped = match table.column(above) {
+            Column::I64(v) => Values::I64(rows.iter().map(|&r| v[r]).collect()),
+            Column::Dict(d) => Values::Str(d.sharing(rows.iter().map(|&r| d.codes()[r]).collect())),
+            Column::F64(_) => unreachable!("a level is never a float"),
+        };
+        let valid: Vec<bool> = rows.iter().map(|&r| table.is_valid(above, r)).collect();
+        Some(Ok((mapped, valid.contains(&false).then_some(valid))))
+    }
+
     fn levels(&self, hierarchy: &str) -> Result<&[String], Error> {
         self.hierarchy(hierarchy).ok_or_else(|| Error::UnknownHierarchy(hierarchy.to_owned()))
     }
@@ -364,11 +462,11 @@ impl Asterism {
         }
     }
 
-    /// The fact table's rows: those a query runs over.
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
+    /// The fact table's rows: those a query runs over.
     pub(crate) fn rows(&self) -> usize {
         self.fact.rows()
     }

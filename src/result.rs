@@ -244,7 +244,8 @@ impl ResultSet {
         Self::new(columns, 0, vec![aggs.iter().map(none).collect()])
     }
 
-    /// The result grouped by `keys`, some of this one's key columns, computed from its
+    /// The result grouped by `keys`, each a value and its validity for every group of this
+    /// one (one of its key columns, or a column computed from one), computed from its
     /// groups: each aggregate of a run of groups that share those keys is folded as Gray et
     /// al. (1997, section 5) fold a sub-aggregate into its super-aggregate (`Iter_super`).
     /// `aggs` are this result's, none an average, whose sum and count a result does not
@@ -252,14 +253,14 @@ impl ResultSet {
     pub(crate) fn fold(
         &self,
         columns: Vec<String>,
-        keys: &[usize],
+        keys: &[(&Values, Option<&[bool]>)],
         aggs: &[BoundAgg],
     ) -> Result<Self, Error> {
         if keys.is_empty() && self.len == 0 {
             return Ok(Self::of_no_rows(columns, aggs));
         }
         let in_order = |a: usize, b: usize| {
-            let mut order = keys.iter().map(|&k| self.cmp_cells(k, a, b));
+            let mut order = keys.iter().map(|&key| cmp_cells(key, a, b));
             order.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
         };
         let mut order: Vec<usize> = (0..self.len).collect();
@@ -274,14 +275,14 @@ impl ResultSet {
         }
         let mut values = Vec::with_capacity(columns.len());
         let mut valid = Vec::with_capacity(columns.len());
-        for &k in keys {
+        for &(key, key_valid) in keys {
             let firsts = runs.iter().map(|run| run[0]);
-            values.push(match &self.values[k] {
+            values.push(match key {
                 Values::I64(v) => Values::I64(firsts.map(|g| v[g]).collect()),
                 Values::Str(d) => Values::Str(d.sharing(firsts.map(|g| d.codes()[g]).collect())),
                 Values::F64(_) => unreachable!("bind refuses a float key"),
             });
-            let validity = self.valid[k].as_ref().map(|v| runs.iter().map(|run| v[run[0]]));
+            let validity = key_valid.map(|v| runs.iter().map(|run| v[run[0]]));
             valid.push(validity.map(Iterator::collect).filter(|v: &Vec<bool>| v.contains(&false)));
         }
         for (j, agg) in aggs.iter().enumerate() {
@@ -317,21 +318,6 @@ impl ResultSet {
             valid.push(validity);
         }
         Ok(Self { columns, n_keys: keys.len(), values, valid, len: runs.len() })
-    }
-
-    /// Of two groups, the order of their cells in key column `column`, a null last.
-    fn cmp_cells(&self, column: usize, a: usize, b: usize) -> Ordering {
-        match (self.is_null(column, a), self.is_null(column, b)) {
-            (false, false) => match &self.values[column] {
-                Values::I64(v) => v[a].cmp(&v[b]),
-                Values::Str(d) => {
-                    let string = |g: usize| &d.values()[d.codes()[g] as usize];
-                    string(a).cmp(string(b))
-                }
-                Values::F64(_) => unreachable!("bind refuses a float key"),
-            },
-            (a_null, b_null) => a_null.cmp(&b_null),
-        }
     }
 
     /// The number of groups.
@@ -412,6 +398,9 @@ fn cmp_keys(a: &[Value], b: &[Value]) -> Ordering {
 
 type Folded<T> = (Vec<T>, Option<Vec<bool>>);
 
+/// A column of a result being built and its validity, `None` if every cell has a value.
+pub(crate) type Built = (Values, Option<Vec<bool>>);
+
 /// For each run of groups, `combine` over the cells that have a value, and the validity:
 /// a run with no value holds 0 and is null. `None` if `combine` overflowed.
 fn fold_runs<T: Copy + Default>(
@@ -434,4 +423,20 @@ fn fold_runs<T: Copy + Default>(
         validity.push(acc.is_some());
     }
     Some((folded, validity.contains(&false).then_some(validity)))
+}
+
+/// Of two groups, the order of their cells in a key column, a null last.
+fn cmp_cells((values, valid): (&Values, Option<&[bool]>), a: usize, b: usize) -> Ordering {
+    let null = |g: usize| valid.is_some_and(|valid| !valid[g]);
+    match (null(a), null(b)) {
+        (false, false) => match values {
+            Values::I64(v) => v[a].cmp(&v[b]),
+            Values::Str(d) => {
+                let string = |g: usize| &d.values()[d.codes()[g] as usize];
+                string(a).cmp(string(b))
+            }
+            Values::F64(_) => unreachable!("bind refuses a float key"),
+        },
+        (a_null, b_null) => a_null.cmp(&b_null),
+    }
 }

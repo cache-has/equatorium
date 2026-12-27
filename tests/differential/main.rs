@@ -1290,7 +1290,27 @@ fn a_finer_result_folds_into_the_coarser_one() {
     assert!(folded >= SEEDS.end as usize, "only {folded} pairs folded");
 }
 
-/// A query grouped by some of the keys of a case's query, its averages made sums, folded
+/// The case's query with its averages made sums: an average does not fold.
+fn without_averages(mut query: Query) -> Query {
+    for aggregate in &mut query.aggregates {
+        if let Aggregate::Avg(column) = aggregate {
+            *aggregate = Aggregate::Sum(column.clone());
+        }
+    }
+    query
+}
+
+/// A refusal to fold is right only where a group null at a finer level, or members null
+/// at a level between, could lie under several values above.
+fn assert_refused_for_a_null(found: &Result<equatorium::Execution, Error>, seed: u64) {
+    match found {
+        Err(Error::Unsupported(why)) if why.contains("null at") => {}
+        Err(e) => panic!("seed {seed}: {e}"),
+        Ok(_) => {}
+    }
+}
+
+/// A query grouped by some of the keys of a case's query, or levels above them, folded
 /// from the finer result an engine gives in any mode, against `Reference` over the facts.
 #[test]
 fn folding_agrees_with_reference() {
@@ -1298,13 +1318,9 @@ fn folding_agrees_with_reference() {
     let mut seen = BTreeSet::new();
     for seed in SEEDS {
         for generate in [Case::star as Generator, Case::hierarchy] {
-            let Case { table, mut query } = generate(seed);
-            for aggregate in &mut query.aggregates {
-                if let Aggregate::Avg(column) = aggregate {
-                    *aggregate = Aggregate::Sum(column.clone());
-                }
-            }
-            let coarse = generate::coarser(seed, &query);
+            let Case { table, query } = generate(seed);
+            let query = without_averages(query);
+            let coarse = generate::coarser(seed, &table, &query);
             let (finer_plan, plan) = match (bind(&table, &query), bind(&table, &coarse)) {
                 (Ok(finer_plan), Ok(plan)) => (finer_plan, plan),
                 (Err(Error::Overflow(_)), _) => continue,
@@ -1312,12 +1328,22 @@ fn folding_agrees_with_reference() {
             };
             let mode = [Mode::Interpret, Mode::Compile, Mode::Auto][seed as usize % 3];
             let finer = engine.execute(&table, &finer_plan, mode).unwrap();
-            let folded = engine
-                .fold(&table, &plan, &finer_plan, &finer)
-                .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{coarse:#?}"));
+            let replaced = coarse.group_by.iter().any(|k| !query.group_by.contains(k));
+            if replaced {
+                seen.insert("a level replaced");
+            }
+            let folded = engine.fold(&table, &plan, &finer_plan, &finer);
+            assert_refused_for_a_null(&folded, seed);
+            let Ok(folded) = folded else {
+                seen.insert("refused for a null");
+                continue;
+            };
             let expected = Reference.execute(&table, &plan).unwrap();
             assert_eq!(folded.result, expected, "seed {seed}: {mode:?}\n{coarse:#?}");
 
+            if replaced && folded.result.len() < finer.result.len() {
+                seen.insert("a level replaced, groups merged");
+            }
             let (fine, coarse) = (&finer.result, &coarse.group_by);
             let kept: Vec<&String> = query.group_by.iter().filter(|k| coarse.contains(k)).collect();
             seen.insert(match coarse.len() {
@@ -1326,7 +1352,7 @@ fn folding_agrees_with_reference() {
                 n if n == fine.n_keys => "every key kept",
                 _ => "some keys kept",
             });
-            if coarse.iter().zip(kept).any(|(a, b)| a != b) {
+            if !replaced && coarse.iter().zip(kept).any(|(a, b)| a != b) {
                 seen.insert("keys reordered");
             }
             if fine.is_empty() {
@@ -1354,10 +1380,100 @@ fn folding_agrees_with_reference() {
         "a null finer key",
         "a null aggregate",
         "groups merged",
+        "a level replaced",
+        "a level replaced, groups merged",
+        "refused for a null",
         "vectorised",
         "compiled",
     ];
     for edge in edges {
+        assert!(seen.contains(edge), "no case with {edge}");
+    }
+}
+
+/// Each step of a walk rolled up and folded from the result of the step, against
+/// `Reference` over the facts.
+#[test]
+fn a_navigated_roll_up_folds() {
+    let engine = Engine::new().unwrap();
+    let (mut folds, mut refusals) = (0, 0);
+    for seed in SEEDS {
+        let Case { table, query } = Case::hierarchy(seed);
+        for query in generate::walk(seed, &table, without_averages(query)) {
+            let up = match table.roll_up(&query, "d0.h") {
+                Ok(up) => up,
+                Err(Error::NoLevel(_)) => continue,
+                Err(e) => panic!("seed {seed}: {e}"),
+            };
+            let (finer_plan, plan) = match (bind(&table, &query), bind(&table, &up)) {
+                (Ok(finer_plan), Ok(plan)) => (finer_plan, plan),
+                (Err(Error::Overflow(_)), _) => continue,
+                (Err(e), _) | (_, Err(e)) => panic!("seed {seed}: {e}"),
+            };
+            let finer = engine.execute(&table, &finer_plan, Mode::Auto).unwrap();
+            let folded = engine.fold(&table, &plan, &finer_plan, &finer);
+            assert_refused_for_a_null(&folded, seed);
+            let Ok(folded) = folded else {
+                refusals += 1;
+                continue;
+            };
+            let expected = Reference.execute(&table, &plan).unwrap();
+            assert_eq!(folded.result, expected, "seed {seed}\n{up:#?}");
+            folds += 1;
+        }
+    }
+    assert!(folds > refusals && refusals > 0, "{folds} folds, {refusals} refusals");
+}
+
+/// The case's query grouped by each level alone, folded into it grouped by each level
+/// above, against `Reference` over the facts.
+#[test]
+fn every_level_folds_into_every_level_above() {
+    let engine = Engine::new().unwrap();
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::hierarchy(seed);
+        let query = without_averages(query);
+        let levels = table.hierarchy("d0.h").expect("declared").to_vec();
+        for finer in 1..levels.len() {
+            let by =
+                |level: usize| Query { group_by: vec![levels[level].clone()], ..query.clone() };
+            let finer_plan = match bind(&table, &by(finer)) {
+                Ok(plan) => plan,
+                Err(Error::Overflow(_)) => break,
+                Err(e) => panic!("seed {seed}: {e}"),
+            };
+            let fine = engine.execute(&table, &finer_plan, Mode::Interpret).unwrap();
+            for coarser in 0..finer {
+                let plan = bind(&table, &by(coarser)).unwrap();
+                let folded = engine.fold(&table, &plan, &finer_plan, &fine);
+                assert_refused_for_a_null(&folded, seed);
+                match folded {
+                    Err(Error::Unsupported(why)) if why.contains("members null at") => {
+                        seen.insert("refused for a null between");
+                    }
+                    Err(_) => {
+                        seen.insert("refused for a null finer group");
+                    }
+                    Ok(folded) => {
+                        let expected = Reference.execute(&table, &plan).unwrap();
+                        assert_eq!(folded.result, expected, "seed {seed}: {finer} into {coarser}");
+                        seen.insert(if finer - coarser > 1 {
+                            "two levels up or more"
+                        } else {
+                            "one level up"
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for edge in [
+        "refused for a null between",
+        "refused for a null finer group",
+        "two levels up or more",
+        "one level up",
+    ] {
         assert!(seen.contains(edge), "no case with {edge}");
     }
 }

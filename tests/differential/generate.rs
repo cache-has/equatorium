@@ -425,12 +425,20 @@ pub fn walk(seed: u64, table: &Asterism, query: Query) -> Vec<Query> {
     path
 }
 
-/// `query` grouped by some of its keys, each kept or not, in any order.
-pub fn coarser(seed: u64, query: &Query) -> Query {
+/// `query` grouped by some of its keys, in any order: each kept or not, and a level of
+/// hierarchy `d0.h` with one above it kept, dropped or replaced by a level above.
+pub fn coarser(seed: u64, table: &Asterism, query: &Query) -> Query {
     // Not the stream that made the case.
     let mut rng = Rng(seed.rotate_left(32));
-    let mut keys: Vec<String> =
-        query.group_by.iter().filter(|_| rng.below(2) == 0).cloned().collect();
+    let levels = table.hierarchy("d0.h").unwrap_or_default();
+    let mut keys = vec![];
+    for key in &query.group_by {
+        match (levels.iter().position(|l| l == key), rng.below(3)) {
+            (Some(l), 2) if l > 0 => keys.push(levels[rng.below(l)].clone()),
+            (_, 0) => {}
+            _ => keys.push(key.clone()),
+        }
+    }
     for i in (1..keys.len()).rev() {
         keys.swap(i, rng.below(i + 1));
     }

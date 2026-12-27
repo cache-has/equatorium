@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
+use crate::result::Built;
 use crate::{
-    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Vectorised,
+    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Values,
+    Vectorised,
 };
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
@@ -190,8 +192,12 @@ impl Engine {
 
     /// The result of `plan` computed from `finer`, the result of `finer_plan`, without
     /// reading the fact rows, as Gray et al. (1997, section 5) compute a super-aggregate
-    /// from the core group-by. `plan`'s keys must be some of `finer_plan`'s, and both must
-    /// have the same filter, literals included, and the same aggregates, none an average.
+    /// from the core group-by. Each of `plan`'s keys must be one of `finer_plan`'s, or a
+    /// level of a hierarchy above one of them, read through the dependency checked when
+    /// the hierarchy was declared; and both must have the same filter, literals included,
+    /// and the same aggregates, none an average. A group null at the finer level, or whose
+    /// members are null at a level between, may lie under several values above, so it is
+    /// refused.
     /// [`Error::Unsupported`] says what does not hold; [`Engine::execute`] can then run
     /// `plan`. `finer_plan` must be the plan `finer` ran: its filter is not in the result to
     /// check.
@@ -242,18 +248,33 @@ impl Engine {
         if plan.aggs.iter().any(|agg| matches!(agg, BoundAgg::Avg(..))) {
             return refuse("an average needs its sum and count, which a result does not keep");
         }
-        let mut keys = Vec::with_capacity(plan.keys.len());
-        for &key in &plan.keys {
-            match finer_plan.keys.iter().position(|&k| k == key) {
-                Some(at) => keys.push(at),
-                None => {
-                    return refuse(&format!(
-                        "`{}` is not a key of the finer result",
-                        asterism.name(key)
-                    ));
-                }
-            }
+        enum Key {
+            Finer(usize),
+            Above(Built),
         }
+        let mut mapped = Vec::with_capacity(plan.keys.len());
+        for &key in &plan.keys {
+            mapped.push(match finer_plan.keys.iter().position(|&k| k == key) {
+                Some(at) => Key::Finer(at),
+                None => match asterism.level_above(key, &finer_plan.keys, result) {
+                    Some(Ok(column)) => Key::Above(column),
+                    Some(Err(why)) => return refuse(&why),
+                    None => {
+                        return refuse(&format!(
+                            "`{}` is not a key of the finer result or a level above one",
+                            asterism.name(key)
+                        ));
+                    }
+                },
+            });
+        }
+        let keys: Vec<(&Values, Option<&[bool]>)> = mapped
+            .iter()
+            .map(|key| match key {
+                Key::Finer(at) => (&result.values()[*at], result.validity(*at)),
+                Key::Above((values, valid)) => (values, valid.as_deref()),
+            })
+            .collect();
         let result = result.fold(plan.output.clone(), &keys, &plan.aggs)?;
         Ok(Execution { result, backend: "fold", asterism: asterism.id() })
     }
