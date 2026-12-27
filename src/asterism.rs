@@ -48,6 +48,8 @@ pub struct Asterism {
     /// Of every column, by its number: the dimension it is in (`None` for the fact table)
     /// and its index there.
     sources: Vec<(Option<usize>, usize)>,
+    /// By name (`dimension.hierarchy`), its levels' names, coarsest first.
+    hierarchies: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +81,7 @@ impl<'a> KeyValue<'a> {
         table.is_valid(column, row).then(|| match table.column(column) {
             Column::I64(v) => KeyValue::I64(v[row]),
             Column::Dict(d) => KeyValue::Str(&d.values()[d.codes()[row] as usize]),
-            Column::F64(_) => unreachable!("Asterism::new refuses float keys"),
+            Column::F64(_) => unreachable!("keys and levels are never floats"),
         })
     }
 }
@@ -159,7 +161,93 @@ impl Asterism {
                 return Err(Error::DuplicateColumn(name.clone()));
             }
         }
-        Ok(Self { fact, dimensions: built, names, sources })
+        Ok(Self { fact, dimensions: built, names, sources, hierarchies: vec![] })
+    }
+
+    /// Declares a hierarchy of one dimension: its levels by name, coarsest first, as Gray
+    /// et al. (1997) write `ROLLUP(year, month, day)`. Its name is the dimension's,
+    /// `dimension.name`.
+    ///
+    /// Each member with a value at a level has one value, possibly null, at the level
+    /// above, checked here as the tables never change. A member null at a level is not
+    /// constrained above it: a city not known may lie in any region.
+    ///
+    /// ```
+    /// use equatorium::{Asterism, Column, DictColumn, Error, Table};
+    ///
+    /// let strings = |s: &[&str]| Column::Dict(DictColumn::from_strs(s).unwrap());
+    /// let stores = Table::new(vec![
+    ///     ("id", Column::I64(vec![1, 2, 3])),
+    ///     ("city", strings(&["York", "Leeds", "York"])),
+    ///     ("region", strings(&["north", "north", "south"])),
+    /// ])?;
+    /// let sales = Table::new(vec![("store", Column::I64(vec![1, 2, 3]))])?;
+    /// let asterism = Asterism::new(sales, vec![("store", stores, "id", "store")])?;
+    /// let by_store = asterism.clone().with_hierarchy("geography", &["store.region", "store.id"])?;
+    /// assert_eq!(by_store.hierarchy("store.geography").unwrap(), ["store.region", "store.id"]);
+    /// // York is in two regions, at rows 0 and 2.
+    /// let by_city = asterism.with_hierarchy("geography", &["store.region", "store.city"]);
+    /// assert_eq!(by_city, Err(Error::NotAHierarchy {
+    ///     finer: "store.city".into(),
+    ///     coarser: "store.region".into(),
+    ///     rows: [0, 2],
+    /// }));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn with_hierarchy(mut self, name: &str, levels: &[&str]) -> Result<Self, Error> {
+        let invalid = |why: String| Err(Error::InvalidHierarchy(format!("`{name}`: {why}")));
+        let columns = levels.iter().map(|&l| self.index_of(l)).collect::<Result<Vec<_>, _>>()?;
+        let Some(&first) = columns.first() else { return invalid("no levels".into()) };
+        let Some(d) = self.sources[first].0 else {
+            return invalid(format!("`{}` is a fact column", levels[0]));
+        };
+        for (i, &c) in columns.iter().enumerate() {
+            if self.sources[c].0 != Some(d) {
+                return invalid(format!(
+                    "`{}` is not in dimension `{}`",
+                    levels[i], self.dimensions[d].name
+                ));
+            }
+            if self.column(c).data_type() == DataType::F64 {
+                return Err(Error::TypeMismatch(format!("level `{}` is a float", levels[i])));
+            }
+            if columns[..i].contains(&c) {
+                return invalid(format!("`{}` is a level twice", levels[i]));
+            }
+        }
+        let name = format!("{}.{name}", self.dimensions[d].name);
+        if self.hierarchies.iter().any(|(n, _)| *n == name) {
+            return invalid("declared twice".into());
+        }
+        let table = &self.dimensions[d].table;
+        for pair in columns.windows(2) {
+            let ((_, coarser), (_, finer)) = (self.sources[pair[0]], self.sources[pair[1]]);
+            let mut above = HashMap::with_capacity(table.rows());
+            for row in 0..table.rows() {
+                let Some(value) = KeyValue::at(table, finer, row) else { continue };
+                let coarse = KeyValue::at(table, coarser, row);
+                match above.get(&value) {
+                    None => {
+                        above.insert(value, (coarse, row));
+                    }
+                    Some((seen, first)) if *seen != coarse => {
+                        return Err(Error::NotAHierarchy {
+                            finer: self.names[pair[1]].clone(),
+                            coarser: self.names[pair[0]].clone(),
+                            rows: [*first, row],
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        self.hierarchies.push((name, levels.iter().map(|&l| l.to_owned()).collect()));
+        Ok(self)
+    }
+
+    /// A hierarchy's levels, coarsest first, by its name `dimension.hierarchy`.
+    pub fn hierarchy(&self, name: &str) -> Option<&[String]> {
+        self.hierarchies.iter().find(|(n, _)| n == name).map(|(_, levels)| &levels[..])
     }
 
     pub fn fact(&self) -> &Table {

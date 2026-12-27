@@ -116,6 +116,14 @@ generates, a dimension's column is read for each row through its position: a loa
 position, then of the value and its validity bit at the member's row. Which columns are
 read so is part of the code's shape.
 
+A hierarchy is a chain of a dimension's attributes, coarsest first, declared with
+`Asterism::with_hierarchy` and named `dimension.hierarchy`. A dimension may have
+several, sharing levels. When it is declared the engine checks that each member with a
+value at a level has one value, possibly null, at the level above; a member null at a
+level is not constrained above it. Data that breaks this is refused with the two member
+rows that disagree. Rolling up or drilling down is grouping by a coarser or finer level,
+which every backend runs as any other group-by.
+
 `Engine` runs a plan in one of three modes. `Mode::Interpret` uses `Vectorised`,
 `Mode::Compile` uses `Compiled`, and `Mode::Auto` chooses; the result names the
 backend that ran. The engine keeps generated code, which depends on the shape of the

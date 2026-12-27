@@ -205,6 +205,15 @@ impl Case {
         Self { table, query }
     }
 
+    /// `levels`, its hierarchy declared as `d0.h`, nothing broken.
+    pub fn hierarchy(seed: u64) -> Self {
+        let Levels { table, levels, query, .. } = levels(seed, false);
+        let levels: Vec<&str> = levels.iter().map(String::as_str).collect();
+        let table =
+            table.with_hierarchy("h", &levels).expect("each level is a function of the one below");
+        Self { table, query }
+    }
+
     fn sum(seed: u64, keys: fn(&mut Rng, usize) -> Vec<Column>) -> Self {
         let mut rng = Rng(seed);
         let rows = row_count(&mut rng);
@@ -239,6 +248,153 @@ impl Case {
         );
         Self { table, query }
     }
+}
+
+/// A star of one dimension, `d0`, whose attributes are levels, not yet declared a
+/// hierarchy.
+pub struct Levels {
+    pub table: Asterism,
+    /// Coarsest first: `d0.l0` and so on, the finest `d0.key` in one case in four.
+    pub levels: Vec<String>,
+    /// Whether one member was changed to lie under another value than a member sharing its
+    /// value at the level below.
+    pub broken: bool,
+    /// `nulls`'s query over the fact table and `d0`, grouped by a chain of levels from the
+    /// coarsest, by one level, or as drawn.
+    pub query: Query,
+}
+
+/// One to four levels over 0 to 10,000 members. The finest is drawn as any column, with
+/// nulls; each coarser one is a random function of the one below, onto one value, a few or
+/// up to as many, null for some values. A member null at the level below takes any value or
+/// none. Integer or string levels; the fact table is `star`'s, with a summable `measure`.
+/// With `break_one`, drawn last, one member is moved where it can be.
+pub fn levels(seed: u64, break_one: bool) -> Levels {
+    let mut rng = Rng(seed);
+    let mut fact = columns(&mut rng);
+    let rows = fact[0].1.len();
+    let measure = loop {
+        let column = i64_column(&mut rng, rows);
+        if is_summable(&column) {
+            break column;
+        }
+    };
+    fact.push(("measure".to_owned(), measure));
+    let members = match rng.below(6) {
+        0 => rng.below(2),
+        1 => 2 + rng.below(30),
+        _ => 1 + rng.below(10_000),
+    };
+    let key_is_finest = rng.below(4) == 0;
+    // Of each level, finest first, each member's value by number; `None` is a null.
+    let mut values: Vec<Vec<Option<usize>>> = vec![if key_is_finest {
+        (0..members).map(Some).collect()
+    } else {
+        let valid = validity(&mut rng, members);
+        let draws = draws(&mut rng, members).into_iter().enumerate();
+        draws.map(|(m, k)| valid.as_ref().is_none_or(|v| v[m]).then_some(k)).collect()
+    }];
+    for _ in 1..1 + rng.below(4) {
+        let finer = values.last().expect("the finest is there");
+        let below = finer.iter().flatten().max().map_or(1, |&k| k + 1);
+        let above = match rng.below(3) {
+            0 => 1,
+            1 => 1 + rng.below(8),
+            _ => 1 + rng.below(below),
+        };
+        let nulls = rng.below(3) == 0;
+        let map: Vec<Option<usize>> =
+            (0..below).map(|_| (!nulls || rng.below(8) > 0).then(|| rng.below(above))).collect();
+        let coarser = finer
+            .iter()
+            .map(|value| match value {
+                Some(k) => map[*k],
+                None => (rng.below(4) > 0).then(|| rng.below(above)),
+            })
+            .collect();
+        values.push(coarser);
+    }
+    values.reverse();
+    let n = values.len();
+    let names: Vec<String> = (0..n)
+        .map(|i| match i == n - 1 && key_is_finest {
+            true => "key".to_owned(),
+            false => format!("l{i}"),
+        })
+        .collect();
+    // The key is an integer, as its foreign key is.
+    let strings: Vec<bool> = (0..n).map(|i| rng.below(2) == 0 && names[i] != "key").collect();
+    let (base, stride) = (rng.below(2000) as i64 - 1000, *rng.pick(&[1, 7, 1 << 20]));
+    let render = |values: &[Option<usize>], string: bool| {
+        let value = |v: &Option<usize>| v.unwrap_or(0);
+        let column = match string {
+            true => Column::Dict(
+                DictColumn::from_strs(values.iter().map(|v| format!("v{}", value(v)))).unwrap(),
+            ),
+            false => Column::I64(values.iter().map(|v| base + value(v) as i64 * stride).collect()),
+        };
+        let valid = values.iter().any(Option::is_none).then(|| values.iter().map(Option::is_some));
+        (column, valid.map(Iterator::collect))
+    };
+    let dimension = |values: &[Vec<Option<usize>>]| {
+        let mut columns: Vec<(String, Column, Option<Vec<bool>>)> = vec![];
+        if !key_is_finest {
+            let keys = Column::I64((0..members as i64).map(|k| base + k * stride).collect());
+            columns.push(("key".to_owned(), keys, None));
+        }
+        for i in 0..n {
+            let (column, valid) = render(&values[i], strings[i]);
+            columns.push((names[i].clone(), column, valid));
+        }
+        columns
+    };
+    let misses = match rng.below(4) {
+        0 => 0,
+        1 => 64,
+        _ => 1 + rng.below(63),
+    };
+    let foreign: Vec<i64> = (0..rows)
+        .map(|_| match members == 0 || rng.below(64) < misses {
+            true => members + rng.below(members + 1),
+            false => rng.below(members),
+        })
+        .map(|k| base + k as i64 * stride)
+        .collect();
+    fact.push(("fk0".to_owned(), Column::I64(foreign)));
+    let mut named = fact.clone();
+    named.extend(dimension(&values).into_iter().map(|(c, column, _)| (format!("d0.{c}"), column)));
+    let levels: Vec<String> = names.iter().map(|c| format!("d0.{c}")).collect();
+    let mut query = any_query(&mut rng, &named, arithmetic);
+    let level = rng.below(n);
+    match rng.below(3) {
+        0 => query.group_by = levels[..=level].to_vec(),
+        1 => query.group_by = vec![levels[level].clone()],
+        _ => {}
+    }
+    let fact = fact.into_iter().map(|(name, column)| {
+        let valid = validity(&mut rng, column.len());
+        (name, column, valid)
+    });
+    let fact =
+        Table::with_nulls(fact.collect()).expect("columns have one length and distinct names");
+
+    let mut broken = false;
+    if break_one && n > 1 {
+        let i = rng.below(n - 1);
+        // Any member that shares its value at level i + 1 with an earlier one.
+        let mut seen = std::collections::HashSet::new();
+        let shared: Vec<usize> =
+            (0..members).filter(|&m| values[i + 1][m].is_some_and(|k| !seen.insert(k))).collect();
+        if !shared.is_empty() {
+            let m = *rng.pick(&shared);
+            values[i][m] = Some(values[i].iter().flatten().max().map_or(0, |&k| k + 1));
+            broken = true;
+        }
+    }
+    let dimension = Table::with_nulls(dimension(&values)).expect("columns of one length");
+    let table = Asterism::new(fact, vec![("d0", dimension, "key", "fk0")])
+        .expect("keys are unique and integers");
+    Levels { table, levels, broken, query }
 }
 
 /// Any filter of up to three levels or none, up to three keys and one to five aggregates.

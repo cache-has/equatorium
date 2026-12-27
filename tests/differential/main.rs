@@ -4,13 +4,14 @@
 mod generate;
 mod harness;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use equatorium::{
-    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Compiled, DictColumn, Engine,
-    Error, Expr, Literal, Mode, NumType, Plan, Pred, Reference, ResultSet, Value, Vectorised, bind,
+    Aggregate, Asterism, Backend, BoundAgg, BoundExpr, BoundPred, CmpOp, Column, Compiled,
+    DictColumn, Engine, Error, Expr, Literal, Mode, NumType, Plan, Pred, Query, Reference,
+    ResultSet, Table, Value, Vectorised, bind,
 };
-use generate::Case;
+use generate::{Case, Levels};
 use harness::{Generator, assert_agrees, check};
 
 const SEEDS: std::ops::Range<u64> = 0..2000;
@@ -1094,6 +1095,195 @@ fn generated_stars_cover_the_edges() {
     // a null foreign key; an empty dimension; an attribute in a filter, aggregated and as a
     // key; a dimension's key read; two dimensions in one query; a null attribute key.
     assert_eq!(seen.len(), 14, "only generated: {seen:#?}");
+}
+
+#[test]
+fn vectorised_agrees_with_reference_on_hierarchies() {
+    assert_agrees(&Vectorised, Case::hierarchy, SEEDS);
+}
+
+#[test]
+fn compiled_agrees_with_reference_on_hierarchies() {
+    assert_agrees(&Compiled, Case::hierarchy, SEEDS);
+}
+
+/// A column's value at a row of its own table.
+fn value_at(table: &Table, column: usize, row: usize) -> Value {
+    match table.column(column) {
+        _ if !table.is_valid(column, row) => Value::Null,
+        Column::I64(v) => Value::I64(v[row]),
+        Column::F64(v) => Value::F64(v[row]),
+        Column::Dict(d) => Value::Str(d.values()[d.codes()[row] as usize].clone()),
+    }
+}
+
+/// Of each pair of neighbouring levels, the two members of `d0` that break the dependency,
+/// if some do: the check written again, plainly.
+fn breaks(table: &Asterism, levels: &[String]) -> Option<[usize; 2]> {
+    let dimension = table.dimension("d0").expect("generated");
+    let column = |name: &str| dimension.index_of(&name["d0.".len()..]).expect("a level");
+    for pair in levels.windows(2) {
+        let (coarser, finer) = (column(&pair[0]), column(&pair[1]));
+        let mut above: HashMap<String, (Value, usize)> = HashMap::new();
+        for row in 0..dimension.rows() {
+            let value = value_at(dimension, finer, row);
+            if value == Value::Null {
+                continue;
+            }
+            let coarse = value_at(dimension, coarser, row);
+            match above.get(&format!("{value:?}")) {
+                Some((seen, first)) if *seen != coarse => return Some([*first, row]),
+                Some(_) => {}
+                None => {
+                    above.insert(format!("{value:?}"), (coarse, row));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn a_hierarchy_is_refused_exactly_where_members_break_it() {
+    let mut refused = 0;
+    for seed in SEEDS {
+        let Levels { table, levels, broken, .. } = generate::levels(seed, true);
+        let names: Vec<&str> = levels.iter().map(String::as_str).collect();
+        let expected = breaks(&table, &levels);
+        assert_eq!(broken, expected.is_some(), "seed {seed}: the generator broke it or not");
+        match table.with_hierarchy("h", &names) {
+            Ok(_) => assert_eq!(expected, None, "seed {seed}: accepted"),
+            Err(Error::NotAHierarchy { rows, .. }) => {
+                assert_eq!(Some(rows), expected, "seed {seed}: refused");
+                refused += 1;
+            }
+            Err(e) => panic!("seed {seed}: {e}"),
+        }
+    }
+    assert!(refused * 4 >= SEEDS.end as usize, "only {refused} refused");
+}
+
+/// The finer result folded into the coarser, through the dependency the check guarantees:
+/// counts and sums added, minima and maxima of minima and maxima (Gray et al. 1997, section
+/// 5: distributive aggregates). A null group at the finer level may lie under several
+/// values above, so its rows are taken from the result grouped by both levels.
+#[test]
+fn a_finer_result_folds_into_the_coarser_one() {
+    fn add(a: &Value, b: &Value, combine: fn(i64, i64) -> i64) -> Value {
+        match (a, b) {
+            (Value::Null, v) | (v, Value::Null) => v.clone(),
+            (Value::I64(a), Value::I64(b)) => Value::I64(combine(*a, *b)),
+            _ => unreachable!("integer aggregates"),
+        }
+    }
+    let mut folded = 0;
+    for seed in SEEDS {
+        let Case { table, query } = Case::hierarchy(seed);
+        let levels = table.hierarchy("d0.h").expect("declared").to_vec();
+        let dimension = table.dimension("d0").expect("generated");
+        let column = |name: &str| dimension.index_of(&name["d0.".len()..]).expect("a level");
+        let aggregates = [Aggregate::Count, Aggregate::Sum("measure".into())]
+            .into_iter()
+            .chain([Aggregate::Min("measure".into()), Aggregate::Max("measure".into())]);
+        let aggregates: Vec<Aggregate> = aggregates.collect();
+        let run = |keys: &[&String]| {
+            let query = Query {
+                filter: query.filter.clone(),
+                group_by: keys.iter().map(|k| k.to_string()).collect(),
+                aggregates: aggregates.clone(),
+            };
+            match bind(&table, &query) {
+                Ok(plan) => Some(Reference.execute(&table, &plan).unwrap().rows()),
+                Err(Error::Overflow(_)) => None,
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+        };
+        for pair in levels.windows(2) {
+            let (coarser, finer) = (&pair[0], &pair[1]);
+            let (Some(expected), Some(fine), Some(both)) =
+                (run(&[coarser]), run(&[finer]), run(&[coarser, finer]))
+            else {
+                continue;
+            };
+            let mut above = HashMap::new();
+            for row in 0..dimension.rows() {
+                let value = value_at(dimension, column(finer), row);
+                above.insert(format!("{value:?}"), value_at(dimension, column(coarser), row));
+            }
+            let rows = fine.into_iter().filter(|row| row[0] != Value::Null).map(|row| {
+                let coarse = above[&format!("{:?}", row[0])].clone();
+                [vec![coarse], row[1..].to_vec()].concat()
+            });
+            let nulls = both.into_iter().filter(|row| row[1] == Value::Null);
+            let nulls = nulls.map(|row| [vec![row[0].clone()], row[2..].to_vec()].concat());
+            let mut found: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for row in rows.chain(nulls) {
+                let combines: [fn(i64, i64) -> i64; 4] =
+                    [|a, b| a + b, |a, b| a + b, i64::min, i64::max];
+                match found.get_mut(&format!("{:?}", row[0])) {
+                    None => {
+                        found.insert(format!("{:?}", row[0]), row);
+                    }
+                    Some(sum) => {
+                        for (i, combine) in combines.into_iter().enumerate() {
+                            sum[i + 1] = add(&sum[i + 1], &row[i + 1], combine);
+                        }
+                    }
+                }
+            }
+            let expected: BTreeMap<String, Vec<Value>> =
+                expected.into_iter().map(|row| (format!("{:?}", row[0]), row)).collect();
+            assert_eq!(found, expected, "seed {seed}: {finer} into {coarser}");
+            folded += 1;
+        }
+    }
+    assert!(folded >= SEEDS.end as usize, "only {folded} pairs folded");
+}
+
+#[test]
+fn generated_hierarchies_cover_the_edges() {
+    let mut seen = BTreeSet::new();
+    for seed in SEEDS {
+        let Case { table, query } = Case::hierarchy(seed);
+        let levels = table.hierarchy("d0.h").expect("declared");
+        let dimension = table.dimension("d0").expect("generated");
+        let column = |name: &str| dimension.index_of(&name["d0.".len()..]).expect("a level");
+        seen.insert(format!("{} levels", levels.len()));
+        if levels.last().is_some_and(|l| l == "d0.key") {
+            seen.insert("the key the finest level".to_owned());
+        }
+        for level in levels {
+            seen.insert(format!("{:?} level", dimension.column(column(level)).data_type()));
+        }
+        if dimension.rows() == 0 || dimension.rows() == 1 && !dimension.is_valid(0, 0) {
+            seen.insert("no members".to_owned());
+        }
+        for pair in levels.windows(2) {
+            let (coarser, finer) = (column(&pair[0]), column(&pair[1]));
+            let mut under_null = BTreeSet::new();
+            for row in 0..dimension.rows() {
+                match (dimension.is_valid(finer, row), dimension.is_valid(coarser, row)) {
+                    (false, _) => {
+                        under_null.insert(format!("{:?}", value_at(dimension, coarser, row)));
+                    }
+                    (true, false) => {
+                        seen.insert("a value under a null".to_owned());
+                    }
+                    (true, true) => {}
+                }
+            }
+            if under_null.len() > 1 {
+                seen.insert("a null under two values".to_owned());
+            }
+        }
+        let keys = &query.group_by;
+        if keys.len() > 1 && keys.iter().zip(levels).all(|(k, l)| k == l) {
+            seen.insert("a chain of levels grouped".to_owned());
+        }
+    }
+    // One to four levels; the key the finest; integer and string levels; no members; a
+    // value under a null; a null under two values; a chain grouped.
+    assert_eq!(seen.len(), 11, "only generated: {seen:#?}");
 }
 
 fn columns_of(pred: &BoundPred, columns: &mut Vec<usize>) {

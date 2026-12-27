@@ -13,6 +13,16 @@ pub enum Error {
     DuplicateDimension(String),
     /// A dimension's key that is null or not unique.
     InvalidKey(String),
+    /// A hierarchy declared wrongly: no levels, a level twice or outside its dimension, or
+    /// a name already taken.
+    InvalidHierarchy(String),
+    /// Two members, at `rows` of their dimension's table, share a value at level `finer`
+    /// and differ at the level above it, `coarser`.
+    NotAHierarchy {
+        finer: String,
+        coarser: String,
+        rows: [usize; 2],
+    },
     /// A string column has more distinct values than a `u32` code can name.
     TooManyStrings,
     Overflow(String),
@@ -34,6 +44,11 @@ impl fmt::Display for Error {
             }
             Error::DuplicateDimension(name) => write!(f, "duplicate dimension `{name}`"),
             Error::InvalidKey(msg) => write!(f, "invalid key: {msg}"),
+            Error::InvalidHierarchy(msg) => write!(f, "invalid hierarchy {msg}"),
+            Error::NotAHierarchy { finer, coarser, rows: [a, b] } => write!(
+                f,
+                "rows {a} and {b} share a value of `{finer}` but not of `{coarser}` above it"
+            ),
             Error::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
             Error::TooManyStrings => write!(f, "more than u32::MAX distinct strings in a column"),
             Error::Overflow(what) => write!(f, "integer overflow in {what}"),
