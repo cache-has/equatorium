@@ -121,8 +121,10 @@ impl Loop {
         // (`hash-key`, `multiword`). Without a filter, where every row is collected and no
         // offsets are written, from 32 MB 0.64 to 0.90 of the time with a sum and 0.38 to
         // 0.86 with three states; with only a count it lost at 32 MB (`nofilter`, `nd`).
+        // With three words or four it paid only up to 3M members and lost from 10M, up to
+        // 1.10 of the time at half passing (`wide`).
         let bytes = read_through_one_dimension(asterism, plan);
-        let numbered = key.is_some()
+        let numbered = key.is_some_and(|key| indexes_array(key) || key.layout().width() <= 2)
             && match plan.filter {
                 Some(_) => bytes >= 48_000_000,
                 None => row.group_words() > 1 && bytes >= 32_000_000,
@@ -564,6 +566,15 @@ mod tests {
                         .collect(),
                 ),
             ),
+            // The same in the dimension, so a key of three words reads two through it.
+            (
+                "spread",
+                Column::I64(
+                    (0..rows)
+                        .map(|row| (row % 7).wrapping_mul(0x94D0_49BB_1331_11EB_u64 as i64))
+                        .collect(),
+                ),
+            ),
         ];
         // The same with nulls in every column: scattered, in runs, or all but a few rows.
         let with_nulls = columns.iter().cloned().enumerate().map(|(i, (name, column))| {
@@ -618,7 +629,7 @@ mod tests {
             (Asterism::from(Table::with_nulls(with_nulls.collect()).unwrap()), false),
             (star, true),
         ];
-        let keys: [&[&str]; 9] = [
+        let keys: [&[&str]; 10] = [
             &[],
             &["string"],
             &["string", "many"],
@@ -628,6 +639,7 @@ mod tests {
             &["integer", "other", "filter"],
             &["wide"],
             &["string", "wide", "many"],
+            &["wide", "spread", "many"],
         ];
         // The filters and aggregates, with their columns named by `name`.
         let parts = |name: &dyn Fn(&str) -> String| {
