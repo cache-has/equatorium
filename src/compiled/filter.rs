@@ -47,7 +47,7 @@ pub enum Expression {
 }
 
 impl Expression {
-    fn of(expr: &BoundExpr, columns: &mut Columns, literals: &mut Vec<i64>) -> Self {
+    pub fn of(expr: &BoundExpr, columns: &mut Columns, literals: &mut Vec<i64>) -> Self {
         match expr {
             BoundExpr::ColumnI64(col) => Expression::Column(columns.index_of(*col, Kind::I64)),
             BoundExpr::ColumnF64(col) => Expression::Column(columns.index_of(*col, Kind::F64)),
@@ -70,7 +70,29 @@ impl Expression {
         }
     }
 
-    fn emit_literals_after(
+    /// The columns it reads, once or more.
+    pub fn columns(&self, columns: &mut Vec<usize>) {
+        match self {
+            Expression::Column(column) => columns.push(*column),
+            Expression::Literal(_) => {}
+            Expression::Arith(_, _, x, y) => {
+                x.columns(columns);
+                y.columns(columns);
+            }
+            Expression::ToF64(x) => x.columns(columns),
+        }
+    }
+
+    pub fn has_literal(&self) -> bool {
+        match self {
+            Expression::Column(_) => false,
+            Expression::Literal(_) => true,
+            Expression::Arith(_, _, x, y) => x.has_literal() || y.has_literal(),
+            Expression::ToF64(x) => x.has_literal(),
+        }
+    }
+
+    pub fn emit_literals_after(
         &self,
         b: &mut FunctionBuilder,
         literals: ir::Value,
@@ -91,8 +113,9 @@ impl Expression {
         }
     }
 
-    /// Integer operations wrap: `bind` proved that none overflows on this table.
-    fn emit(
+    /// Integer operations wrap: `bind` proved that none overflows on this table, on the
+    /// rows with values.
+    pub fn emit(
         &self,
         b: &mut FunctionBuilder,
         value_of: &mut impl FnMut(&mut FunctionBuilder, usize) -> ir::Value,
@@ -147,22 +170,11 @@ impl Condition {
 
     /// The columns a comparison reads.
     fn compared(&self, columns: &mut Vec<usize>) {
-        fn expr(node: &Expression, columns: &mut Vec<usize>) {
-            match node {
-                Expression::Column(column) => columns.push(*column),
-                Expression::Literal(_) => {}
-                Expression::Arith(_, _, x, y) => {
-                    expr(x, columns);
-                    expr(y, columns);
-                }
-                Expression::ToF64(x) => expr(x, columns),
-            }
-        }
         match self {
             Condition::Compare { column, .. } => columns.push(*column),
             Condition::Computed { left, right, .. } => {
-                expr(left, columns);
-                expr(right, columns);
+                left.columns(columns);
+                right.columns(columns);
             }
             _ => unreachable!("only a comparison is asked"),
         }

@@ -25,7 +25,7 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 use std::time::{Duration, Instant};
 
-use crate::{Asterism, Backend, BoundAgg, Error, Plan, ResultSet};
+use crate::{Asterism, Backend, Error, Plan, ResultSet};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use key::{Key, Layout};
@@ -234,9 +234,7 @@ impl Codes {
                 })
             }
         };
-        finished.map_err(|state| {
-            Error::Overflow(format!("sum({})", asterism.name(row.column_of(state))))
-        })?;
+        finished.map_err(|state| Error::Overflow(row.label_of(state).to_owned()))?;
         let count = groups.len() / group_words;
         let passed = groups.chunks_exact(group_words).map(|group| group[COUNT] as usize).sum();
         let columns: Vec<_> =
@@ -314,11 +312,9 @@ fn get_or_compile<'a, K: Eq + Hash, V>(
 }
 
 /// This backend covers every plan whose aggregates need at most 64 states: one for each
-/// different aggregate, counts aside, and one counting the values of each column with nulls.
+/// different aggregate, counts aside, and one counting the values of each measure that
+/// reads columns with nulls.
 pub fn supported(plan: &Plan, asterism: &Asterism) -> Result<Row, Error> {
-    if plan.aggs.iter().filter_map(BoundAgg::measure).any(|m| m.column().is_none()) {
-        return Err(unsupported("a measure over an expression"));
-    }
     Row::of(plan, asterism).ok_or_else(|| unsupported("the aggregates need over 64 states"))
 }
 

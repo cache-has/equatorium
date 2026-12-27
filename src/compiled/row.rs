@@ -7,7 +7,7 @@ use cranelift::prelude::*;
 
 use super::aggregates::{Output, State, StateCode, results, states};
 use super::columns::{Columns, Kind, LoadedColumns};
-use super::filter::Condition;
+use super::filter::{Condition, Expression};
 use crate::result::Cell;
 use crate::{Asterism, Plan};
 
@@ -18,6 +18,8 @@ pub struct Row {
     pub columns: Vec<usize>,
     pub literals: Vec<i64>,
     outputs: Vec<Output>,
+    /// Of each aggregate, its label in the plan's output.
+    labels: Vec<String>,
 }
 
 /// What generated code fixes about them. Code serves any plan of the same shape,
@@ -31,6 +33,10 @@ pub struct RowShape {
     /// its members.
     pub through: Vec<bool>,
     condition: Condition,
+    /// How many of the literals are the filter's; the measures' follow.
+    filter_literals: usize,
+    /// Each value an aggregate takes, once.
+    measures: Vec<Expression>,
     states: Vec<State>,
     /// Whether the loop goes on to the next row as soon as one fails. That is a branch to
     /// guess, and saves finding the group and updating it.
@@ -49,15 +55,27 @@ impl Row {
     /// `None` if there are too many different aggregates.
     pub fn of(plan: &Plan, asterism: &Asterism) -> Option<Self> {
         let mut columns = Columns::default();
-        let (condition, literals) = Condition::new(plan, asterism, &mut columns);
-        let (states, outputs) = states(plan, asterism, &mut columns)?;
+        let (condition, mut literals) = Condition::new(plan, asterism, &mut columns);
+        let filter_literals = literals.len();
+        let (measures, states, outputs) = states(plan, asterism, &mut columns, &mut literals)?;
         let Columns { in_table, kinds } = columns;
         let nullable = in_table.iter().map(|&col| asterism.has_nulls(col)).collect();
         let through = in_table.iter().map(|&col| asterism.positions(col).is_some()).collect();
         let (skips, split, numbered) = (false, false, false);
-        let shape =
-            RowShape { kinds, nullable, through, condition, states, skips, split, numbered };
-        Some(Self { shape, columns: in_table, literals, outputs })
+        let shape = RowShape {
+            kinds,
+            nullable,
+            through,
+            condition,
+            filter_literals,
+            measures,
+            states,
+            skips,
+            split,
+            numbered,
+        };
+        let labels = plan.output[plan.keys.len()..].to_vec();
+        Some(Self { shape, columns: in_table, literals, outputs, labels })
     }
 
     /// The results of a group, in the order of the plan, from its count and states.
@@ -65,9 +83,16 @@ impl Row {
         results(&self.outputs, &self.shape.states, group)
     }
 
-    /// The column of the table that a state is of.
-    pub fn column_of(&self, state: usize) -> usize {
-        self.columns[self.shape.states[state].column]
+    /// The label of an aggregate that a state is of.
+    pub fn label_of(&self, state: usize) -> &str {
+        let of = |output: &Output| match *output {
+            Output::State(i, values) | Output::Average(i, values) => {
+                i == state || values == Some(state)
+            }
+            Output::Count => false,
+        };
+        let aggregate = self.outputs.iter().position(of).expect("every state has an aggregate");
+        &self.labels[aggregate]
     }
 }
 
@@ -97,6 +122,10 @@ pub struct RowCode<'a> {
     /// Loaded again at the start of each loop that collects rows, with `Fresh`.
     columns: RefCell<LoadedColumns<'a>>,
     literals: RefCell<Vec<ir::Value>>,
+    measures: &'a [Expression],
+    /// Of each measure.
+    measure_literals: RefCell<Vec<Vec<ir::Value>>>,
+    filter_literals: usize,
     states: StateCode<'a>,
     skips: bool,
 }
@@ -213,7 +242,11 @@ impl<'a> RowCode<'a> {
         literals: ir::Value,
         one_group: bool,
     ) -> Self {
+        let measure_literals = emit_measure_literals(b, shape, literals);
         Self {
+            measures: &shape.measures,
+            measure_literals: RefCell::new(measure_literals),
+            filter_literals: shape.filter_literals,
             condition: &shape.condition,
             columns: RefCell::new(LoadedColumns::new(
                 b,
@@ -222,7 +255,7 @@ impl<'a> RowCode<'a> {
                 columns,
             )),
             literals: RefCell::new(shape.condition.emit_literals(b, literals)),
-            states: StateCode::new(b, &shape.states, one_group),
+            states: StateCode::new(b, &shape.states, &shape.measures, one_group),
             skips: shape.skips,
         }
     }
@@ -373,6 +406,13 @@ impl<'a> RowCode<'a> {
         if let Some((fresh, at_start)) = fresh {
             let columns = fresh.load(b, Kept::Columns);
             self.columns.borrow_mut().reload(b, columns);
+            // Only the taking loop reads them; loaded before the batches, they would be
+            // carried through the other loops.
+            if self.measures.iter().any(Expression::has_literal) {
+                let literals = fresh.load(b, Kept::Literals);
+                *self.measure_literals.borrow_mut() =
+                    measure_literals_at(b, self.measures, self.filter_literals, literals);
+            }
             at_start(b, Start::Taking);
         }
         let own_batch = own(b);
@@ -434,13 +474,64 @@ impl<'a> RowCode<'a> {
         row: &FilteredRow,
         old: &[ir::Value],
     ) -> (Vec<ir::Value>, Option<ir::Value>) {
-        let value_of = |b: &mut FunctionBuilder, column: usize| {
+        let column_of = |b: &mut FunctionBuilder, column: usize| {
             row.values[column]
                 .unwrap_or_else(|| self.columns.borrow().emit_value(b, column, row.at))
         };
         let valid_of = |b: &mut FunctionBuilder, column: usize| {
             row.valid[column].unwrap_or_else(|| self.columns.borrow().emit_valid(b, column, row.at))
         };
-        self.states.update(b, row.passes, value_of, valid_of, old)
+        // Each measure once a row, however many states read it.
+        let values = RefCell::new(vec![None; self.measures.len()]);
+        let value_of = |b: &mut FunctionBuilder, measure: usize| {
+            if let Some(value) = values.borrow()[measure] {
+                return value;
+            }
+            let literals = self.measure_literals.borrow();
+            let mut literals = literals[measure].iter().copied();
+            let mut column = |b: &mut FunctionBuilder, column| column_of(b, column);
+            let value = self.measures[measure].emit(b, &mut column, &mut literals);
+            values.borrow_mut()[measure] = Some(value);
+            value
+        };
+        let measure_valid = |b: &mut FunctionBuilder, measure: usize| {
+            let mut read = vec![];
+            self.measures[measure].columns(&mut read);
+            read.sort_unstable();
+            read.dedup();
+            let valid: Vec<_> = read.into_iter().filter_map(|column| valid_of(b, column)).collect();
+            valid.into_iter().reduce(|all, valid| b.ins().band(all, valid))
+        };
+        self.states.update(b, row.passes, value_of, measure_valid, old)
     }
+}
+
+/// Before the loop: loads each measure's literals, after the filter's in the list at
+/// `literals`.
+fn emit_measure_literals(
+    b: &mut FunctionBuilder,
+    shape: &RowShape,
+    literals: ir::Value,
+) -> Vec<Vec<ir::Value>> {
+    if !shape.measures.iter().any(Expression::has_literal) {
+        return vec![vec![]; shape.measures.len()];
+    }
+    measure_literals_at(b, &shape.measures, shape.filter_literals, literals)
+}
+
+fn measure_literals_at(
+    b: &mut FunctionBuilder,
+    measures: &[Expression],
+    after: usize,
+    literals: ir::Value,
+) -> Vec<Vec<ir::Value>> {
+    let start = b.ins().iadd_imm_s(literals, (after * size_of::<i64>()) as i64);
+    let mut loaded = vec![];
+    let mut ends = vec![];
+    for measure in measures {
+        measure.emit_literals_after(b, start, &mut loaded);
+        ends.push(loaded.len());
+    }
+    let starts = [0].into_iter().chain(ends.iter().copied());
+    starts.zip(&ends).map(|(from, &to)| loaded[from..to].to_vec()).collect()
 }

@@ -79,6 +79,12 @@ fn vectorised_agrees_with_reference_on_measures() {
 }
 
 #[test]
+fn compiled_agrees_with_reference_on_measures() {
+    assert_agrees(&Compiled, Case::measures, SEEDS);
+    assert_agrees(&Compiled, Case::star_measures, SEEDS);
+}
+
+#[test]
 fn vectorised_agrees_with_reference_on_stars() {
     assert_agrees(&Vectorised, Case::star, SEEDS);
 }
@@ -166,7 +172,7 @@ fn vectorised_agrees_with_reference_on_sums_by_mixed_columns() {
 fn an_engine_agrees_with_reference_in_every_mode() {
     let engine = Engine::new().unwrap();
     let mut chosen = BTreeSet::new();
-    let shapes: [Generator; 7] = [
+    let shapes: [Generator; 9] = [
         Case::any_filter,
         Case::sum_by_strings,
         Case::sum_by_mixed,
@@ -174,11 +180,13 @@ fn an_engine_agrees_with_reference_in_every_mode() {
         Case::expressions,
         Case::nulls,
         Case::star,
+        Case::measures,
+        Case::star_measures,
     ];
     for seed in SEEDS {
         for (shape, generate) in shapes.into_iter().enumerate() {
-            // Each shape takes every seventh seed, to keep the test short.
-            if seed % 7 != shape as u64 {
+            // Each shape takes every ninth seed, to keep the test short.
+            if seed % 9 != shape as u64 {
                 continue;
             }
             let Case { table, query } = generate(seed);
@@ -1410,7 +1418,7 @@ fn folding_agrees_with_reference() {
     let engine = Engine::new().unwrap();
     let mut seen = BTreeSet::new();
     for seed in SEEDS {
-        for generate in [Case::star as Generator, Case::hierarchy] {
+        for generate in [Case::star as Generator, Case::star_measures, Case::hierarchy] {
             let Case { table, query } = generate(seed);
             let coarse = generate::coarser(seed, &table, &query);
             let (finer_plan, plan) = match (bind(&table, &query), bind(&table, &coarse)) {

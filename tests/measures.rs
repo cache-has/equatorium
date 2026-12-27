@@ -2,11 +2,11 @@
 //! harness reaches rarely or that need a value it does not generate.
 
 use equatorium::{
-    Aggregate, ArithOp, Asterism, Backend, Column, Engine, Error, Expr, Literal, Mode, Query,
-    Reference, ResultSet, Table, Value, Vectorised, bind,
+    Aggregate, ArithOp, Asterism, Backend, Column, Compiled, Engine, Error, Expr, Literal, Mode,
+    Query, Reference, ResultSet, Table, Value, Vectorised, bind,
 };
 
-const BACKENDS: [&dyn Backend; 2] = [&Reference, &Vectorised];
+const BACKENDS: [&dyn Backend; 3] = [&Reference, &Vectorised, &Compiled];
 
 /// Every backend's result, which must agree with `Reference`'s.
 fn run(table: &Asterism, query: Query) -> Result<ResultSet, Error> {
@@ -82,15 +82,16 @@ fn a_measure_is_null_where_a_column_it_reads_is() {
 
 #[test]
 fn a_sum_does_not_see_what_an_expression_makes_of_a_null() {
-    // On row 1, `b` is null and its slot 0, so `a + b + 1` there would be i64::MAX + 1:
-    // the row is skipped, and the sum is of row 0 alone.
+    // On row 1, `b` is null and its slot 0, so `a + b + 1` there would wrap to i64::MIN,
+    // which added to row 0's -10 would overflow: the row is skipped, and the sum is of
+    // row 0 alone.
     let table = one_table(vec![
-        ("a", Column::I64(vec![i64::MAX, i64::MAX]), None),
+        ("a", Column::I64(vec![-10, i64::MAX]), None),
         ("b", Column::I64(vec![-1, -5]), Some(vec![true, false])),
     ]);
     let measure = arith(ArithOp::Add, arith(ArithOp::Add, col("a"), col("b")), int(1));
     let found = run(&table, Query::new().aggregate(Aggregate::Sum(measure))).unwrap();
-    assert_eq!(found.rows(), [vec![Value::I64(i64::MAX)]]);
+    assert_eq!(found.rows(), [vec![Value::I64(-10)]]);
 }
 
 #[test]
@@ -167,4 +168,19 @@ fn a_measure_over_an_expression_folds() {
     let folded = engine.fold(&table, &plan, &finer_plan, &fine).unwrap();
     assert_eq!(folded.result, Reference.execute(&table, &plan).unwrap());
     assert_eq!(folded.result.rows()[0][1], Value::I64(80));
+}
+
+#[test]
+fn a_float_sum_does_not_see_the_nan_an_expression_makes_of_nulls() {
+    // On row 1 both are null and their slots 0, so `a / b` there would be NaN.
+    let table = one_table(vec![
+        ("a", Column::I64(vec![3, 0]), Some(vec![true, false])),
+        ("b", Column::I64(vec![2, 0]), Some(vec![true, false])),
+    ]);
+    let quotient = arith(ArithOp::Div, col("a"), col("b"));
+    let query = Query::new()
+        .aggregate(Aggregate::Sum(quotient.clone()))
+        .aggregate(Aggregate::Avg(quotient));
+    let found = run(&table, query).unwrap();
+    assert_eq!(found.rows(), [vec![Value::F64(1.5), Value::F64(1.5)]]);
 }

@@ -145,8 +145,8 @@ impl Engine {
     }
 
     fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
-        // An aggregate takes at most two states, its own and a count of its column's values
-        // where the column has nulls, so up to 32 of them are always supported.
+        // An aggregate takes at most two states, its own and a count of its measure's
+        // values where it reads nulls, so up to 32 of them are always supported.
         if plan.aggs.len() > 32 && supported(plan, asterism).is_err() {
             return interpret(asterism, plan);
         }

@@ -2,9 +2,11 @@
 //! many rows passed, then one state per sum, minimum and maximum. An average is a sum of
 //! floats, divided by the count in the end.
 //!
-//! A column with nulls adds a state that counts its values, with which a group of none
-//! gives a null and an average divides. A null row holds 0, which changes no sum, so only
-//! minima, maxima and the counts of values look at whether a row has one.
+//! A state is of a measure: a column, or an expression over columns. A measure that reads
+//! columns with nulls adds a state that counts its values, with which a group of none
+//! gives a null and an average divides. A null row of a column holds 0, which changes no
+//! sum, so only minima, maxima and the counts of values look at whether a row has one;
+//! an expression computed from a null's 0 can be anything, so its sums look too.
 //!
 //! Every state starts as 0, and a row that fails adds 0 to a sum. For a minimum or
 //! maximum to have a neutral 0 too, its state is not the value but a form of it: an
@@ -14,16 +16,16 @@
 use cranelift::codegen::ir;
 use cranelift::prelude::*;
 
-use super::columns::{self, Columns};
+use super::columns::Columns;
+use super::filter::Expression;
 use crate::result::Cell;
 use crate::{Asterism, BoundAgg, NumType, Plan, Value};
 
-/// What generated code fixes about a state. The column is an index into the plan's
-/// `Columns`.
+/// What generated code fixes about a state. The measure is an index into the row's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct State {
     kind: Kind,
-    pub column: usize,
+    pub measure: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,11 +33,11 @@ enum Kind {
     Sum,
     Min,
     Max,
-    /// The sum of the values as floats, of either type of column.
-    FloatSum(columns::Kind),
+    /// The sum of the values as floats, of either type of measure.
+    FloatSum(NumType),
     FloatMin,
     FloatMax,
-    /// How many rows that pass have a value in the column.
+    /// How many rows that pass have a value in every column the measure reads.
     Values,
 }
 
@@ -48,54 +50,55 @@ pub enum Output {
     Average(usize, Option<usize>),
 }
 
-/// The states that the aggregates of a plan need, each once, and an output for each
-/// aggregate. `None` if there are more states than the bits that tell which overflowed.
+/// The measures and states that the aggregates of a plan need, each once, and an output
+/// for each aggregate; the measures' literals are added to `literals`. Two measures are
+/// one only if their literals are the same too. `None` if there are more states than the
+/// bits that tell which overflowed.
 pub fn states(
     plan: &Plan,
     asterism: &Asterism,
     columns: &mut Columns,
-) -> Option<(Vec<State>, Vec<Output>)> {
-    let mut states = vec![];
-    let mut state_of = |kind, col, ty| {
-        let ty = match ty {
-            NumType::I64 => columns::Kind::I64,
-            NumType::F64 => columns::Kind::F64,
+    literals: &mut Vec<i64>,
+) -> Option<(Vec<Expression>, Vec<State>, Vec<Output>)> {
+    let (mut bound, mut measures, mut states) = (vec![], vec![], vec![]);
+    let mut outputs = Vec::with_capacity(plan.aggs.len());
+    for agg in &plan.aggs {
+        let Some(measure) = agg.measure() else {
+            outputs.push(Output::Count);
+            continue;
         };
+        let kind = match (agg, measure.ty()) {
+            (BoundAgg::Sum(_), NumType::I64) => Kind::Sum,
+            (BoundAgg::Min(_), NumType::I64) => Kind::Min,
+            (BoundAgg::Max(_), NumType::I64) => Kind::Max,
+            (BoundAgg::Sum(_), NumType::F64) => Kind::FloatSum(NumType::F64),
+            (BoundAgg::Min(_), NumType::F64) => Kind::FloatMin,
+            (BoundAgg::Max(_), NumType::F64) => Kind::FloatMax,
+            (BoundAgg::Avg(_), ty) => Kind::FloatSum(ty),
+            (BoundAgg::Count, _) => unreachable!("a count has no measure"),
+        };
+        let at = bound.iter().position(|&known| known == measure).unwrap_or_else(|| {
+            bound.push(measure);
+            measures.push(Expression::of(measure, columns, literals));
+            measures.len() - 1
+        });
         let mut place = |state: State| {
             states.iter().position(|known| *known == state).unwrap_or_else(|| {
                 states.push(state);
                 states.len() - 1
             })
         };
-        let column = columns.index_of(col, ty);
-        let values = asterism.has_nulls(col).then(|| place(State { kind: Kind::Values, column }));
-        (place(State { kind, column }), values)
-    };
-    let state = |(state, values)| Output::State(state, values);
-    let average = |(state, values)| Output::Average(state, values);
-    let outputs = plan.aggs.iter().map(|agg| {
-        let Some(measure) = agg.measure() else { return Output::Count };
-        let col = measure.column().expect("`supported` refuses a measure over an expression");
-        match (agg, measure.ty()) {
-            (BoundAgg::Count, _) => unreachable!("a count has no measure"),
-            (BoundAgg::Sum(_), ty @ NumType::I64) => state(state_of(Kind::Sum, col, ty)),
-            (BoundAgg::Min(_), ty @ NumType::I64) => state(state_of(Kind::Min, col, ty)),
-            (BoundAgg::Max(_), ty @ NumType::I64) => state(state_of(Kind::Max, col, ty)),
-            (BoundAgg::Sum(_), ty @ NumType::F64) => {
-                state(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
-            }
-            (BoundAgg::Min(_), ty @ NumType::F64) => state(state_of(Kind::FloatMin, col, ty)),
-            (BoundAgg::Max(_), ty @ NumType::F64) => state(state_of(Kind::FloatMax, col, ty)),
-            (BoundAgg::Avg(_), ty @ NumType::I64) => {
-                average(state_of(Kind::FloatSum(columns::Kind::I64), col, ty))
-            }
-            (BoundAgg::Avg(_), ty @ NumType::F64) => {
-                average(state_of(Kind::FloatSum(columns::Kind::F64), col, ty))
-            }
-        }
-    });
-    let outputs = outputs.collect();
-    (states.len() <= 64).then_some((states, outputs))
+        let mut read = vec![];
+        measure.columns(&mut read);
+        let nullable = read.iter().any(|&col| asterism.has_nulls(col));
+        let values = nullable.then(|| place(State { kind: Kind::Values, measure: at }));
+        let state = place(State { kind, measure: at });
+        outputs.push(match agg {
+            BoundAgg::Avg(_) => Output::Average(state, values),
+            _ => Output::State(state, values),
+        });
+    }
+    (states.len() <= 64).then_some((measures, states, outputs))
 }
 
 /// The results of a group, in the order of the plan, from its count and states.
@@ -177,11 +180,19 @@ pub struct StateCode<'a> {
     /// Whether a row that fails is masked out of the integer states, in place of a
     /// `select` for each.
     masks: bool,
+    /// Of each measure, whether it is computed, not a column: then a null row's value is
+    /// not 0, and its sums skip it too.
+    computed: Vec<bool>,
 }
 
 impl<'a> StateCode<'a> {
     /// Before the loop.
-    pub fn new(b: &mut FunctionBuilder, states: &'a [State], masks: bool) -> Self {
+    pub fn new(
+        b: &mut FunctionBuilder,
+        states: &'a [State],
+        measures: &[Expression],
+        masks: bool,
+    ) -> Self {
         let constants = states
             .iter()
             .map(|state| state.kind.constant().map(|n| b.ins().iconst(types::I64, n)))
@@ -193,6 +204,7 @@ impl<'a> StateCode<'a> {
             zero: b.ins().iconst(types::I64, 0),
             float_zero: has_float_sum.then(|| b.ins().f64const(0.0)),
             masks,
+            computed: measures.iter().map(|m| !matches!(m, Expression::Column(_))).collect(),
         }
     }
 
@@ -206,7 +218,8 @@ impl<'a> StateCode<'a> {
     }
 
     /// The count and states after a row, which changes nothing if it fails. `passes` is
-    /// missing if every row passes. `valid_of` says whether a column with nulls has a value.
+    /// missing if every row passes. `value_of` gives the value of a measure, `valid_of`
+    /// whether it has one, if it reads columns with nulls.
     /// Also a number with a bit set for each state that overflowed, if there are sums.
     pub fn update(
         &self,
@@ -239,10 +252,10 @@ impl<'a> StateCode<'a> {
             (Some(passes), None) => b.ins().select(passes, change, self.zero),
             (None, None) => change,
         };
-        // And 0 where the column is null: for the states a null's 0 would change.
-        let keep_value = |b: &mut FunctionBuilder, change, column| {
+        // And 0 where the measure is null: for the states a null's value would change.
+        let keep_value = |b: &mut FunctionBuilder, change, measure| {
             let change = keep(b, change);
-            match valid_of(b, column) {
+            match valid_of(b, measure) {
                 Some(valid) => {
                     let one = b.ins().uextend(types::I64, valid);
                     let mask = b.ins().ineg(one);
@@ -255,16 +268,21 @@ impl<'a> StateCode<'a> {
         for (i, ((state, &constant), &old)) in states.enumerate() {
             let constant = || constant.expect("a minimum or maximum has one");
             if state.kind == Kind::Values {
-                let valid = valid_of(b, state.column).expect("only a column with nulls counts");
+                let valid = valid_of(b, state.measure).expect("only a measure with nulls counts");
                 let one = b.ins().uextend(types::I64, valid);
                 let change = keep(b, one);
                 new.push(b.ins().iadd(old, change));
                 continue;
             }
-            let value = value_of(b, state.column);
+            let value = value_of(b, state.measure);
+            let computed = self.computed[state.measure];
             new.push(match state.kind {
                 Kind::Sum => {
-                    let change = keep(b, value);
+                    // Before the add: a null row's wrapped value would set a false overflow.
+                    let change = match computed {
+                        true => keep_value(b, value, state.measure),
+                        false => keep(b, value),
+                    };
                     let (sum, overflow) = b.ins().sadd_overflow(old, change);
                     // A single state needs no bit of its own, and its loop is the shortest.
                     let bit = if self.states.len() == 1 {
@@ -278,18 +296,23 @@ impl<'a> StateCode<'a> {
                 }
                 Kind::Min | Kind::Max => {
                     let form = b.ins().bxor(value, constant());
-                    let change = keep_value(b, form, state.column);
+                    let change = keep_value(b, form, state.measure);
                     b.ins().umax(old, change)
                 }
                 Kind::FloatSum(of) => {
                     let value = match of {
-                        columns::Kind::I64 => b.ins().fcvt_from_sint(types::F64, value),
-                        _ => value,
+                        NumType::I64 => b.ins().fcvt_from_sint(types::F64, value),
+                        NumType::F64 => value,
                     };
                     let zero = self.float_zero.expect("made if there is a float sum");
                     let change = match passes {
                         Some(passes) => b.ins().select(passes, value, zero),
                         None => value,
+                    };
+                    // Selected, not masked: a null row can be NaN (`a / b` of two 0s).
+                    let change = match valid_of(b, state.measure).filter(|_| computed) {
+                        Some(valid) => b.ins().select(valid, change, zero),
+                        None => change,
                     };
                     b.ins().fadd(old, change)
                 }
@@ -307,7 +330,7 @@ impl<'a> StateCode<'a> {
                     // A NaN loses against every value, as with `f64::min`.
                     let is_number = b.ins().fcmp(FloatCC::Equal, value, value);
                     let form = b.ins().select(is_number, form, self.zero);
-                    let change = keep_value(b, form, state.column);
+                    let change = keep_value(b, form, state.measure);
                     b.ins().umax(old, change)
                 }
                 Kind::Values => unreachable!("counted above"),

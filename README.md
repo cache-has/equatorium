@@ -20,7 +20,7 @@ columns have few possible combinations, and from a hash table otherwise. `Compil
 Cranelift: one loop over the rows, with the comparisons and the aggregates built into
 the instructions. It covers every plan whose sums, minima, maxima and averages need at
 most 64 states: one for each different aggregate, and one counting the values of each
-column with nulls. There are two ways to filter. One evaluates the filter without a branch
+measure that reads columns with nulls. There are two ways to filter. One evaluates the filter without a branch
 and then does the same for every row, where one that fails changes nothing. The other
 branches, and skips the rest for a row that fails. It is used when a sample shows few
 rows passing, or long runs of rows that pass or fail.
@@ -82,7 +82,10 @@ labelled `sum(price * units)`; a column name converts into one. Its arithmetic i
 typed and proved by `bind` as a filter's is; a sum over its rows is still checked
 while running. Its value is null on a row where any column it reads is null.
 `Vectorised` computes it over the whole batch, then takes the selected rows. `Compiled`
-does not yet run a measure over an expression, and returns `Error::Unsupported`.
+builds it into the update of the states, once a row however many aggregates take it;
+two measures alike but for their literals keep states of their own and share the code.
+Where a measure reads columns with nulls, its sums skip a row with any of them null, as
+an expression over a null's 0 need not be 0.
 
 All backends give the same result for a plan. A `ResultSet` holds a vector for each
 column, one entry per group; a string key holds codes into its table's strings, which it

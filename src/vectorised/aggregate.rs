@@ -95,11 +95,11 @@ impl<'a> Aggregation<'a> {
             let of_a_column = agg.measure().and_then(BoundExpr::column).is_some();
             if of_a_column && matches!(agg, BoundAgg::Sum(_) | BoundAgg::Avg(_)) {
                 // A null row holds 0, which adds nothing; an average divides by `counts`.
-                // Computed from 0s, an expression can be anything, so it is narrowed.
                 update(states, selected, &group_of)?;
                 continue;
             }
-            // Skips nulls: only the selected rows with a value.
+            // Skips nulls: only the selected rows with a value. An expression computed
+            // from a null's 0 can be anything, so its sums are narrowed too.
             let rows = selected.filter(has_value);
             let groups: Vec<usize> =
                 group_of.iter().zip(&valid).filter(|(_, valid)| **valid).map(|(&g, _)| g).collect();
@@ -171,8 +171,12 @@ fn update(
     group_of: &[usize],
     n_groups: usize,
 ) -> Result<(), Error> {
-    // A column's vector is the column itself, so its values are gathered as before.
-    fn gathered<T: Copy, U>(selected: &Selection, values: Values<T>, as_u: fn(T) -> U) -> Vec<U> {
+    // A column's vector is the column itself, borrowed.
+    fn gathered<T: Copy, U>(
+        selected: &Selection,
+        values: Values<T>,
+        as_u: impl Fn(T) -> U,
+    ) -> Vec<U> {
         match values {
             Values::Scalar(v) => (0..selected.len()).map(|_| as_u(v)).collect(),
             Values::Vector(v) => selected.gather(&v, as_u),
