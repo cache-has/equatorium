@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::hash::IntMap;
 use crate::result::Built;
 use crate::{Column, DataType, Error, Plan, Query, ResultSet, Table, Values};
 
@@ -97,7 +98,7 @@ struct Hierarchy {
 /// Of each value of a level, a row of the dimension's table that has it.
 #[derive(Debug, Clone, PartialEq)]
 enum Members {
-    I64(HashMap<i64, u32>),
+    I64(IntMap<u32>),
     /// By the level's code: codes are dense, so a vector, `u32::MAX` where no member has it.
     Str(Vec<u32>),
 }
