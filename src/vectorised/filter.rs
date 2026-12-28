@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use super::expr::{self, Values};
-use super::{Batch, Bits};
+use super::kernels::{Gather, SelectLit, SelectPairs, cmp, filled};
+use super::{Batch, Bits, Kernels};
 use crate::{BoundPred, CmpOp, NumType};
 
 /// The rows of a batch that are still wanted. `Rows` holds ascending, distinct
@@ -22,8 +23,38 @@ impl Selection {
         }
     }
 
-    /// Writes every row and steps past only those kept, so there is no branch to
-    /// mispredict (the predicated select of the X100 paper).
+    /// One past the last selected row: what a column must hold for the selection.
+    fn end(&self) -> usize {
+        match self {
+            Selection::All(n) => *n as usize,
+            Selection::Rows(rows) => rows.last().map_or(0, |&row| row as usize + 1),
+        }
+    }
+
+    /// The selection as a kernel takes it: no list for all rows.
+    fn raw(&self) -> (*const u32, u32) {
+        match self {
+            Selection::All(n) => (std::ptr::null(), *n),
+            Selection::Rows(rows) => (rows.as_ptr(), rows.len() as u32),
+        }
+    }
+
+    /// The rows a select kernel keeps.
+    ///
+    /// # Safety
+    /// `kernel` is a select of `kernels.h`, given the selection and where to write, whose
+    /// columns hold every selected row.
+    unsafe fn kept(&self, kernel: impl FnOnce(*const u32, u32, *mut u32) -> u32) -> Selection {
+        let (rows, n) = self.raw();
+        let mut out = Vec::with_capacity(n as usize);
+        let kept = kernel(rows, n, out.as_mut_ptr());
+        // SAFETY: a select writes the rows it keeps first and returns their count.
+        unsafe { out.set_len(kept as usize) };
+        Selection::Rows(out)
+    }
+
+    /// For the rare filters with no kernel: writes every row and steps past only those
+    /// kept, so there is no branch to mispredict (the predicated select of the X100 paper).
     pub(super) fn filter(&self, mut keep: impl FnMut(u32) -> bool) -> Selection {
         let mut out = vec![0; self.len()];
         let mut kept = 0;
@@ -48,12 +79,21 @@ impl Selection {
     }
 
     /// The selected values of one column, packed together.
-    pub(super) fn gather<T: Copy, U>(&self, values: &[T], convert: impl Fn(T) -> U) -> Vec<U> {
-        match self {
-            Selection::All(_) => values.iter().map(|&v| convert(v)).collect(),
-            Selection::Rows(rows) => {
-                rows.iter().map(|&row| convert(values[row as usize])).collect()
-            }
+    pub(super) fn gather<T, U>(&self, kernel: Gather<T, U>, values: &[T]) -> Vec<U> {
+        assert!(self.end() <= values.len(), "a column holds every row of its batch");
+        let (rows, n) = self.raw();
+        // SAFETY: a gather writes all `n`; `values` holds every selected row, checked above.
+        unsafe { filled(n as usize, |out, n| kernel(values.as_ptr(), rows, n, out)) }
+    }
+
+    /// The selected rows whose bit is set.
+    fn valid_rows(&self, kernels: &Kernels, bits: Bits) -> Selection {
+        assert!(bits.start + self.end() <= bits.words.len() * 64, "bits for every row");
+        // SAFETY: `words` holds the bit of every selected row, checked above.
+        unsafe {
+            self.kept(|rows, n, out| {
+                (kernels.select_valid)(bits.words.as_ptr(), bits.start, rows, n, out)
+            })
         }
     }
 }
@@ -84,28 +124,35 @@ fn with_values<'a>(batch: &Batch, pred: &BoundPred, input: &'a Selection) -> Cow
     let mut rows = Cow::Borrowed(input);
     for col in columns {
         if let Some(bits) = batch.validity(col) {
-            rows = Cow::Owned(rows.filter(|row| bits.get(row)));
+            rows = Cow::Owned(rows.valid_rows(batch.kernels, bits));
         }
     }
     rows
 }
 
 fn compare_leaf(batch: &Batch, pred: &BoundPred, input: &Selection) -> Selection {
+    let k = batch.kernels;
     match pred {
-        BoundPred::CmpI64 { col, op, value } => compare(batch.i64s(*col), *op, *value, input),
-        BoundPred::CmpF64 { col, op, value } => compare(batch.f64s(*col), *op, *value, input),
+        BoundPred::CmpI64 { col, op, value } => {
+            compare(k.select_i64[cmp(*op)], batch.i64s(*col), *value, input)
+        }
+        BoundPred::CmpF64 { col, op, value } => {
+            compare(k.select_f64[cmp(*op)], batch.f64s(*col), *value, input)
+        }
         BoundPred::CodeEq { col, code: Some(code), negated } => {
             let op = if *negated { CmpOp::Ne } else { CmpOp::Eq };
-            compare(batch.codes(*col), op, *code, input)
+            compare(k.select_code[cmp(op)], batch.codes(*col), *code, input)
         }
         BoundPred::CodeEq { code: None, negated: true, .. } => input.clone(),
         BoundPred::CodeEq { code: None, negated: false, .. } => Selection::Rows(Vec::new()),
         BoundPred::Compare { left, op, right } => match left.ty() {
             NumType::I64 => {
-                compare_values(expr::i64s(batch, left), *op, expr::i64s(batch, right), input)
+                let (a, b) = (expr::i64s(batch, left), expr::i64s(batch, right));
+                compare_values((&k.select_i64, &k.pairs_i64), a, *op, b, input)
             }
             NumType::F64 => {
-                compare_values(expr::f64s(batch, left), *op, expr::f64s(batch, right), input)
+                let (a, b) = (expr::f64s(batch, left), expr::f64s(batch, right));
+                compare_values((&k.select_f64, &k.pairs_f64), a, *op, b, input)
             }
         },
         BoundPred::And(..) | BoundPred::Or(..) | BoundPred::Not(..) => {
@@ -114,33 +161,34 @@ fn compare_leaf(batch: &Batch, pred: &BoundPred, input: &Selection) -> Selection
     }
 }
 
-/// One loop is compiled per type and operator.
-fn compare<T: PartialOrd + Copy>(
+/// The rows of `input` where `values[row] op literal`, for the kernel of that operator.
+fn compare<T: Copy>(
+    kernel: SelectLit<T>,
     values: &[T],
-    op: CmpOp,
     literal: T,
     input: &Selection,
 ) -> Selection {
-    match op {
-        CmpOp::Eq => input.filter(|row| values[row as usize] == literal),
-        CmpOp::Ne => input.filter(|row| values[row as usize] != literal),
-        CmpOp::Lt => input.filter(|row| values[row as usize] < literal),
-        CmpOp::Le => input.filter(|row| values[row as usize] <= literal),
-        CmpOp::Gt => input.filter(|row| values[row as usize] > literal),
-        CmpOp::Ge => input.filter(|row| values[row as usize] >= literal),
-    }
+    assert!(input.end() <= values.len(), "a column holds every row of its batch");
+    // SAFETY: `values` holds every selected row, checked above.
+    unsafe { input.kept(|rows, n, out| kernel(values.as_ptr(), literal, rows, n, out)) }
 }
 
 fn compare_values<T: PartialOrd + Copy>(
+    (literal, pairs): (&[SelectLit<T>; 6], &[SelectPairs<T>; 6]),
     left: Values<T>,
     op: CmpOp,
     right: Values<T>,
     input: &Selection,
 ) -> Selection {
     match (left, right) {
-        (Values::Vector(a), Values::Scalar(y)) => compare(&a, op, y, input),
-        (Values::Scalar(x), Values::Vector(b)) => compare(&b, op.flipped(), x, input),
-        (Values::Vector(a), Values::Vector(b)) => compare_pairs(&a, op, &b, input),
+        (Values::Vector(a), Values::Scalar(y)) => compare(literal[cmp(op)], &a, y, input),
+        (Values::Scalar(x), Values::Vector(b)) => compare(literal[cmp(op.flipped())], &b, x, input),
+        (Values::Vector(a), Values::Vector(b)) => {
+            assert!(input.end() <= a.len().min(b.len()), "a vector holds every row of its batch");
+            let kernel = pairs[cmp(op)];
+            // SAFETY: both vectors hold every selected row, checked above.
+            unsafe { input.kept(|rows, n, out| kernel(a.as_ptr(), b.as_ptr(), rows, n, out)) }
+        }
         // Arithmetic on literals only: the same for every row.
         (Values::Scalar(x), Values::Scalar(y)) => {
             let holds = match op {
@@ -153,24 +201,6 @@ fn compare_values<T: PartialOrd + Copy>(
             };
             if holds { input.clone() } else { Selection::Rows(Vec::new()) }
         }
-    }
-}
-
-/// Two vectors compared row by row, one loop per operator.
-fn compare_pairs<T: PartialOrd + Copy>(
-    a: &[T],
-    op: CmpOp,
-    b: &[T],
-    input: &Selection,
-) -> Selection {
-    let (a, b) = (|row: u32| a[row as usize], |row: u32| b[row as usize]);
-    match op {
-        CmpOp::Eq => input.filter(|row| a(row) == b(row)),
-        CmpOp::Ne => input.filter(|row| a(row) != b(row)),
-        CmpOp::Lt => input.filter(|row| a(row) < b(row)),
-        CmpOp::Le => input.filter(|row| a(row) <= b(row)),
-        CmpOp::Gt => input.filter(|row| a(row) > b(row)),
-        CmpOp::Ge => input.filter(|row| a(row) >= b(row)),
     }
 }
 

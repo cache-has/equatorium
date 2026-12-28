@@ -16,7 +16,11 @@ There are three backends. `Reference` runs a row at a time and is the correctnes
 oracle. `Vectorised` runs batches of 1024 rows: filters narrow a list of selected
 row positions, each selected row gets a group number, then each aggregate loops
 over the selected values. Group numbers come from an array when the group-by
-columns have few possible combinations, and from a hash table otherwise. `Compiled` generates machine code for each query with
+columns have few possible combinations, and from a hash table otherwise. Those loops are
+kernels behind a C ABI, stated in `src/vectorised/kernels.h`: one function for each type
+and operator, chosen from a table once a batch, so that kernels written in another
+language can take the place of Rust's. Without a group-by an aggregate's kernel keeps its
+state in a register for the batch. `Compiled` generates machine code for each query with
 Cranelift: one loop over the rows, with the comparisons and the aggregates built into
 the instructions. It covers every plan whose sums, minima, maxima and averages need at
 most 64 states: one for each different aggregate, and one counting the values of each

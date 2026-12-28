@@ -8,7 +8,7 @@ use cranelift::prelude::*;
 use std::ops::Range;
 
 use super::columns::{Columns, Kind};
-use crate::vectorised::{Batch, Values, f64s, gather, i64s};
+use crate::vectorised::{Batch, RUST, Values, f64s, gather, i64s};
 use crate::{ArithOp, Asterism, BoundExpr, BoundPred, CmpOp, Column, NumType, Plan};
 
 /// What generated code fixes about a filter: all but the literals and the table's columns.
@@ -413,7 +413,7 @@ pub fn passing_bits(asterism: &Asterism, filter: Option<&BoundPred>, rows: Range
             columns.sort_unstable();
             columns.dedup();
             let gathered = gather(asterism, &columns, rows.clone());
-            let batch = Batch { table: asterism.fact(), rows, gathered: &gathered };
+            let batch = Batch { table: asterism.fact(), rows, gathered: &gathered, kernels: &RUST };
             let len = batch.rows.len();
             match left.ty() {
                 NumType::I64 => mask_compared(i64s(&batch, left), *op, i64s(&batch, right), len),

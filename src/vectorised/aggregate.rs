@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use super::expr::{self, Values};
+use super::kernels::{Average, Fold, Gather, Reduce};
 use super::{Batch, Groups, Selection};
 use crate::result::Cell;
 use crate::{Asterism, BoundAgg, BoundExpr, DataType, Error, NumType, Plan, ResultSet, Value};
@@ -27,7 +28,7 @@ pub(super) struct Aggregation<'a> {
 enum States {
     I64(Vec<i64>),
     F64(Vec<f64>),
-    Avg(Vec<(f64, u64)>),
+    Avg(Vec<Average>),
 }
 
 impl<'a> Aggregation<'a> {
@@ -65,13 +66,14 @@ impl<'a> Aggregation<'a> {
     pub(super) fn consume(&mut self, batch: &Batch, selected: &Selection) -> Result<(), Error> {
         let group_of = self.assign_groups(batch, selected);
         let n_groups = self.groups.len();
+        let grouped = !self.plan.keys.is_empty();
         let labels = &self.plan.output[self.plan.keys.len()..];
         let aggregates = self.states.iter_mut().zip(&self.plan.aggs).zip(&mut self.counts);
         for ((((states, agg), counts), label), nullable) in
             aggregates.zip(labels).zip(&self.nullable)
         {
             let update = |states, selected, group_of: &[usize]| {
-                update(states, agg, label, batch, selected, group_of, n_groups)
+                update(states, agg, label, batch, selected, grouped.then_some(group_of), n_groups)
             };
             let Some(counts) = counts else {
                 update(states, selected, &group_of)?;
@@ -117,8 +119,8 @@ impl<'a> Aggregation<'a> {
             .enumerate()
             .map(|(i, &col)| {
                 let mut parts = match batch.data_type(col) {
-                    DataType::I64 => selected.gather(batch.i64s(col), |v| v),
-                    DataType::Str => selected.gather(batch.codes(col), i64::from),
+                    DataType::I64 => selected.gather(batch.kernels.gather_i64, batch.i64s(col)),
+                    DataType::Str => selected.gather(batch.kernels.gather_code, batch.codes(col)),
                     DataType::F64 => unreachable!("bind rejects float group keys"),
                 };
                 if let Some(bits) = batch.validity(col) {
@@ -149,8 +151,8 @@ impl<'a> Aggregation<'a> {
             states.iter().zip(&counts).map(move |(states, counts)| match states {
                 // Its own count is of rows, nulls too, where there are any.
                 States::Avg(v) => {
-                    let n = counts.as_ref().map_or(v[group].1, |counts| counts[group]);
-                    Cell::Average { sum: v[group].0, values: n as i64 }
+                    let n = counts.as_ref().map_or(v[group].values, |counts| counts[group]);
+                    Cell::Average { sum: v[group].sum, values: n as i64 }
                 }
                 _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => {
                     Cell::Value(Value::Null)
@@ -168,77 +170,125 @@ fn update(
     label: &str,
     batch: &Batch,
     selected: &Selection,
-    group_of: &[usize],
+    // Each selected row's group number; `None` without a group-by.
+    group_of: Option<&[usize]>,
     n_groups: usize,
 ) -> Result<(), Error> {
     // A column's vector is the column itself, borrowed.
-    fn gathered<T: Copy, U>(
+    fn gathered<T: Copy, U: Clone>(
         selected: &Selection,
         values: Values<T>,
+        kernel: Gather<T, U>,
         as_u: impl Fn(T) -> U,
     ) -> Vec<U> {
         match values {
-            Values::Scalar(v) => (0..selected.len()).map(|_| as_u(v)).collect(),
-            Values::Vector(v) => selected.gather(&v, as_u),
+            Values::Scalar(v) => vec![as_u(v); selected.len()],
+            Values::Vector(v) => selected.gather(kernel, &v),
         }
     }
-    let i64s = |e| gathered(selected, expr::i64s(batch, e), |v| v);
-    let f64s = |e| gathered(selected, expr::f64s(batch, e), |v| v);
+    let k = batch.kernels;
+    let i64s = |e| gathered(selected, expr::i64s(batch, e), k.gather_i64, |v| v);
+    let f64s = |e| gathered(selected, expr::f64s(batch, e), k.gather_f64, |v| v);
+    if let Some(group_of) = group_of {
+        assert_eq!(group_of.len(), selected.len(), "a group for each selected row");
+    }
+    let n = selected.len() as u32;
     match (states, agg) {
         (States::I64(s), BoundAgg::Count) => {
             s.resize(n_groups, 0);
-            for &group in group_of {
-                s[group] += 1;
+            match group_of {
+                // SAFETY: `group_of` holds `n` group numbers, each below `n_groups`, as
+                // `Groups` numbers them.
+                Some(group_of) => unsafe { (k.count)(s.as_mut_ptr(), group_of.as_ptr(), n) },
+                None if n > 0 => s[0] += i64::from(n),
+                None => {}
             }
         }
         (States::I64(s), BoundAgg::Sum(e)) => {
             s.resize(n_groups, 0);
-            for (&group, v) in group_of.iter().zip(i64s(e)) {
-                s[group] =
-                    s[group].checked_add(v).ok_or_else(|| Error::Overflow(label.to_owned()))?;
+            let values = i64s(e);
+            let done = match group_of {
+                // SAFETY: as for the count; `values` holds one per group number, as
+                // `gathered` packs one per selected row.
+                Some(group_of) => unsafe {
+                    (k.sum_i64)(s.as_mut_ptr(), group_of.as_ptr(), values.as_ptr(), n)
+                },
+                // SAFETY: one state, and `values` holds `n`, one per selected row.
+                None if n > 0 => unsafe { (k.reduce_sum_i64)(&mut s[0], values.as_ptr(), n) },
+                None => n,
+            };
+            if done < n {
+                return Err(Error::Overflow(label.to_owned()));
             }
         }
         (States::I64(s), BoundAgg::Min(e)) => {
-            fold(s, n_groups, i64::MAX, group_of, i64s(e), |m, v| *m = (*m).min(v));
+            let kernels = (k.min_i64, k.reduce_min_i64);
+            fold(s, n_groups, i64::MAX, group_of, &i64s(e), kernels);
         }
         (States::I64(s), BoundAgg::Max(e)) => {
-            fold(s, n_groups, i64::MIN, group_of, i64s(e), |m, v| *m = (*m).max(v));
+            let kernels = (k.max_i64, k.reduce_max_i64);
+            fold(s, n_groups, i64::MIN, group_of, &i64s(e), kernels);
         }
         (States::F64(s), BoundAgg::Sum(e)) => {
-            fold(s, n_groups, 0.0, group_of, f64s(e), |sum, v| *sum += v);
+            let kernels = (k.sum_f64, k.reduce_sum_f64);
+            fold(s, n_groups, 0.0, group_of, &f64s(e), kernels);
         }
         (States::F64(s), BoundAgg::Min(e)) => {
-            fold(s, n_groups, f64::INFINITY, group_of, f64s(e), |m, v| *m = m.min(v));
+            let kernels = (k.min_f64, k.reduce_min_f64);
+            fold(s, n_groups, f64::INFINITY, group_of, &f64s(e), kernels);
         }
         (States::F64(s), BoundAgg::Max(e)) => {
-            fold(s, n_groups, f64::NEG_INFINITY, group_of, f64s(e), |m, v| *m = m.max(v));
+            let kernels = (k.max_f64, k.reduce_max_f64);
+            fold(s, n_groups, f64::NEG_INFINITY, group_of, &f64s(e), kernels);
         }
         (States::Avg(s), BoundAgg::Avg(e)) => {
             let values = match e.ty() {
-                NumType::I64 => gathered(selected, expr::i64s(batch, e), |v| v as f64),
+                NumType::I64 => {
+                    gathered(selected, expr::i64s(batch, e), k.gather_i64_f64, |v| v as f64)
+                }
                 NumType::F64 => f64s(e),
             };
-            fold(s, n_groups, (0.0, 0), group_of, values, |(sum, n), v| {
-                *sum += v;
-                *n += 1;
-            });
+            let init = Average { sum: 0.0, values: 0 };
+            s.resize(n_groups, init);
+            match group_of {
+                // SAFETY: as `fold`'s.
+                Some(group_of) => unsafe {
+                    (k.average)(s.as_mut_ptr(), group_of.as_ptr(), values.as_ptr(), n)
+                },
+                None if n > 0 => {
+                    // SAFETY: one state, and `values` holds `n`, one per selected row.
+                    unsafe { (k.reduce_sum_f64)(&mut s[0].sum, values.as_ptr(), n) };
+                    s[0].values += u64::from(n);
+                }
+                None => {}
+            }
         }
         _ => unreachable!("states are built from the same aggregate list"),
     }
     Ok(())
 }
 
-/// Starts any new groups at `init`, then applies `step` to each row's group.
+/// Starts any new groups at `init`, then folds each row into its group: without a group-by,
+/// into the one state, kept in a register through the call.
 fn fold<S: Copy, T>(
     states: &mut Vec<S>,
     n_groups: usize,
     init: S,
-    group_of: &[usize],
-    values: Vec<T>,
-    step: impl Fn(&mut S, T),
+    group_of: Option<&[usize]>,
+    values: &[T],
+    (each, one): (Fold<S, T>, Reduce<S, T>),
 ) {
     states.resize(n_groups, init);
-    for (&group, v) in group_of.iter().zip(values) {
-        step(&mut states[group], v);
+    let n = values.len() as u32;
+    match group_of {
+        Some(group_of) => {
+            assert_eq!(group_of.len(), values.len(), "a value for each selected row");
+            // SAFETY: both hold `n`; every group number is below `n_groups`, as `Groups`
+            // numbers them.
+            unsafe { each(states.as_mut_ptr(), group_of.as_ptr(), values.as_ptr(), n) };
+        }
+        // SAFETY: one state, which a selected row made, and `values` holds `n`.
+        None if n > 0 => unsafe { one(&mut states[0], values.as_ptr(), n) },
+        None => {}
     }
 }

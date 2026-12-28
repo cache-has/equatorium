@@ -305,3 +305,22 @@ fn a_global_aggregate_over_no_rows_is_one_row() {
         }
     }
 }
+
+/// Differential seed 608: without a group-by, rows pass but every value they hold is null.
+/// The one group exists, so its sum, minimum and average are null, not missing.
+#[test]
+fn aggregates_without_a_group_by_over_only_nulls_are_null() {
+    let table = table();
+    let a = || Expr::column("a");
+    let query = Query::new()
+        .filter(Pred::cmp("b", CmpOp::Eq, Literal::I64(20)))
+        .aggregate(Aggregate::Count)
+        .aggregate(Aggregate::Sum(a()))
+        .aggregate(Aggregate::Min(a()))
+        .aggregate(Aggregate::Avg(Expr::arith(ArithOp::Mul, a(), a())));
+    let plan = bind(&table, &query).unwrap();
+    let expected = [vec![Value::I64(1), Value::Null, Value::Null, Value::Null]];
+    for backend in [&Reference as &dyn Backend, &Vectorised, &Compiled] {
+        assert_eq!(backend.execute(&table, &plan).unwrap().rows(), expected, "{}", backend.name());
+    }
+}

@@ -6,6 +6,7 @@ mod aggregate;
 mod expr;
 mod filter;
 mod groups;
+mod kernels;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -16,6 +17,7 @@ use aggregate::Aggregation;
 pub(crate) use expr::{Values, f64s, i64s};
 use filter::{Selection, select};
 use groups::Groups;
+pub(crate) use kernels::{Kernels, RUST};
 
 /// X100's trade-off: large enough to spread the cost of interpreting the plan,
 /// small enough for a batch to stay in cache. A starting point, not tuned here.
@@ -51,7 +53,7 @@ impl Vectorised {
         for start in (0..table.rows()).step_by(BATCH_ROWS) {
             let rows = start..table.rows().min(start + BATCH_ROWS);
             let gathered = gather(asterism, &through_keys, rows.clone());
-            let batch = Batch { table, rows, gathered: &gathered };
+            let batch = Batch { table, rows, gathered: &gathered, kernels: &RUST };
             let all = Selection::All(batch.rows.len() as u32);
             let selected = match &filter {
                 Some(pred) => select(&batch, pred, &all),
@@ -112,6 +114,7 @@ pub(crate) struct Batch<'a> {
     pub(crate) rows: Range<usize>,
     /// The dimensions' columns the plan reads, as `gather` gives them.
     pub(crate) gathered: &'a [Option<Gathered>],
+    pub(crate) kernels: &'a Kernels,
 }
 
 /// A column's validity bits for a batch: row `r` of the batch is bit `start + r`.

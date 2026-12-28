@@ -34,14 +34,15 @@ impl Query {
     }
 }
 
+/// The values are the C ABI's `enum eqk_cmp`, by which a kernel table is indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CmpOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
+    Eq = 0,
+    Ne = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
 }
 
 impl CmpOp {
@@ -64,13 +65,14 @@ pub enum Literal {
     Str(String),
 }
 
+/// The values are the C ABI's `enum eqk_arith`, by which a kernel table is indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArithOp {
-    Add,
-    Sub,
-    Mul,
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
     /// Always a float result, whatever the operands.
-    Div,
+    Div = 3,
 }
 
 /// A value computed per row. Strings take part only as a column compared with a
