@@ -27,6 +27,7 @@ use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 use std::time::{Duration, Instant};
 
+use crate::plan::check_ranges;
 use crate::{Asterism, Backend, Error, Plan, ResultSet};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
@@ -317,6 +318,8 @@ impl Codes {
         forced: Option<Loop>,
         expected: Option<usize>,
     ) -> Result<(ResultSet, usize), Error> {
+        // The generated arithmetic wraps: `bind`'s proof that none overflows must hold here.
+        check_ranges(plan, asterism)?;
         let mut row = supported(plan, asterism)?;
         let key = (!plan.keys.is_empty()).then(|| Key::new(asterism, &plan.keys));
         let choose = || Loop::choose(asterism, plan, &row.shape, key.as_ref());

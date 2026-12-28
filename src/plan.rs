@@ -288,6 +288,87 @@ fn to_f64(expr: BoundExpr) -> BoundExpr {
     }
 }
 
+/// The smallest and largest value of an integer operation on operands in these ranges, or
+/// the range in `i128` if it leaves `i64`. The one rule `bind` and every run share.
+fn arith_range(op: ArithOp, a: (i64, i64), b: (i64, i64)) -> Result<(i64, i64), (i128, i128)> {
+    let [a0, a1, b0, b1] = [a.0, a.1, b.0, b.1].map(i128::from);
+    let (min, max) = match op {
+        ArithOp::Add => (a0 + b0, a1 + b1),
+        ArithOp::Sub => (a0 - b1, a1 - b0),
+        // Any corner can be either end once the signs differ.
+        ArithOp::Mul => [a0 * b0, a0 * b1, a1 * b0, a1 * b1]
+            .into_iter()
+            .fold((i128::MAX, i128::MIN), |(min, max), p| (min.min(p), max.max(p))),
+        ArithOp::Div => unreachable!("division is always in floats"),
+    };
+    match (i64::try_from(min), i64::try_from(max)) {
+        (Ok(min), Ok(max)) => Ok((min, max)),
+        _ => Err((min, max)),
+    }
+}
+
+impl BoundExpr {
+    /// On this asterism, the smallest and largest value of an integer expression: `None` for
+    /// a float or with no rows; `Err` with the range of the first operation that could leave
+    /// `i64`. `bind` proved there is none on the table it bound against; a plan can run on
+    /// another, whose ranges may be wider.
+    pub(crate) fn range(&self, asterism: &Asterism) -> Result<Option<(i64, i64)>, (i128, i128)> {
+        Ok(match self {
+            BoundExpr::ColumnI64(col) => asterism.range(*col).map(|r| (*r.start(), *r.end())),
+            BoundExpr::LiteralI64(v) => Some((*v, *v)),
+            BoundExpr::ColumnF64(_) | BoundExpr::LiteralF64(_) | BoundExpr::ToF64(_) => None,
+            BoundExpr::Arith { ty: NumType::F64, .. } => None,
+            BoundExpr::Arith { op, left, right, .. } => {
+                match (left.range(asterism)?, right.range(asterism)?) {
+                    (Some(a), Some(b)) => Some(arith_range(*op, a, b)?),
+                    _ => None,
+                }
+            }
+        })
+    }
+}
+
+/// Whether every integer expression of `plan` stays within `i64` on `asterism`, as `bind`
+/// proved for the table it bound against: backends that do not check each operation run
+/// this once before running the plan on another.
+pub(crate) fn check_ranges(plan: &Plan, asterism: &Asterism) -> Result<(), Error> {
+    fn in_filter(
+        pred: &BoundPred,
+        check: &mut impl FnMut(&BoundExpr, &str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match pred {
+            BoundPred::Compare { left, right, .. } => {
+                check(left, "the filter")?;
+                check(right, "the filter")
+            }
+            BoundPred::And(a, b) | BoundPred::Or(a, b) => {
+                in_filter(a, check)?;
+                in_filter(b, check)
+            }
+            BoundPred::Not(a) => in_filter(a, check),
+            BoundPred::CmpI64 { .. } | BoundPred::CmpF64 { .. } | BoundPred::CodeEq { .. } => {
+                Ok(())
+            }
+        }
+    }
+    let mut check = |expr: &BoundExpr, whose: &str| match expr.range(asterism) {
+        Err((min, max)) => Err(Error::Overflow(format!(
+            "an integer expression of {whose}, which on this table can range from {min} to {max}"
+        ))),
+        Ok(_) => Ok(()),
+    };
+    if let Some(filter) = &plan.filter {
+        in_filter(filter, &mut check)?;
+    }
+    let labels = &plan.output[plan.keys.len()..];
+    for (agg, label) in plan.aggs.iter().zip(labels) {
+        if let Some(measure) = agg.measure() {
+            check(measure, &format!("`{label}`"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Also, for an integer expression, the smallest and largest value it can take on this
 /// table: `None` for a float, and for an integer if the table has no rows. Interval
 /// arithmetic on the ranges `Table::new` keeps, so that no integer operation in any
@@ -320,27 +401,15 @@ fn bind_expr(table: &Asterism, expr: &Expr) -> Result<(BoundExpr, Option<(i64, i
                 let (left, right) = (Box::new(to_f64(a)), Box::new(to_f64(b)));
                 return Ok((BoundExpr::Arith { op: *op, ty: NumType::F64, left, right }, None));
             }
-            let range = a_range.zip(b_range).map(|((a0, a1), (b0, b1))| {
-                let [a0, a1, b0, b1] = [a0, a1, b0, b1].map(i128::from);
-                match op {
-                    ArithOp::Add => (a0 + b0, a1 + b1),
-                    ArithOp::Sub => (a0 - b1, a1 - b0),
-                    // Any corner can be either end once the signs differ.
-                    ArithOp::Mul => [a0 * b0, a0 * b1, a1 * b0, a1 * b1]
-                        .into_iter()
-                        .fold((i128::MAX, i128::MIN), |(min, max), p| (min.min(p), max.max(p))),
-                    ArithOp::Div => unreachable!("division is always in floats"),
+            let range = match a_range.zip(b_range).map(|(a, b)| arith_range(*op, a, b)) {
+                Some(Err((min, max))) => {
+                    return Err(Error::Overflow(format!(
+                        "`{expr}`, which on this table can range from {min} to {max}"
+                    )));
                 }
-            });
-            if let Some((min, max)) = range
-                && (min < i128::from(i64::MIN) || max > i128::from(i64::MAX))
-            {
-                return Err(Error::Overflow(format!(
-                    "`{expr}`, which on this table can range from {min} to {max}"
-                )));
-            }
+                range => range.map(|r| r.expect("an error returned above")),
+            };
             let (left, right) = (Box::new(a), Box::new(b));
-            let range = range.map(|(min, max)| (min as i64, max as i64));
             (BoundExpr::Arith { op: *op, ty: NumType::I64, left, right }, range)
         }
     })

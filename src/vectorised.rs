@@ -11,6 +11,7 @@ mod kernels;
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::plan::check_ranges;
 use crate::table::bit;
 use crate::{Asterism, Backend, Column, DataType, Error, Plan, ResultSet, Table};
 use aggregate::Aggregation;
@@ -42,6 +43,8 @@ impl Vectorised {
         asterism: &Asterism,
         plan: &Plan,
     ) -> Result<(ResultSet, usize), Error> {
+        // Its arithmetic wraps: `bind`'s proof that none overflows must hold on this table.
+        check_ranges(plan, asterism)?;
         let filter = match &plan.filter {
             Some(pred) if asterism.any_nulls() => Some(Cow::Owned(pred.with_not_at_comparisons())),
             pred => pred.as_ref().map(Cow::Borrowed),

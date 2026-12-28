@@ -88,6 +88,9 @@ literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer
 meeting a float is converted to one. `bind` rejects integer arithmetic that could
 overflow on the table, from the smallest and largest value of each column, so no
 backend checks per row; it can reject a query in which no row would overflow.
+A plan runs on any table of the same columns; on one other than it was bound against,
+`Vectorised` and `Compiled` check its arithmetic against that table's ranges once before
+running, and return `Error::Overflow` as `bind` would.
 `Vectorised` computes each operator over the whole batch, a vector per operator, and
 compares the result as it would a column. `Compiled` builds the expression into the
 generated loop, every operator on every row; its code depends on the operators, their

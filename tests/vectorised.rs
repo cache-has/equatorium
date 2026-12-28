@@ -106,3 +106,32 @@ fn rows_are_in_order_whatever_the_range_of_the_keys() {
         assert_eq!(Compiled.execute(&table, &plan).unwrap(), expected, "{columns:?}");
     }
 }
+
+/// Found by a probe (2026-12-28): `bind` proves from one table's ranges that no integer
+/// expression overflows, and a plan can run on another table. There `Vectorised` and
+/// `Compiled`, whose arithmetic wraps, returned a wrapped sum where `Reference` reported the
+/// overflow.
+#[test]
+fn a_plan_checks_its_arithmetic_on_the_table_it_runs_on() {
+    use equatorium::{ArithOp, Engine, Expr, Mode};
+    let small = Asterism::from(Table::new(vec![("x", Column::I64(vec![1, 2, 3]))]).unwrap());
+    let large =
+        Asterism::from(Table::new(vec![("x", Column::I64(vec![i64::MAX / 2 + 1, 1, 1]))]).unwrap());
+    let twice = || Expr::arith(ArithOp::Mul, Expr::column("x"), Expr::Literal(Literal::I64(2)));
+    let measure = Query::new().aggregate(Aggregate::Sum(twice()));
+    let filter =
+        Query::new().filter(Pred::compare(twice(), CmpOp::Gt, Expr::Literal(Literal::I64(0))));
+    for query in [measure, filter.aggregate(Aggregate::Count)] {
+        assert!(matches!(bind(&large, &query), Err(Error::Overflow(_))));
+        let plan = bind(&small, &query).unwrap();
+        for backend in [&Reference as &dyn Backend, &Vectorised, &Compiled] {
+            let found = backend.execute(&large, &plan);
+            assert!(matches!(found, Err(Error::Overflow(_))), "{}: {found:?}", backend.name());
+            assert!(backend.execute(&small, &plan).is_ok(), "{}", backend.name());
+        }
+        let engine = Engine::new().unwrap();
+        for mode in [Mode::Interpret, Mode::Compile, Mode::Auto] {
+            assert!(matches!(engine.execute(&large, &plan, mode), Err(Error::Overflow(_))));
+        }
+    }
+}
