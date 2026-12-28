@@ -1,4 +1,5 @@
-//! Turns Cranelift's intermediate code into a callable function.
+//! Turns Cranelift's intermediate code into a callable function, through Cranelift or,
+//! with the `llvm` feature, through LLVM.
 
 use std::mem::ManuallyDrop;
 
@@ -6,20 +7,41 @@ use cranelift::codegen::Context;
 use cranelift::codegen::control::ControlPlane;
 use cranelift::codegen::isa::TargetFrontendConfig;
 use cranelift::jit::{JITBuilder, JITModule};
-use cranelift::module::{Module, ModuleError, ModuleReloc, default_libcall_names};
+use cranelift::module::{Module as _, ModuleError, ModuleReloc, default_libcall_names};
 
 use crate::Error;
 
-/// The machine code of one function. `emit` sets the signature and the body.
-pub fn compile(
-    emit: impl FnOnce(&mut Context, TargetFrontendConfig),
-) -> Result<(*const u8, CodeMemory), Error> {
-    generate(emit).map_err(|e| Error::Codegen(e.to_string()))
+/// Which compiler makes the machine code of a loop. Every loop is built as Cranelift's
+/// intermediate code first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Generator {
+    #[default]
+    Cranelift,
+    #[cfg(feature = "llvm")]
+    Llvm(super::llvm::Level),
 }
 
-fn generate(
+/// The machine code of one function. `emit` sets the signature and the body.
+pub fn compile(
+    generator: Generator,
     emit: impl FnOnce(&mut Context, TargetFrontendConfig),
-) -> Result<(*const u8, CodeMemory), Box<ModuleError>> {
+) -> Result<(*const u8, CodeMemory), Error> {
+    let failed = |e: Box<ModuleError>| Error::Codegen(e.to_string());
+    match generator {
+        Generator::Cranelift => generate(emit).map_err(failed),
+        #[cfg(feature = "llvm")]
+        Generator::Llvm(level) => {
+            // The module only gives the target and a context; it compiles nothing.
+            let module = Module(ManuallyDrop::new(module().map_err(failed)?));
+            let mut ctx = module.0.make_context();
+            emit(&mut ctx, module.0.target_config());
+            let (address, memory) = super::llvm::compile(&ctx.func, level)?;
+            Ok((address, CodeMemory::Llvm(memory)))
+        }
+    }
+}
+
+fn module() -> Result<JITModule, Box<ModuleError>> {
     // Cranelift's check of the intermediate code finds mistakes in the generators, and
     // takes about a quarter of the time to compile. So only debug builds, and with them the
     // tests, have it.
@@ -27,8 +49,13 @@ fn generate(
     // The block starts and edges, to place the function by `shift`.
     let flags = [("enable_verifier", verify), ("machine_code_cfg_info", "true")];
     let builder = JITBuilder::with_flags(&flags, default_libcall_names())?;
-    let module = JITModule::new(builder);
-    let mut code = CodeMemory(ManuallyDrop::new(module));
+    Ok(JITModule::new(builder))
+}
+
+fn generate(
+    emit: impl FnOnce(&mut Context, TargetFrontendConfig),
+) -> Result<(*const u8, CodeMemory), Box<ModuleError>> {
+    let mut code = Module(ManuallyDrop::new(module()?));
     let module = &mut *code.0;
 
     let mut ctx = module.make_context();
@@ -54,7 +81,7 @@ fn generate(
     }
     module.define_function_bytes(id, alignment, compiled.code_buffer(), &relocs)?;
     module.finalize_definitions()?;
-    Ok((module.get_finalized_function(id), code))
+    Ok((module.get_finalized_function(id), CodeMemory::Cranelift(code)))
 }
 
 /// Bytes to place before a function so that no 8-byte block a back edge enters starts in
@@ -69,14 +96,25 @@ fn shift(starts: &[u32], edges: &[(u32, u32)], end: u32) -> u32 {
 }
 
 /// Keeps the code mapped: the address `compile` returns with it is good until this is
-/// dropped. Dropping a `JITModule` alone does not release its code; `free_memory` does.
-pub struct CodeMemory(ManuallyDrop<JITModule>);
+/// dropped.
+#[cfg_attr(
+    feature = "llvm",
+    expect(clippy::large_enum_variant, reason = "one a compiled loop, moved once")
+)]
+pub enum CodeMemory {
+    Cranelift(#[expect(dead_code, reason = "kept for its `Drop`")] Module),
+    #[cfg(feature = "llvm")]
+    Llvm(#[expect(dead_code, reason = "kept for its `Drop`")] super::llvm::CodeMemory),
+}
 
-impl Drop for CodeMemory {
+/// Dropping a `JITModule` alone does not release its code; `free_memory` does.
+pub struct Module(ManuallyDrop<JITModule>);
+
+impl Drop for Module {
     fn drop(&mut self) {
-        // SAFETY: the module is taken once, here, and not used again. Its only
-        // function pointer is in the struct that owns this and is being dropped.
-        // Running the code borrows that struct, so the code is not executing.
+        // SAFETY: the module is taken once, here, and not used again. Its only function
+        // pointer, if any, is in the struct that owns this and is being dropped. Running the
+        // code borrows that struct, so the code is not executing.
         unsafe { ManuallyDrop::take(&mut self.0).free_memory() }
     }
 }

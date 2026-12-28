@@ -70,6 +70,12 @@ and strings that do not fit start another.
 
 A plan whose aggregates need more than 64 states returns `Error::Unsupported`.
 
+With the `llvm` feature, `CompiledLlvm` runs the same loops with LLVM making the machine
+code, at `Level::O0` to `O3`: the finished Cranelift function is written out as LLVM IR
+text, then parsed, optimised and compiled by a small C++ library (`src/compiled/llvm.cpp`)
+built against LLVM 23. The build finds `llvm-config` from `LLVM_CONFIG`, else on the path,
+else where Homebrew puts it. `CompiledLlvm::steps` gives the time spent in each step.
+
 A filter compares numbers computed with `+`, `-`, `*` and `/` from columns and
 literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer
 meeting a float is converted to one. `bind` rejects integer arithmetic that could
@@ -220,7 +226,8 @@ runs a workload of more filter shapes than the code cache holds. `benches/result
 times a query as its number of groups grows to 500,000, building the result included.
 `benches/nulls.rs` times a table with none, 1 in 64 or half of its values null.
 `benches/fold.rs` times a roll-up folded from a finer result against the same query
-recomputed.
+recomputed. `benches/llvm.rs` times compiling a loop through Cranelift and through LLVM
+at each level, by step.
 
 ```sh
 cargo test
@@ -235,4 +242,5 @@ cargo bench --bench cache
 cargo bench --bench results
 cargo bench --bench nulls
 cargo bench --bench fold
+cargo bench --features llvm --bench llvm
 ```

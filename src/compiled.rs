@@ -16,6 +16,8 @@ mod filter;
 mod groups;
 mod jit;
 mod key;
+#[cfg(feature = "llvm")]
+mod llvm;
 mod probing;
 mod row;
 mod sample;
@@ -28,6 +30,7 @@ use std::time::{Duration, Instant};
 use crate::{Asterism, Backend, Error, Plan, ResultSet};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
+use jit::Generator;
 use key::{Key, Layout};
 use probing::ProbingLoop;
 use row::Row;
@@ -60,6 +63,42 @@ pub struct Codes {
     pub compiling: Duration,
     /// How many codes were dropped to make room, ever.
     pub dropped: u64,
+    /// Which compiler makes the machine code.
+    generator: Generator,
+}
+
+/// `Compiled` with LLVM making the machine code, at an optimisation level for both its
+/// passes and its code generator. The loops are the same; only the compiler differs.
+#[cfg(feature = "llvm")]
+pub struct CompiledLlvm(pub Level);
+
+#[cfg(feature = "llvm")]
+pub use llvm::{Level, Steps};
+
+#[cfg(feature = "llvm")]
+impl CompiledLlvm {
+    /// The time this thread has spent compiling through LLVM, by step.
+    pub fn steps() -> Steps {
+        llvm::steps()
+    }
+}
+
+#[cfg(feature = "llvm")]
+impl Backend for CompiledLlvm {
+    fn name(&self) -> &'static str {
+        match self.0 {
+            Level::O0 => "compiled-llvm-O0",
+            Level::O1 => "compiled-llvm-O1",
+            Level::O2 => "compiled-llvm-O2",
+            Level::O3 => "compiled-llvm-O3",
+        }
+    }
+
+    fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
+        let generator = Generator::Llvm(self.0);
+        let mut codes = Codes { generator, ..Codes::default() };
+        Ok(codes.execute(asterism, plan, None)?.0)
+    }
 }
 
 /// When there is code for this many shapes and another comes, one of them is dropped, for
@@ -252,18 +291,20 @@ impl Codes {
         row: &RowShape,
     ) -> Result<&RegisterLoop, Error> {
         let shape = (grouping, layout, row.clone());
+        let generator = self.generator;
         get_or_compile(
             &mut self.in_registers,
             shape,
             (&mut self.compiling, &mut self.dropped),
-            |shape| RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone()),
+            |shape| RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone(), generator),
         )
     }
 
     fn probing(&mut self, layout: Layout, row: &RowShape) -> Result<&ProbingLoop, Error> {
         let room = (&mut self.compiling, &mut self.dropped);
+        let generator = self.generator;
         get_or_compile(&mut self.probing, (layout, row.clone()), room, |shape| {
-            ProbingLoop::compile(shape.0.clone(), shape.1.clone())
+            ProbingLoop::compile(shape.0.clone(), shape.1.clone(), generator)
         })
     }
 }

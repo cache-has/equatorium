@@ -14,7 +14,7 @@ use super::aggregates::{
 };
 use super::columns::addresses;
 use super::groups::HashGroups;
-use super::jit::{self, CodeMemory};
+use super::jit::{self, CodeMemory, Generator};
 use super::key::{ColumnArgument, Key, Layout};
 use super::row::{BATCH_ROWS, Collected, NUMBERS_AFTER, Number, Row, RowCode, RowShape};
 use crate::{Asterism, Error};
@@ -68,10 +68,12 @@ impl RegisterLoop {
         grouping: Grouping,
         layout: Option<Layout>,
         row: RowShape,
+        generator: Generator,
     ) -> Result<Self, Error> {
         assert_eq!(grouping != Grouping::None, layout.is_some());
-        let (address, code) =
-            jit::compile(|ctx, target| emit(ctx, target, grouping, layout.as_ref(), &row))?;
+        let (address, code) = jit::compile(generator, |ctx, target| {
+            emit(ctx, target, grouping, layout.as_ref(), &row)
+        })?;
         // SAFETY: `address` is a finished function with the signature that `emit`
         // sets, which is `Entry`: seven pointer-sized parameters, an i64 as the result,
         // and the target's default calling convention, which is the C one.

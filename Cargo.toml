@@ -2,6 +2,11 @@
 name = "equatorium"
 version = "0.1.0"
 edition = "2024"
+build = "src/build.rs"
+
+[features]
+# A second compiled backend, through LLVM: needs LLVM 23 installed (src/build.rs).
+llvm = []
 
 [dependencies]
 cranelift = { version = "0.136.7", features = ["jit", "module"] }
@@ -49,3 +54,8 @@ harness = false
 [[bench]]
 name = "measures"
 harness = false
+
+[[bench]]
+name = "llvm"
+harness = false
+required-features = ["llvm"]

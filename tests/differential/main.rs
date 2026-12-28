@@ -1664,3 +1664,51 @@ fn columns_of(pred: &BoundPred, columns: &mut Vec<usize>) {
         BoundPred::Not(a) => columns_of(a, columns),
     }
 }
+
+/// `Compiled`'s loops with LLVM making the machine code. Fewer seeds: each case compiles
+/// through LLVM afresh, at milliseconds a plan.
+#[cfg(feature = "llvm")]
+mod llvm {
+    use super::{Case, Generator, assert_agrees};
+    use equatorium::{CompiledLlvm, Level};
+
+    const SEEDS: std::ops::Range<u64> = 0..300;
+    const GENERATORS: [Generator; 13] = [
+        Case::from_seed,
+        Case::filtered_sum,
+        Case::grouped_sum,
+        Case::sum_by_strings,
+        Case::sum_by_mixed,
+        Case::sum_by_integer,
+        Case::several_aggregates,
+        Case::any_filter,
+        Case::expressions,
+        Case::measures,
+        Case::star_measures,
+        Case::star,
+        Case::nulls,
+    ];
+
+    #[test]
+    fn compiled_llvm_o0_agrees_with_reference() {
+        for generate in GENERATORS {
+            assert_agrees(&CompiledLlvm(Level::O0), generate, SEEDS);
+        }
+    }
+
+    /// The same translation through other pipelines: fewer seeds suffice.
+    #[test]
+    fn compiled_llvm_o1_and_o3_agree_with_reference() {
+        for generate in GENERATORS {
+            assert_agrees(&CompiledLlvm(Level::O1), generate, 0..30);
+            assert_agrees(&CompiledLlvm(Level::O3), generate, 0..30);
+        }
+    }
+
+    #[test]
+    fn compiled_llvm_o2_agrees_with_reference() {
+        for generate in GENERATORS {
+            assert_agrees(&CompiledLlvm(Level::O2), generate, SEEDS);
+        }
+    }
+}

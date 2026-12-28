@@ -22,6 +22,8 @@ mod vectorised;
 pub use asterism::Asterism;
 pub use column::{Column, DataType, DictColumn};
 pub use compiled::Compiled;
+#[cfg(feature = "llvm")]
+pub use compiled::{CompiledLlvm, Level, Steps};
 pub use csv::csv_header;
 pub use engine::{Engine, Execution, Mode};
 pub use error::Error;
