@@ -92,6 +92,11 @@ impl Row {
 }
 
 impl RowShape {
+    #[cfg(feature = "llvm")]
+    pub fn states(&self) -> &[State] {
+        &self.states
+    }
+
     /// The length of a group: its count and states.
     pub fn group_words(&self) -> usize {
         1 + self.states.len()

@@ -77,11 +77,12 @@ built against LLVM 23. The build finds `llvm-config` from `LLVM_CONFIG`, else on
 else where Homebrew puts it. `CompiledLlvm::steps` gives the time spent in each step, and
 `Engine::with_llvm` an engine whose every compile goes through LLVM. `Engine::tiered` starts every loop
 in Cranelift's code and moves it to LLVM's at O2 once its runs have repaid LLVM's longer
-compile: once the time of its runs in generated code, times the share of it LLVM saves for
-its kind of loop (6% without a group-by, 11% with an array, 2% with a hash table), reaches
-what LLVM's compile
-takes in a running engine for that kind of loop (2.7, 2.8 and 3.4 ms on the machine it was
-measured on). `Engine::tiered_after` scales that figure.
+compile: once the time of its runs in generated code, times the share of it LLVM's code
+saves, reaches what LLVM's compile takes in a running engine for that kind of loop (2.7, 2.8
+and 3.4 ms on the machine it was measured on). The share is the least of the loop's
+aggregates', each measured alone: a sum without a group-by 13%, a minimum 2%, and 0 where
+LLVM's code gained nothing, such as an average of integers without a group-by, whose loop is
+then never promoted. `Engine::tiered_after` scales that figure.
 
 A filter compares numbers computed with `+`, `-`, `*` and `/` from columns and
 literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer

@@ -46,6 +46,40 @@ enum Kind {
     Values,
 }
 
+/// How a loop finds its groups, for `llvm_saving`.
+#[cfg(feature = "llvm")]
+#[derive(Clone, Copy)]
+pub enum Keyed {
+    No = 0,
+    Array = 1,
+    Hash = 2,
+}
+
+/// The share of a loop's time in generated code that LLVM's code saves: the least of its
+/// count's and its states', each the least the block `saving-by-aggregate` found for that
+/// aggregate alone at 1M rows over 10 to 90% passing (the mean of two runs), rounded down.
+/// 0 where LLVM saved nothing or lost (an average of integers without a group-by: its code
+/// ran 14% slower). The least, as a loop is no faster than what its slowest state allows;
+/// for four aggregates it was under the loop's own saving in every kind of loop. A float
+/// maximum takes the minimum's figure, and a checked sum the unchecked one's: neither was
+/// measured.
+#[cfg(feature = "llvm")]
+pub fn llvm_saving(states: &[State], keyed: Keyed) -> f64 {
+    // Without a group-by, with an array, with a hash table.
+    const COUNT: [f64; 3] = [0.14, 0.08, 0.03];
+    let of = |kind: Kind| match kind {
+        Kind::Values => COUNT,
+        Kind::Sum { .. } => [0.13, 0.11, 0.01],
+        Kind::Min => [0.02, 0.11, 0.00],
+        Kind::Max => [0.00, 0.06, 0.00],
+        Kind::FloatSum(NumType::F64) => [0.06, 0.05, 0.00],
+        Kind::FloatSum(NumType::I64) => [0.00, 0.09, 0.00],
+        Kind::FloatMin | Kind::FloatMax => [0.11, 0.10, 0.02],
+    };
+    let at = keyed as usize;
+    states.iter().map(|state| of(state.kind)[at]).fold(COUNT[at], f64::min)
+}
+
 /// Where the result of an aggregate comes from. The second number is of the state that
 /// counts the values of a column with nulls.
 pub enum Output {

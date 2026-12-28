@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 use crate::plan::check_ranges;
 use crate::{Asterism, Backend, Error, Plan, ResultSet};
+#[cfg(feature = "llvm")]
+use aggregates::{Keyed, llvm_saving};
 use codegen::{Grouping, RegisterLoop};
 use groups::{COUNT, FIRST_GROUPS};
 use jit::Generator;
@@ -131,10 +133,8 @@ impl<L> Cached<L> {
 #[derive(Clone, Copy)]
 struct Promotion {
     /// The share of the time in generated code that LLVM's saves, the same time `spent`
-    /// counts: the least found at 1M rows over 10 to 90% passing, rounded down (`proven-sums`,
-    /// `tier-after-proven`): without a group-by 0.06 to 0.23 (four aggregates the least, a
-    /// sum 0.14 to 0.23), an array 0.11 to 0.20, a hash table 0.02 to 0.06.
-    /// Too high promotes early and loses; too low only delays.
+    /// counts, from the loop's aggregates (`llvm_saving`). Too high promotes early and loses;
+    /// too low only delays; 0 never promotes.
     saving: f64,
     /// LLVM's compile at O2 in a running engine, in seconds: the median of 46 promotions in
     /// `llvm-tier` (1.5 to 4.8 ms). Not estimated from Cranelift's compile of the loop, which
@@ -144,14 +144,13 @@ struct Promotion {
 
 /// `None` is the probing loop, which has a hash table.
 #[cfg(feature = "llvm")]
-fn promotion(grouping: Option<Grouping>) -> Promotion {
-    match grouping {
-        Some(Grouping::None) => Promotion { saving: 0.06, compile: 2.7e-3 },
-        Some(Grouping::InMemory | Grouping::CurrentInRegisters) => {
-            Promotion { saving: 0.11, compile: 2.8e-3 }
-        }
-        Some(Grouping::HashTable) | None => Promotion { saving: 0.02, compile: 3.4e-3 },
-    }
+fn promotion(grouping: Option<Grouping>, row: &RowShape) -> Promotion {
+    let (keyed, compile) = match grouping {
+        Some(Grouping::None) => (Keyed::No, 2.7e-3),
+        Some(Grouping::InMemory | Grouping::CurrentInRegisters) => (Keyed::Array, 2.8e-3),
+        Some(Grouping::HashTable) | None => (Keyed::Hash, 3.4e-3),
+    };
+    Promotion { saving: llvm_saving(row.states(), keyed), compile }
 }
 
 /// `Compiled` with LLVM making the machine code, at an optimisation level for both its
@@ -421,7 +420,7 @@ impl Codes {
         })?;
         #[cfg(feature = "llvm")]
         if let Some(factor) = self.tiering
-            && code.due(factor, promotion(Some(grouping)))
+            && code.due(factor, promotion(Some(grouping), row))
         {
             promote(code, &mut self.compiling, |generator| compile(&shape, generator));
         }
@@ -445,7 +444,7 @@ impl Codes {
         })?;
         #[cfg(feature = "llvm")]
         if let Some(factor) = self.tiering
-            && code.due(factor, promotion(None))
+            && code.due(factor, promotion(None, row))
         {
             promote(code, &mut self.compiling, |generator| compile(&shape, generator));
         }
