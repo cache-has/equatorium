@@ -74,13 +74,10 @@ pub struct Codes {
 }
 
 /// A loop in the cache, with its account for promotion to LLVM's code: an LLVM tier after
-/// Kohn, Leis, Neumann (ICDE 2018), its numbers from the blocks
-/// `llvm-compile` and `llvm-run`.
+/// Kohn, Leis, Neumann (ICDE 2018), its numbers from the blocks `llvm-run` and
+/// `llvm-tier`.
 struct Cached<L> {
     code: L,
-    /// What compiling it took, which LLVM's compile is estimated from.
-    #[cfg_attr(not(feature = "llvm"), expect(dead_code, reason = "read only by tiering"))]
-    compile: Duration,
     /// The time of its runs in this code, timed only where it may still be promoted.
     spent: Duration,
     /// Not to be promoted: made through LLVM, LLVM failed on it, or no tiering.
@@ -116,31 +113,39 @@ impl<L> Cached<L> {
         result
     }
 
-    /// Whether its runs in Cranelift's code have cost what LLVM's compile would, divided by
-    /// the share of a run LLVM saves (`saving`): a loop that stops right after promotion
-    /// loses about `saving` times what it ran, one that keeps going is promoted after a
-    /// bounded multiple of the compile.
+    /// Whether its runs in Cranelift's code have cost what LLVM's compile would (`compile`,
+    /// times `factor`), divided by the share of a run LLVM saves (`saving`): a loop that stops
+    /// right after promotion loses about `saving` times what it ran, one that keeps going is
+    /// promoted after a bounded multiple of the compile.
     #[cfg(feature = "llvm")]
-    fn due(&self, factor: f64, saving: f64) -> bool {
-        !self.settled
-            && self.spent.as_secs_f64() * saving
-                >= factor * LLVM_COMPILE_RATIO * self.compile.as_secs_f64()
+    fn due(&self, factor: f64, Promotion { saving, compile }: Promotion) -> bool {
+        !self.settled && self.spent.as_secs_f64() * saving >= factor * compile
     }
 }
 
-/// LLVM's compile at O2 over Cranelift's of the same loop: 17 to 21 in `llvm-compile`.
+/// What promotion to LLVM's code is judged by, for a kind of loop.
 #[cfg(feature = "llvm")]
-const LLVM_COMPILE_RATIO: f64 = 20.0;
+#[derive(Clone, Copy)]
+struct Promotion {
+    /// The share of a run LLVM's code saves, at or under the least `llvm-run` found (without a
+    /// group-by 0.06 to 0.28, an array 0.05 to 0.18, a hash table 0.02 to 0.05). Too high
+    /// promotes early and loses; too low only delays.
+    saving: f64,
+    /// LLVM's compile at O2 in a running engine, in seconds: the median of 46 promotions in
+    /// `llvm-tier` (1.5 to 4.8 ms). Not estimated from Cranelift's compile of the loop, which
+    /// varies five-fold with the state of the caches, not with the loop.
+    compile: f64,
+}
 
-/// The share of a run LLVM's code saves, by kind of loop, at or under the least `llvm-run`
-/// found (without a group-by 0.06 to 0.28, an array 0.05 to 0.18, a hash table 0.02 to
-/// 0.05). Too high promotes early and loses; too low only delays.
+/// `None` is the probing loop, which has a hash table.
 #[cfg(feature = "llvm")]
-fn saving(grouping: Option<Grouping>) -> f64 {
+fn promotion(grouping: Option<Grouping>) -> Promotion {
     match grouping {
-        Some(Grouping::None) => 0.06,
-        Some(Grouping::InMemory | Grouping::CurrentInRegisters) => 0.10,
-        Some(Grouping::HashTable) | None => 0.02,
+        Some(Grouping::None) => Promotion { saving: 0.06, compile: 2.7e-3 },
+        Some(Grouping::InMemory | Grouping::CurrentInRegisters) => {
+            Promotion { saving: 0.10, compile: 2.8e-3 }
+        }
+        Some(Grouping::HashTable) | None => Promotion { saving: 0.02, compile: 3.4e-3 },
     }
 }
 
@@ -399,7 +404,7 @@ impl Codes {
         })?;
         #[cfg(feature = "llvm")]
         if let Some(factor) = self.tiering
-            && code.due(factor, saving(Some(grouping)))
+            && code.due(factor, promotion(Some(grouping)))
         {
             promote(code, &mut self.compiling, |generator| compile(&shape, generator));
         }
@@ -423,7 +428,7 @@ impl Codes {
         })?;
         #[cfg(feature = "llvm")]
         if let Some(factor) = self.tiering
-            && code.due(factor, saving(None))
+            && code.due(factor, promotion(None))
         {
             promote(code, &mut self.compiling, |generator| compile(&shape, generator));
         }
@@ -493,12 +498,10 @@ fn get_or_compile<'a, K: Eq + Hash, V: Made>(
         Entry::Occupied(code) => code.into_mut(),
         Entry::Vacant(place) => {
             let start = start.unwrap_or_else(Instant::now);
-            let compile_start = Instant::now();
             let code = compile(place.key())?;
-            let compile = compile_start.elapsed();
             *compiling += start.elapsed();
             let settled = settled || code.made_by() != Generator::Cranelift;
-            place.insert(Cached { code, compile, spent: Duration::ZERO, settled })
+            place.insert(Cached { code, spent: Duration::ZERO, settled })
         }
     })
 }
