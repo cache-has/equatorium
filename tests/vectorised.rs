@@ -135,3 +135,62 @@ fn a_plan_checks_its_arithmetic_on_the_table_it_runs_on() {
         }
     }
 }
+
+fn sum_of(values: Vec<i64>) -> (Asterism, equatorium::Plan) {
+    let table = Asterism::from(Table::new(vec![("x", Column::I64(values))]).unwrap());
+    let plan = bind(&table, &Query::new().aggregate(Aggregate::Sum("x".into()))).unwrap();
+    (table, plan)
+}
+
+/// A sum is added without a check only where the table it runs on proves no partial sum can
+/// overflow: `rows * max(|lo|, |hi|)` at most `i64::MAX`. On either side of that edge every
+/// backend agrees, and an overflow past it is still reported.
+#[test]
+fn sums_are_checked_unless_the_table_proves_they_cannot_overflow() {
+    let backends = [&Reference as &dyn Backend, &Vectorised, &Compiled];
+    // 49 rows of i64::MAX / 49 sum to exactly i64::MAX: proven safe, and right.
+    let (table, plan) = sum_of(vec![i64::MAX / 49; 49]);
+    for backend in backends {
+        let found = backend.execute(&table, &plan).unwrap().rows();
+        assert_eq!(found, [vec![Value::I64(i64::MAX)]], "{}", backend.name());
+    }
+    // Two rows of 2^62: the bound is 2^63, one past; the sum overflows and must be caught.
+    let (table, plan) = sum_of(vec![1 << 62, 1 << 62]);
+    for backend in backends {
+        let found = backend.execute(&table, &plan);
+        assert_eq!(found, Err(Error::Overflow("sum(x)".into())), "{}", backend.name());
+    }
+    // Two rows of -2^62 reach i64::MIN, which fits; three do not.
+    let (table, plan) = sum_of(vec![-(1 << 62); 2]);
+    for backend in backends {
+        let found = backend.execute(&table, &plan).unwrap().rows();
+        assert_eq!(found, [vec![Value::I64(i64::MIN)]], "{}", backend.name());
+    }
+    let (table, plan) = sum_of(vec![-(1 << 62); 3]);
+    for backend in backends {
+        assert!(matches!(backend.execute(&table, &plan), Err(Error::Overflow(_))));
+    }
+}
+
+/// The proof is the table's, not the plan's: a plan bound on a safe table and run on one
+/// whose sum overflows reports it, and one engine's code for either is not used for the
+/// other.
+#[test]
+fn a_sum_proven_safe_on_one_table_is_checked_on_another() {
+    use equatorium::{Engine, Mode};
+    let (safe, plan) = sum_of(vec![1, 2, 3]);
+    let (unsafe_table, _) = sum_of(vec![i64::MAX, 1]);
+    for backend in [&Reference as &dyn Backend, &Vectorised, &Compiled] {
+        let found = backend.execute(&unsafe_table, &plan);
+        assert_eq!(found, Err(Error::Overflow("sum(x)".into())), "{}", backend.name());
+    }
+    let engine = Engine::new().unwrap();
+    for mode in [Mode::Compile, Mode::Interpret] {
+        for _ in 0..2 {
+            let found = engine.execute(&safe, &plan, mode).unwrap().result.rows();
+            assert_eq!(found, [vec![Value::I64(6)]], "{mode:?}");
+            let found = engine.execute(&unsafe_table, &plan, mode).map(|e| e.result);
+            assert_eq!(found, Err(Error::Overflow("sum(x)".into())), "{mode:?}");
+        }
+    }
+}

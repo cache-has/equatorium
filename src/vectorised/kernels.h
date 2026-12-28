@@ -30,6 +30,8 @@
  *   with NaN is false but for `ne`, which is true.
  * - The integer sum stops at the first row whose add overflows and returns its index in
  *   0..n, with the states updated by the rows before it; with no overflow it returns n.
+ *   Its `_wrapping` forms add without a check: they wrap, and the host has proved from the
+ *   table's ranges that they cannot, as for the maps.
  * - A count adds 1 to the state of each row's group. Without a group-by the host counts,
  *   and averages with the sum's reduce.
  * - An average adds the value to `sum` and 1 to `values`.
@@ -110,6 +112,8 @@ typedef void (*eqk_gather_i64_f64)(const int64_t *restrict values,
 typedef void (*eqk_count)(int64_t *restrict states, const size_t *restrict groups, uint32_t n);
 typedef uint32_t (*eqk_sum_i64)(int64_t *restrict states, const size_t *restrict groups,
                                 const int64_t *restrict values, uint32_t n);
+typedef void (*eqk_sum_i64_wrapping)(int64_t *restrict states, const size_t *restrict groups,
+                                     const int64_t *restrict values, uint32_t n);
 typedef void (*eqk_fold_i64)(int64_t *restrict states, const size_t *restrict groups,
                              const int64_t *restrict values, uint32_t n);
 typedef void (*eqk_fold_f64)(double *restrict states, const size_t *restrict groups,
@@ -160,6 +164,8 @@ struct eqk_kernels {
     eqk_reduce_f64 reduce_sum_f64;
     eqk_reduce_f64 reduce_min_f64;
     eqk_reduce_f64 reduce_max_f64;
+    eqk_sum_i64_wrapping sum_i64_wrapping;
+    eqk_reduce_i64 reduce_sum_i64_wrapping;
 };
 
 #endif

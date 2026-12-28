@@ -18,6 +18,7 @@ use cranelift::prelude::*;
 
 use super::columns::Columns;
 use super::filter::Expression;
+use crate::plan::sum_is_safe;
 use crate::result::Cell;
 use crate::{Asterism, BoundAgg, NumType, Plan, Value};
 
@@ -30,7 +31,11 @@ pub struct State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
-    Sum,
+    /// Unchecked where the table proves no partial sum can overflow (`sum_is_safe`): then a
+    /// plain add, and no overflow to tell.
+    Sum {
+        checked: bool,
+    },
     Min,
     Max,
     /// The sum of the values as floats, of either type of measure.
@@ -68,7 +73,9 @@ pub fn states(
             continue;
         };
         let kind = match (agg, measure.ty()) {
-            (BoundAgg::Sum(_), NumType::I64) => Kind::Sum,
+            (BoundAgg::Sum(_), NumType::I64) => {
+                Kind::Sum { checked: !sum_is_safe(asterism, measure) }
+            }
             (BoundAgg::Min(_), NumType::I64) => Kind::Min,
             (BoundAgg::Max(_), NumType::I64) => Kind::Max,
             (BoundAgg::Sum(_), NumType::F64) => Kind::FloatSum(NumType::F64),
@@ -135,7 +142,7 @@ impl Kind {
     /// For a minimum or maximum, the number that its form is made with.
     fn constant(self) -> Option<i64> {
         match self {
-            Kind::Sum | Kind::FloatSum(_) | Kind::Values => None,
+            Kind::Sum { .. } | Kind::FloatSum(_) | Kind::Values => None,
             // The bits that differ between a value and its form.
             Kind::Min => Some(i64::MAX),
             Kind::Max => Some(i64::MIN),
@@ -149,7 +156,7 @@ impl Kind {
     fn value(self, state: i64) -> Value {
         let constant = self.constant().unwrap_or(0);
         match self {
-            Kind::Sum | Kind::Values => Value::I64(state),
+            Kind::Sum { .. } | Kind::Values => Value::I64(state),
             Kind::Min | Kind::Max => Value::I64(state ^ constant),
             Kind::FloatSum(_) => Value::F64(f64::from_bits(state as u64)),
             Kind::FloatMin => Value::F64(from_order(constant.wrapping_sub(state))),
@@ -282,12 +289,16 @@ impl<'a> StateCode<'a> {
             let value = value_of(b, state.measure);
             let computed = self.computed[state.measure];
             new.push(match state.kind {
-                Kind::Sum => {
+                Kind::Sum { checked } => {
                     // Before the add: a null row's wrapped value would set a false overflow.
                     let change = match computed {
                         true => keep_value(b, value, state.measure),
                         false => keep(b, value),
                     };
+                    if !checked {
+                        new.push(b.ins().iadd(old, change));
+                        continue;
+                    }
                     let (sum, overflow) = b.ins().sadd_overflow(old, change);
                     // A single state needs no bit of its own, and its loop is the shortest.
                     let bit = if self.states.len() == 1 {

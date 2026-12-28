@@ -68,6 +68,8 @@ pub(crate) struct Kernels {
     pub(crate) reduce_sum_f64: Reduce<f64, f64>,
     pub(crate) reduce_min_f64: Reduce<f64, f64>,
     pub(crate) reduce_max_f64: Reduce<f64, f64>,
+    pub(crate) sum_i64_wrapping: Fold<i64, i64>,
+    pub(crate) reduce_sum_i64_wrapping: Reduce<i64, i64>,
 }
 
 /// The index of a comparison in the table's arrays: `enum eqk_cmp`.
@@ -373,6 +375,8 @@ macro_rules! fold {
     };
 }
 
+// Where the host proved no sum overflows (`sum_is_safe`): no check, so no branch a row.
+fold!(sum_i64_wrapping, i64, i64, |s: &mut i64, v: i64| *s = s.wrapping_add(v));
 fold!(min_i64, i64, i64, |m: &mut i64, v: i64| *m = (*m).min(v));
 fold!(max_i64, i64, i64, |m: &mut i64, v: i64| *m = (*m).max(v));
 fold!(sum_f64, f64, f64, |s: &mut f64, v: f64| *s += v);
@@ -419,6 +423,7 @@ macro_rules! reduce {
     };
 }
 
+reduce!(reduce_sum_i64_wrapping, i64, i64, |s: &mut i64, v: i64| *s = s.wrapping_add(v));
 reduce!(reduce_min_i64, i64, i64, |m: &mut i64, v: i64| *m = (*m).min(v));
 reduce!(reduce_max_i64, i64, i64, |m: &mut i64, v: i64| *m = (*m).max(v));
 reduce!(reduce_sum_f64, f64, f64, |s: &mut f64, v: f64| *s += v);
@@ -457,6 +462,8 @@ pub(crate) static RUST: Kernels = Kernels {
     reduce_sum_f64,
     reduce_min_f64,
     reduce_max_f64,
+    sum_i64_wrapping,
+    reduce_sum_i64_wrapping,
 };
 
 #[cfg(test)]
@@ -506,7 +513,9 @@ mod tests {
             reduce_max_i64,
             reduce_sum_f64,
             reduce_min_f64,
-            reduce_max_f64
+            reduce_max_f64,
+            sum_i64_wrapping,
+            reduce_sum_i64_wrapping
         );
         let mut expected: Vec<String> =
             fields.iter().map(|(name, offset)| format!("{name} {offset}")).collect();

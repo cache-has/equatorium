@@ -88,9 +88,9 @@ literals (`Pred::compare`, `Expr`). Division is always in floats, and an integer
 meeting a float is converted to one. `bind` rejects integer arithmetic that could
 overflow on the table, from the smallest and largest value of each column, so no
 backend checks per row; it can reject a query in which no row would overflow.
-A plan runs on any table of the same columns; on one other than it was bound against,
-`Vectorised` and `Compiled` check its arithmetic against that table's ranges once before
-running, and return `Error::Overflow` as `bind` would.
+A plan runs on any table of the same columns, so `Vectorised` and `Compiled` check its
+arithmetic against the ranges of the table they run on, once a run, and return
+`Error::Overflow` as `bind` would.
 `Vectorised` computes each operator over the whole batch, a vector per operator, and
 compares the result as it would a column. `Compiled` builds the expression into the
 generated loop, every operator on every row; its code depends on the operators, their
@@ -111,7 +111,9 @@ All backends give the same result for a plan. A `ResultSet` holds a vector for e
 column, one entry per group; a string key holds codes into its table's strings, which it
 shares rather than copies, so it outlives the table. `row` and `rows` build cells on
 demand. Groups are sorted by the group-by columns, strings in the order of their bytes. A sum of `i64` that overflows on the way is an
-error. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
+error. `Vectorised` and `Compiled` check it row by row unless the table they run on proves it
+cannot overflow: the rows times the largest absolute value its measure can take is at most
+`i64::MAX`; then they add without a check. Minima and maxima of `f64` ignore NaN, and are infinite for a group of nothing
 else.
 
 `Table::from_csv` builds a table from delimited text, for mappings, imports and other

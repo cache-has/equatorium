@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use super::expr::{self, Values};
 use super::kernels::{Average, Fold, Gather, Reduce};
 use super::{Batch, Groups, Selection};
+use crate::plan::sum_is_safe;
 use crate::result::Cell;
 use crate::{Asterism, BoundAgg, BoundExpr, DataType, Error, NumType, Plan, ResultSet, Value};
 
@@ -27,6 +28,8 @@ pub(super) struct Aggregation<'a> {
 /// One aggregate's running values, indexed by group number.
 enum States {
     I64(Vec<i64>),
+    /// An integer sum that the table proves cannot overflow (`sum_is_safe`): added unchecked.
+    SafeSum(Vec<i64>),
     F64(Vec<f64>),
     Avg(Vec<Average>),
 }
@@ -38,6 +41,9 @@ impl<'a> Aggregation<'a> {
             .iter()
             .map(|agg| match (agg, agg.ty()) {
                 (BoundAgg::Avg(_), _) => States::Avg(Vec::new()),
+                (BoundAgg::Sum(e), NumType::I64) if sum_is_safe(asterism, e) => {
+                    States::SafeSum(Vec::new())
+                }
                 (_, NumType::F64) => States::F64(Vec::new()),
                 (_, NumType::I64) => States::I64(Vec::new()),
             })
@@ -157,7 +163,7 @@ impl<'a> Aggregation<'a> {
                 _ if counts.as_ref().is_some_and(|counts| counts[group] == 0) => {
                     Cell::Value(Value::Null)
                 }
-                States::I64(v) => Cell::Value(Value::I64(v[group])),
+                States::I64(v) | States::SafeSum(v) => Cell::Value(Value::I64(v[group])),
                 States::F64(v) => Cell::Value(Value::F64(v[group])),
             })
         })
@@ -220,6 +226,10 @@ fn update(
             if done < n {
                 return Err(Error::Overflow(label.to_owned()));
             }
+        }
+        (States::SafeSum(s), BoundAgg::Sum(e)) => {
+            let kernels = (k.sum_i64_wrapping, k.reduce_sum_i64_wrapping);
+            fold(s, n_groups, 0, group_of, &i64s(e), kernels);
         }
         (States::I64(s), BoundAgg::Min(e)) => {
             let kernels = (k.min_i64, k.reduce_min_i64);

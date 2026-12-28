@@ -328,6 +328,17 @@ impl BoundExpr {
     }
 }
 
+/// Whether a sum of `measure` over any of `asterism`'s rows stays within `i64`, so that it
+/// needs no check: its value lies in `[lo, hi]`, so a partial sum of at most `rows` of them
+/// lies within `rows * max(|lo|, |hi|)`. It rests on every backend adding nothing for a row
+/// that fails or has no value: a computed measure's value on a null row (from its stored 0)
+/// can lie outside `[lo, hi]`.
+pub(crate) fn sum_is_safe(asterism: &Asterism, measure: &BoundExpr) -> bool {
+    let Ok(Some((lo, hi))) = measure.range(asterism) else { return false };
+    let largest = u128::from(lo.unsigned_abs().max(hi.unsigned_abs()));
+    largest * asterism.rows() as u128 <= i64::MAX as u128
+}
+
 /// Whether every integer expression of `plan` stays within `i64` on `asterism`, as `bind`
 /// proved for the table it bound against: backends that do not check each operation run
 /// this once before running the plan on another.
