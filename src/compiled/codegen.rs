@@ -59,6 +59,8 @@ pub struct RegisterLoop {
     layout: Option<Layout>,
     row: RowShape,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
+    /// The compiler that made it.
+    pub generator: Generator,
     _code: CodeMemory,
 }
 
@@ -78,7 +80,7 @@ impl RegisterLoop {
         // sets, which is `Entry`: seven pointer-sized parameters, an i64 as the result,
         // and the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, grouping, layout, row, _code: code })
+        Ok(Self { entry, grouping, layout, row, generator, _code: code })
     }
 
     /// The count and states of one group per number the key can be, in that order, or of

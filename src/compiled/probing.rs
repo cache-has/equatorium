@@ -49,6 +49,8 @@ pub struct ProbingLoop {
     entry: Entry,
     layout: Layout,
     row: RowShape,
+    /// The compiler that made it.
+    pub generator: Generator,
     /// Holds the code `entry` points to, so it must live as long as `entry`.
     _code: CodeMemory,
 }
@@ -61,7 +63,7 @@ impl ProbingLoop {
         // sets, which is `Entry`: nine pointer-sized parameters, an i64 as the result,
         // and the target's default calling convention, which is the C one.
         let entry = unsafe { transmute::<*const u8, Entry>(address) };
-        Ok(Self { entry, layout, row, _code: code })
+        Ok(Self { entry, layout, row, generator, _code: code })
     }
 
     /// `Err` is the state that overflowed.

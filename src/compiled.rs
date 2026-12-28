@@ -57,14 +57,91 @@ impl Backend for Compiled {
 /// Generated code, kept for later plans that need the same.
 #[derive(Default)]
 pub struct Codes {
-    in_registers: HashMap<(Grouping, Option<Layout>, RowShape), RegisterLoop>,
-    probing: HashMap<(Layout, RowShape), ProbingLoop>,
+    in_registers: HashMap<(Grouping, Option<Layout>, RowShape), Cached<RegisterLoop>>,
+    probing: HashMap<(Layout, RowShape), Cached<ProbingLoop>>,
     /// All the time spent compiling, so that a caller can tell what one call spent on it.
     pub compiling: Duration,
     /// How many codes were dropped to make room, ever.
     pub dropped: u64,
     /// Which compiler makes the machine code.
     generator: Generator,
+    /// Which compiler made the code of the last run.
+    last: Generator,
+    /// If the code is promoted to LLVM's once it has run long enough, the factor on LLVM's
+    /// compile in the rule (see `Cached::due`).
+    #[cfg(feature = "llvm")]
+    tiering: Option<f64>,
+}
+
+/// A loop in the cache, with its account for promotion to LLVM's code: an LLVM tier after
+/// Kohn, Leis, Neumann (ICDE 2018), its numbers from the blocks
+/// `llvm-compile` and `llvm-run`.
+struct Cached<L> {
+    code: L,
+    /// What compiling it took, which LLVM's compile is estimated from.
+    #[cfg_attr(not(feature = "llvm"), expect(dead_code, reason = "read only by tiering"))]
+    compile: Duration,
+    /// The time of its runs in this code, timed only where it may still be promoted.
+    spent: Duration,
+    /// Not to be promoted: made through LLVM, LLVM failed on it, or no tiering.
+    settled: bool,
+}
+
+/// A loop that knows the compiler that made it, so that a result names the code that ran.
+trait Made {
+    fn made_by(&self) -> Generator;
+}
+
+impl Made for RegisterLoop {
+    fn made_by(&self) -> Generator {
+        self.generator
+    }
+}
+
+impl Made for ProbingLoop {
+    fn made_by(&self) -> Generator {
+        self.generator
+    }
+}
+
+impl<L> Cached<L> {
+    /// Runs `run` on the code, adding its time to `spent` if it may still be promoted.
+    fn timed<R>(&mut self, run: impl FnOnce(&L) -> R) -> R {
+        if self.settled {
+            return run(&self.code);
+        }
+        let start = Instant::now();
+        let result = run(&self.code);
+        self.spent += start.elapsed();
+        result
+    }
+
+    /// Whether its runs in Cranelift's code have cost what LLVM's compile would, divided by
+    /// the share of a run LLVM saves (`saving`): a loop that stops right after promotion
+    /// loses about `saving` times what it ran, one that keeps going is promoted after a
+    /// bounded multiple of the compile.
+    #[cfg(feature = "llvm")]
+    fn due(&self, factor: f64, saving: f64) -> bool {
+        !self.settled
+            && self.spent.as_secs_f64() * saving
+                >= factor * LLVM_COMPILE_RATIO * self.compile.as_secs_f64()
+    }
+}
+
+/// LLVM's compile at O2 over Cranelift's of the same loop: 17 to 21 in `llvm-compile`.
+#[cfg(feature = "llvm")]
+const LLVM_COMPILE_RATIO: f64 = 20.0;
+
+/// The share of a run LLVM's code saves, by kind of loop, at or under the least `llvm-run`
+/// found (without a group-by 0.06 to 0.28, an array 0.05 to 0.18, a hash table 0.02 to
+/// 0.05). Too high promotes early and loses; too low only delays.
+#[cfg(feature = "llvm")]
+fn saving(grouping: Option<Grouping>) -> f64 {
+    match grouping {
+        Some(Grouping::None) => 0.06,
+        Some(Grouping::InMemory | Grouping::CurrentInRegisters) => 0.10,
+        Some(Grouping::HashTable) | None => 0.02,
+    }
 }
 
 /// `Compiled` with LLVM making the machine code, at an optimisation level for both its
@@ -192,9 +269,17 @@ impl Codes {
         Self { generator: Generator::Llvm(level), ..Self::default() }
     }
 
-    /// The name of the backend whose code this is.
+    /// Code made by Cranelift, each loop promoted to LLVM's at O2 once it has run long
+    /// enough, by `Cached::due` with LLVM's compile scaled by `factor` (1 as measured, 0 to
+    /// promote at once).
+    #[cfg(feature = "llvm")]
+    pub(crate) fn tiered(factor: f64) -> Self {
+        Self { tiering: Some(factor), ..Self::default() }
+    }
+
+    /// The name of the backend whose code ran last.
     pub(crate) fn backend(&self) -> &'static str {
-        match self.generator {
+        match self.last {
             Generator::Cranelift => Compiled.name(),
             #[cfg(feature = "llvm")]
             Generator::Llvm(level) => CompiledLlvm(level).name(),
@@ -236,7 +321,7 @@ impl Codes {
         let finished = match &key {
             None => {
                 let code = self.in_registers(Grouping::None, None, &row.shape)?;
-                code.run(asterism, &row, None).map(|group| {
+                code.timed(|code| code.run(asterism, &row, None)).map(|group| {
                     if group[COUNT] != 0 {
                         groups = group;
                     }
@@ -246,7 +331,7 @@ impl Codes {
                 let grouping =
                     if keeps_current { Grouping::CurrentInRegisters } else { Grouping::InMemory };
                 let code = self.in_registers(grouping, Some(key.layout()), &row.shape)?;
-                code.run(asterism, &row, Some(key)).map(|entries| {
+                code.timed(|code| code.run(asterism, &row, Some(key))).map(|entries| {
                     keys.reserve(entries.len() / group_words * plan.keys.len());
                     groups.reserve(entries.len());
                     let entries = (0..).zip(entries.chunks_exact(group_words));
@@ -273,9 +358,10 @@ impl Codes {
                 let found = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
-                    code.run_hashed(asterism, &row, key, expected)
+                    code.timed(|code| code.run_hashed(asterism, &row, key, expected))
                 } else {
-                    self.probing(key.layout(), &row.shape)?.run(asterism, &row, key, expected)
+                    let code = self.probing(key.layout(), &row.shape)?;
+                    code.timed(|code| code.run(asterism, &row, key, expected))
                 };
                 found.map(|found| {
                     for (group, words) in found.passed() {
@@ -301,24 +387,73 @@ impl Codes {
         grouping: Grouping,
         layout: Option<Layout>,
         row: &RowShape,
-    ) -> Result<&RegisterLoop, Error> {
+    ) -> Result<&mut Cached<RegisterLoop>, Error> {
         let shape = (grouping, layout, row.clone());
-        let generator = self.generator;
-        get_or_compile(
-            &mut self.in_registers,
-            shape,
-            (&mut self.compiling, &mut self.dropped),
-            |shape| RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone(), generator),
-        )
+        let (generator, settled) = (self.generator, self.settled());
+        let compile = |shape: &(Grouping, Option<Layout>, RowShape), generator| {
+            RegisterLoop::compile(shape.0, shape.1.clone(), shape.2.clone(), generator)
+        };
+        let room = (&mut self.compiling, &mut self.dropped);
+        let code = get_or_compile(&mut self.in_registers, shape.clone(), room, settled, |s| {
+            compile(s, generator)
+        })?;
+        #[cfg(feature = "llvm")]
+        if let Some(factor) = self.tiering
+            && code.due(factor, saving(Some(grouping)))
+        {
+            promote(code, &mut self.compiling, |generator| compile(&shape, generator));
+        }
+        self.last = code.code.made_by();
+        Ok(code)
     }
 
-    fn probing(&mut self, layout: Layout, row: &RowShape) -> Result<&ProbingLoop, Error> {
-        let room = (&mut self.compiling, &mut self.dropped);
-        let generator = self.generator;
-        get_or_compile(&mut self.probing, (layout, row.clone()), room, |shape| {
+    fn probing(
+        &mut self,
+        layout: Layout,
+        row: &RowShape,
+    ) -> Result<&mut Cached<ProbingLoop>, Error> {
+        let shape = (layout, row.clone());
+        let (generator, settled) = (self.generator, self.settled());
+        let compile = |shape: &(Layout, RowShape), generator| {
             ProbingLoop::compile(shape.0.clone(), shape.1.clone(), generator)
-        })
+        };
+        let room = (&mut self.compiling, &mut self.dropped);
+        let code = get_or_compile(&mut self.probing, shape.clone(), room, settled, |s| {
+            compile(s, generator)
+        })?;
+        #[cfg(feature = "llvm")]
+        if let Some(factor) = self.tiering
+            && code.due(factor, saving(None))
+        {
+            promote(code, &mut self.compiling, |generator| compile(&shape, generator));
+        }
+        self.last = code.code.made_by();
+        Ok(code)
     }
+
+    /// Whether new code is never to be promoted.
+    fn settled(&self) -> bool {
+        #[cfg(feature = "llvm")]
+        return self.tiering.is_none();
+        #[cfg(not(feature = "llvm"))]
+        true
+    }
+}
+
+/// Replaces the code with LLVM's at O2. If LLVM fails on it, Cranelift's stays: the result
+/// names the code that ran, so nothing is hidden.
+#[cfg(feature = "llvm")]
+fn promote<L>(
+    code: &mut Cached<L>,
+    compiling: &mut Duration,
+    compile: impl FnOnce(Generator) -> Result<L, Error>,
+) {
+    let start = Instant::now();
+    if let Ok(llvm) = compile(Generator::Llvm(Level::O2)) {
+        code.code = llvm;
+    }
+    *compiling += start.elapsed();
+    code.settled = true;
 }
 
 /// The most bytes a plan reads through any one dimension: the rows of its table, times 8,
@@ -334,12 +469,13 @@ fn read_through_one_dimension(asterism: &Asterism, plan: &Plan) -> usize {
 
 /// Adds the time spent making room and compiling to `compiling`, and to `dropped` a code
 /// dropped to make room. A shape already there costs one lookup and no clock.
-fn get_or_compile<'a, K: Eq + Hash, V>(
-    codes: &'a mut HashMap<K, V>,
+fn get_or_compile<'a, K: Eq + Hash, V: Made>(
+    codes: &'a mut HashMap<K, Cached<V>>,
     shape: K,
     (compiling, dropped): (&mut Duration, &mut u64),
+    settled: bool,
     compile: impl FnOnce(&K) -> Result<V, Error>,
-) -> Result<&'a V, Error> {
+) -> Result<&'a mut Cached<V>, Error> {
     let making_room = codes.len() >= MAX_CODES && !codes.contains_key(&shape);
     let start = making_room.then(Instant::now);
     if making_room {
@@ -357,9 +493,12 @@ fn get_or_compile<'a, K: Eq + Hash, V>(
         Entry::Occupied(code) => code.into_mut(),
         Entry::Vacant(place) => {
             let start = start.unwrap_or_else(Instant::now);
+            let compile_start = Instant::now();
             let code = compile(place.key())?;
+            let compile = compile_start.elapsed();
             *compiling += start.elapsed();
-            place.insert(code)
+            let settled = settled || code.made_by() != Generator::Cranelift;
+            place.insert(Cached { code, compile, spent: Duration::ZERO, settled })
         }
     })
 }

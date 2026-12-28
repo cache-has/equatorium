@@ -1670,7 +1670,10 @@ fn columns_of(pred: &BoundPred, columns: &mut Vec<usize>) {
 #[cfg(feature = "llvm")]
 mod llvm {
     use super::{Case, Generator, assert_agrees};
-    use equatorium::{CompiledLlvm, Level};
+    use equatorium::{
+        Aggregate, Asterism, Backend, CmpOp, Column, CompiledLlvm, Engine, Error, Level, Literal,
+        Mode, Pred, Query, Reference, Table, bind,
+    };
 
     const SEEDS: std::ops::Range<u64> = 0..300;
     const GENERATORS: [Generator; 13] = [
@@ -1709,6 +1712,53 @@ mod llvm {
     fn compiled_llvm_o2_agrees_with_reference() {
         for generate in GENERATORS {
             assert_agrees(&CompiledLlvm(Level::O2), generate, SEEDS);
+        }
+    }
+
+    /// Every loop promoted on its first run: the tier's code agrees with `Reference`, and
+    /// the result names it.
+    #[test]
+    fn a_tiered_engine_promoting_at_once_agrees_with_reference() {
+        let engine = Engine::tiered_after(0.0).unwrap();
+        for generate in GENERATORS {
+            for seed in 0..100 {
+                let Case { table, query } = generate(seed);
+                let plan = match bind(&table, &query) {
+                    Ok(plan) => plan,
+                    Err(Error::Overflow(_)) => continue,
+                    Err(e) => panic!("seed {seed}: {e}"),
+                };
+                let expected = Reference.execute(&table, &plan).unwrap();
+                for mode in [Mode::Compile, Mode::Compile, Mode::Auto] {
+                    let found = engine.execute(&table, &plan, mode).unwrap();
+                    assert!(expected.approx_eq(&found.result, 1e-9), "seed {seed}: {plan:#?}");
+                    if mode == Mode::Compile {
+                        assert_eq!(found.backend, "compiled-llvm-O2", "seed {seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A loop runs in Cranelift's code until its runs have paid, then in LLVM's, with the same
+    /// result. A tiny factor makes one run enough.
+    #[test]
+    fn a_loop_is_promoted_once_its_runs_have_paid() {
+        let table =
+            Asterism::from(Table::new(vec![("v", Column::I64((0..100_000).collect()))]).unwrap());
+        let query = Query::new()
+            .filter(Pred::cmp("v", CmpOp::Lt, Literal::I64(60_000)))
+            .aggregate(Aggregate::Sum("v".into()));
+        let plan = bind(&table, &query).unwrap();
+        let engine = Engine::tiered_after(1e-9).unwrap();
+        let first = engine.execute(&table, &plan, Mode::Compile).unwrap();
+        let second = engine.execute(&table, &plan, Mode::Compile).unwrap();
+        assert_eq!((first.backend, second.backend), ("compiled", "compiled-llvm-O2"));
+        assert_eq!(first.result, second.result);
+        // A plain engine never promotes.
+        let plain = Engine::new().unwrap();
+        for _ in 0..3 {
+            assert_eq!(plain.execute(&table, &plan, Mode::Compile).unwrap().backend, "compiled");
         }
     }
 }

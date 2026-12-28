@@ -133,6 +133,27 @@ impl Engine {
         Ok(engine)
     }
 
+    /// An engine whose generated code Cranelift makes, each loop promoted to LLVM's at O2
+    /// once its runs have repaid LLVM's compile: an LLVM tier after Kohn, Leis, Neumann
+    /// (ICDE 2018). A loop is promoted once the time of its runs, times the share LLVM's code
+    /// saves for its kind of loop (6% without a group-by, 10% with an array, 2% with a hash
+    /// table, the least the block `llvm-run` found), reaches LLVM's compile, estimated as 20
+    /// times Cranelift's (`llvm-compile`). A loop's code dropped to make room starts again in
+    /// Cranelift's. The result names the code that ran.
+    #[cfg(feature = "llvm")]
+    pub fn tiered() -> Result<Self, Error> {
+        Self::tiered_after(1.0)
+    }
+
+    /// `tiered` with LLVM's estimated compile scaled by `factor`: 0 promotes every loop at
+    /// its first run, a larger one waits longer.
+    #[cfg(feature = "llvm")]
+    pub fn tiered_after(factor: f64) -> Result<Self, Error> {
+        let engine = Self::new()?;
+        engine.codes.replace(Codes::tiered(factor));
+        Ok(engine)
+    }
+
     pub fn execute(
         &self,
         asterism: &Asterism,
