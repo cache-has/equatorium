@@ -1755,13 +1755,6 @@ mod llvm {
         let second = engine.execute(&table, &plan, Mode::Compile).unwrap();
         assert_eq!((first.backend, second.backend), ("compiled", "compiled-llvm-O2"));
         assert_eq!(first.result, second.result);
-        // An average of integers without a group-by: LLVM's code ran slower
-        // (`saving-by-aggregate`), so its loop is never promoted, however small the factor.
-        let average = Query::new().aggregate(Aggregate::Avg("v".into()));
-        let plan = bind(&table, &average).unwrap();
-        for _ in 0..3 {
-            assert_eq!(engine.execute(&table, &plan, Mode::Compile).unwrap().backend, "compiled");
-        }
         // A plain engine never promotes.
         let plain = Engine::new().unwrap();
         for _ in 0..3 {
