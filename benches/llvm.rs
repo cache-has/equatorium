@@ -1,7 +1,7 @@
 //! What a loop costs to compile through Cranelift and through LLVM at each optimisation
 //! level: the same loop, built as Cranelift's intermediate code, given to either. Each
-//! shape is compiled afresh on an empty table, so the time is the compile and the setup
-//! around it, which is the same for both. LLVM's time is also given by step: writing its
+//! shape is compiled afresh on a table of two rows, so the time is the compile and the
+//! setup around it, which is the same for both. LLVM's time is also given by step: writing its
 //! text, finding the target and making a JIT, parsing, the passes, and the machine code. Prints one line per shape and compiler:
 //! the median and the 10th and 90th percentile in microseconds, and the mean of each step.
 
@@ -21,14 +21,14 @@ const WARM_UP: usize = 5;
 const RUNS: usize = 41;
 
 fn main() {
-    // Empty, so that running costs nothing; `wide` has a range no array can index.
+    // Two rows, so that running costs nothing, and `wide` has a range no array can index.
     let table = Asterism::from(
         Table::new(vec![
-            ("f", Column::I64(vec![])),
-            ("v", Column::I64(vec![])),
-            ("x", Column::F64(vec![])),
-            ("small", Column::I64(vec![])),
-            ("wide", Column::I64(vec![])),
+            ("f", Column::I64(vec![1, 2])),
+            ("v", Column::I64(vec![1, 2])),
+            ("x", Column::F64(vec![1.0, 2.0])),
+            ("small", Column::I64(vec![0, 1])),
+            ("wide", Column::I64(vec![0, 1 << 40])),
         ])
         .expect("distinct names"),
     );
