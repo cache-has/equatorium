@@ -8,8 +8,7 @@ use crate::compiled::{Codes, beats_interpreting, supported};
 use crate::hash::mix;
 use crate::result::Built;
 use crate::{
-    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Compiled, Error, Plan, ResultSet, Values,
-    Vectorised,
+    Asterism, Backend, BoundAgg, BoundExpr, BoundPred, Error, Plan, ResultSet, Values, Vectorised,
 };
 
 /// A query is compiled once its runs have scanned this many rows between them. That is
@@ -126,6 +125,14 @@ impl Engine {
         Ok(Self { mode, codes: RefCell::default(), history: RefCell::default() })
     }
 
+    /// An engine whose generated code LLVM makes, at `level`, in every mode that compiles.
+    #[cfg(feature = "llvm")]
+    pub fn with_llvm(level: crate::Level) -> Result<Self, Error> {
+        let engine = Self::new()?;
+        engine.codes.replace(Codes::through_llvm(level));
+        Ok(engine)
+    }
+
     pub fn execute(
         &self,
         asterism: &Asterism,
@@ -140,8 +147,9 @@ impl Engine {
     }
 
     fn compile(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
-        let (result, _) = self.codes.borrow_mut().execute(asterism, plan, None)?;
-        Ok(Execution { result, backend: Compiled.name(), asterism: asterism.id() })
+        let mut codes = self.codes.borrow_mut();
+        let (result, _) = codes.execute(asterism, plan, None)?;
+        Ok(Execution { result, backend: codes.backend(), asterism: asterism.id() })
     }
 
     fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
@@ -182,7 +190,7 @@ impl Engine {
             if let Some(start) = start {
                 history.run_per_row = Some(per_row(start.elapsed() - compiling));
             }
-            (found, Compiled.name())
+            (found, codes.backend())
         } else {
             let found = Vectorised.run(asterism, plan)?;
             if let Some(start) = start {

@@ -95,9 +95,7 @@ impl Backend for CompiledLlvm {
     }
 
     fn execute(&self, asterism: &Asterism, plan: &Plan) -> Result<ResultSet, Error> {
-        let generator = Generator::Llvm(self.0);
-        let mut codes = Codes { generator, ..Codes::default() };
-        Ok(codes.execute(asterism, plan, None)?.0)
+        Ok(Codes::through_llvm(self.0).execute(asterism, plan, None)?.0)
     }
 }
 
@@ -189,6 +187,20 @@ impl Loop {
 }
 
 impl Codes {
+    #[cfg(feature = "llvm")]
+    pub(crate) fn through_llvm(level: Level) -> Self {
+        Self { generator: Generator::Llvm(level), ..Self::default() }
+    }
+
+    /// The name of the backend whose code this is.
+    pub(crate) fn backend(&self) -> &'static str {
+        match self.generator {
+            Generator::Cranelift => Compiled.name(),
+            #[cfg(feature = "llvm")]
+            Generator::Llvm(level) => CompiledLlvm(level).name(),
+        }
+    }
+
     /// Compiles only what is not there yet. Also returns how many rows passed the filter.
     /// `groups`, if known, is how many groups to expect.
     pub fn execute(

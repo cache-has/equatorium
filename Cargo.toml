@@ -59,3 +59,8 @@ harness = false
 name = "llvm"
 harness = false
 required-features = ["llvm"]
+
+[[bench]]
+name = "llvm_run"
+harness = false
+required-features = ["llvm"]
