@@ -213,6 +213,14 @@ rows passing and table sizes, also one line per cell. `benches/stars.rs` compare
 query that reads attributes through a dimension with the same query over those values
 stored in the fact table, for dimensions of 1,000 to 30 million members, in each mode
 and at two shares of rows passing, and counts how often `Auto` compiled.
+`benches/expressions.rs` times a filter against its number of arithmetic nodes, from 0
+to 16, interpreted and compiled, with the time to compile; `benches/measures.rs` an
+expression in a measure against the same values stored as a column. `benches/cache.rs`
+runs a workload of more filter shapes than the code cache holds. `benches/results.rs`
+times a query as its number of groups grows to 500,000, building the result included.
+`benches/nulls.rs` times a table with none, 1 in 64 or half of its values null.
+`benches/fold.rs` times a roll-up folded from a finer result against the same query
+recomputed.
 
 ```sh
 cargo test
@@ -221,4 +229,10 @@ cargo bench --bench crossover
 cargo bench --bench grid
 cargo bench --bench auto
 cargo bench --bench stars
+cargo bench --bench expressions
+cargo bench --bench measures
+cargo bench --bench cache
+cargo bench --bench results
+cargo bench --bench nulls
+cargo bench --bench fold
 ```
