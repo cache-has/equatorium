@@ -65,8 +65,9 @@ pub struct Codes {
     pub dropped: u64,
     /// Which compiler makes the machine code.
     generator: Generator,
-    /// Which compiler made the code of the last run.
+    /// Which compiler made the code of the last run, and the time spent in it.
     last: Generator,
+    generated: Duration,
     /// If the code is promoted to LLVM's once it has run long enough, the factor on LLVM's
     /// compile in the rule (see `Cached::due`).
     #[cfg(feature = "llvm")]
@@ -102,15 +103,16 @@ impl Made for ProbingLoop {
 }
 
 impl<L> Cached<L> {
-    /// Runs `run` on the code, adding its time to `spent` if it may still be promoted.
-    fn timed<R>(&mut self, run: impl FnOnce(&L) -> R) -> R {
-        if self.settled {
-            return run(&self.code);
-        }
+    /// Runs `run` on the code and times it, adding the time to `spent` if it may still be
+    /// promoted.
+    fn timed<R>(&mut self, run: impl FnOnce(&L) -> R) -> (R, Duration) {
         let start = Instant::now();
         let result = run(&self.code);
-        self.spent += start.elapsed();
-        result
+        let time = start.elapsed();
+        if !self.settled {
+            self.spent += time;
+        }
+        (result, time)
     }
 
     /// Whether its runs in Cranelift's code have cost what LLVM's compile would (`compile`,
@@ -282,6 +284,11 @@ impl Codes {
         Self { tiering: Some(factor), ..Self::default() }
     }
 
+    /// The time the last run spent in generated code.
+    pub(crate) fn generated(&self) -> Duration {
+        self.generated
+    }
+
     /// The name of the backend whose code ran last.
     pub(crate) fn backend(&self) -> &'static str {
         match self.last {
@@ -326,7 +333,9 @@ impl Codes {
         let finished = match &key {
             None => {
                 let code = self.in_registers(Grouping::None, None, &row.shape)?;
-                code.timed(|code| code.run(asterism, &row, None)).map(|group| {
+                let found;
+                (found, self.generated) = code.timed(|code| code.run(asterism, &row, None));
+                found.map(|group| {
                     if group[COUNT] != 0 {
                         groups = group;
                     }
@@ -336,7 +345,9 @@ impl Codes {
                 let grouping =
                     if keeps_current { Grouping::CurrentInRegisters } else { Grouping::InMemory };
                 let code = self.in_registers(grouping, Some(key.layout()), &row.shape)?;
-                code.timed(|code| code.run(asterism, &row, Some(key))).map(|entries| {
+                let found;
+                (found, self.generated) = code.timed(|code| code.run(asterism, &row, Some(key)));
+                found.map(|entries| {
                     keys.reserve(entries.len() / group_words * plan.keys.len());
                     groups.reserve(entries.len());
                     let entries = (0..).zip(entries.chunks_exact(group_words));
@@ -360,7 +371,8 @@ impl Codes {
                     let groups = sample::groups(key);
                     (passing >= 4.0 * groups && groups.is_finite()).then(|| groups.ceil() as usize)
                 });
-                let found = if keeps_current {
+                let found;
+                (found, self.generated) = if keeps_current {
                     let layout = Some(key.layout());
                     let code = self.in_registers(Grouping::HashTable, layout, &row.shape)?;
                     code.timed(|code| code.run_hashed(asterism, &row, key, expected))

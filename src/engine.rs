@@ -38,6 +38,9 @@ pub struct Execution {
     pub result: ResultSet,
     /// The name of the backend that ran.
     pub backend: &'static str,
+    /// Of a run of generated code, the time spent in it: the loop over the rows, without
+    /// compiling, choosing the loop or building the result. `None` for any other run.
+    pub generated: Option<Duration>,
     /// `Asterism::id` of the asterism it ran on, which a fold checks.
     asterism: u64,
 }
@@ -170,7 +173,8 @@ impl Engine {
     fn compile(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
         let mut codes = self.codes.borrow_mut();
         let (result, _) = codes.execute(asterism, plan, None)?;
-        Ok(Execution { result, backend: codes.backend(), asterism: asterism.id() })
+        let (backend, generated) = (codes.backend(), Some(codes.generated()));
+        Ok(Execution { result, backend, generated, asterism: asterism.id() })
     }
 
     fn choose(&self, asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
@@ -195,7 +199,7 @@ impl Engine {
             && (!history.dropped() || history.compiling_pays(asterism.rows()));
         let start = history.dropped().then(Instant::now);
         let per_row = |time: Duration| time.as_secs_f64() / asterism.rows().max(1) as f64;
-        let ((result, passed), backend) = if compile {
+        let ((result, passed), backend, generated) = if compile {
             let mut codes = self.codes.borrow_mut();
             let before = codes.compiling;
             let found = codes.execute(asterism, plan, groups)?;
@@ -211,17 +215,17 @@ impl Engine {
             if let Some(start) = start {
                 history.run_per_row = Some(per_row(start.elapsed() - compiling));
             }
-            (found, codes.backend())
+            (found, codes.backend(), Some(codes.generated()))
         } else {
             let found = Vectorised.run(asterism, plan)?;
             if let Some(start) = start {
                 history.interpreted_per_row = Some(per_row(start.elapsed()));
             }
-            (found, Vectorised.name())
+            (found, Vectorised.name(), None)
         };
         history.groups = Some(result.len());
         history.passing = Some(passed as f64 / asterism.rows() as f64);
-        Ok(Execution { result, backend, asterism: asterism.id() })
+        Ok(Execution { result, backend, generated, asterism: asterism.id() })
     }
 
     /// The result of `plan` computed from `finer`, the result of `finer_plan`, without
@@ -315,7 +319,7 @@ impl Engine {
             })
             .collect();
         let result = result.fold(plan.output.clone(), &keys, &plan.aggs)?;
-        Ok(Execution { result, backend: "fold", asterism: asterism.id() })
+        Ok(Execution { result, backend: "fold", generated: None, asterism: asterism.id() })
     }
 
     /// The result of `plan`, folded from `finer` (the result of `finer_plan`) where that is
@@ -442,7 +446,7 @@ fn fingerprint(plan: &Plan) -> u64 {
 
 fn interpret(asterism: &Asterism, plan: &Plan) -> Result<Execution, Error> {
     let result = Vectorised.run(asterism, plan)?.0;
-    Ok(Execution { result, backend: Vectorised.name(), asterism: asterism.id() })
+    Ok(Execution { result, backend: Vectorised.name(), generated: None, asterism: asterism.id() })
 }
 
 #[cfg(test)]

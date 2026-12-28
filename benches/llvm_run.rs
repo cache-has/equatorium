@@ -6,8 +6,9 @@
 //! then warm runs on three tables in turn, so that the branch predictor cannot learn one
 //! row order. Every compiler must give the same result on every run.
 //!
-//! Prints one line per cell and compiler: the warm median, 10th and 90th percentile, and
-//! the median first run, in microseconds.
+//! Prints one line per cell and compiler: the warm median, 10th and 90th percentile, the
+//! median first run, and the warm median of the time in generated code alone
+//! (`Execution::generated`), in microseconds.
 
 #[allow(dead_code)]
 mod common;
@@ -51,7 +52,7 @@ fn main() {
         ("by array key", |q| q.group_by("small").aggregate(Aggregate::Sum("v".into()))),
         ("by hash key", |q| q.group_by("wide").aggregate(Aggregate::Sum("v".into()))),
     ];
-    println!("shape,rows,pass_percent,compiler,warm_us,p10_us,p90_us,first_us");
+    println!("shape,rows,pass_percent,compiler,warm_us,p10_us,p90_us,first_us,loop_us");
     let mut state = 1;
     for rows in [1 << 16, 1 << 20] {
         let tables: Vec<Asterism> = (0..TABLES).map(|_| table(rows, &mut state)).collect();
@@ -60,10 +61,11 @@ fn main() {
                 let query = shape(Query::new().filter(filter(pass)));
                 let plan = bind(&tables[0], &query).expect("the query names existing columns");
                 for (compiler, label) in COMPILERS.iter().enumerate() {
-                    let (warm, first) = measure(compiler, &tables, &plan);
+                    let (warm, first, generated) = measure(compiler, &tables, &plan);
                     let [median, p10, p90] = warm;
                     println!(
-                        "{name},{rows},{pass},{label},{median:.0},{p10:.0},{p90:.0},{first:.0}"
+                        "{name},{rows},{pass},{label},{median:.0},{p10:.0},{p90:.0},{first:.0},\
+                         {generated:.0}"
                     );
                 }
             }
@@ -71,36 +73,38 @@ fn main() {
     }
 }
 
-/// The warm summary and the median first run, after checking every run against the first
-/// compiler's result for the same table.
-fn measure(compiler: usize, tables: &[Asterism], plan: &Plan) -> ([f64; 3], f64) {
+/// The warm summary, the median first run and the warm median in generated code, after
+/// checking every run against the first compiler's result for the same table.
+fn measure(compiler: usize, tables: &[Asterism], plan: &Plan) -> ([f64; 3], f64, f64) {
     let expected: Vec<ResultSet> = tables.iter().map(|t| run(&engine(0), t, plan).0).collect();
     let mut firsts: Vec<Duration> = (0..FRESH)
         .map(|_| {
-            let (result, time) = run(&engine(compiler), &tables[0], plan);
+            let (result, time, _) = run(&engine(compiler), &tables[0], plan);
             check(&expected[0], &result);
             time
         })
         .collect();
     let first = summary(&mut firsts)[0];
     let engine = engine(compiler);
-    let mut times = Vec::new();
+    let (mut times, mut generated) = (Vec::new(), Vec::new());
     for i in 0..WARM_UP + RUNS {
         let t = i % tables.len();
-        let (result, time) = run(&engine, &tables[t], plan);
+        let (result, time, in_code) = run(&engine, &tables[t], plan);
         check(&expected[t], &result);
         if i >= WARM_UP {
             times.push(time);
+            generated.push(in_code);
         }
     }
-    (summary(&mut times), first)
+    (summary(&mut times), first, summary(&mut generated)[0])
 }
 
-fn run(engine: &Engine, table: &Asterism, plan: &Plan) -> (ResultSet, Duration) {
+fn run(engine: &Engine, table: &Asterism, plan: &Plan) -> (ResultSet, Duration, Duration) {
     let start = Instant::now();
     let execution = engine.execute(black_box(table), black_box(plan), Mode::Compile);
     let time = start.elapsed();
-    (black_box(execution).expect("every shape is supported and its sums fit").result, time)
+    let execution = black_box(execution).expect("every shape is supported and its sums fit");
+    (execution.result, time, execution.generated.expect("a compiled run"))
 }
 
 fn check(expected: &ResultSet, found: &ResultSet) {
