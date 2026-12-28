@@ -131,8 +131,9 @@ impl<L> Cached<L> {
 #[derive(Clone, Copy)]
 struct Promotion {
     /// The share of the time in generated code that LLVM's saves, the same time `spent`
-    /// counts: the least `proven-sums` found at 1M rows over 10 to 90% passing, rounded down
-    /// (without a group-by 0.13 to 0.28, an array 0.11 to 0.18, a hash table 0.02 to 0.06).
+    /// counts: the least found at 1M rows over 10 to 90% passing, rounded down (`proven-sums`,
+    /// `tier-after-proven`): without a group-by 0.06 to 0.23 (four aggregates the least, a
+    /// sum 0.14 to 0.23), an array 0.11 to 0.20, a hash table 0.02 to 0.06.
     /// Too high promotes early and loses; too low only delays.
     saving: f64,
     /// LLVM's compile at O2 in a running engine, in seconds: the median of 46 promotions in
@@ -145,7 +146,7 @@ struct Promotion {
 #[cfg(feature = "llvm")]
 fn promotion(grouping: Option<Grouping>) -> Promotion {
     match grouping {
-        Some(Grouping::None) => Promotion { saving: 0.13, compile: 2.7e-3 },
+        Some(Grouping::None) => Promotion { saving: 0.06, compile: 2.7e-3 },
         Some(Grouping::InMemory | Grouping::CurrentInRegisters) => {
             Promotion { saving: 0.11, compile: 2.8e-3 }
         }
