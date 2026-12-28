@@ -139,8 +139,8 @@ impl Engine {
     /// An engine whose generated code Cranelift makes, each loop promoted to LLVM's at O2
     /// once its runs have repaid LLVM's compile: an LLVM tier after Kohn, Leis, Neumann
     /// (ICDE 2018). A loop is promoted once the time of its runs in generated code, times the
-    /// share of it LLVM's code saves for its kind of loop (8% without a group-by, 13% with an
-    /// array, 4% with a hash table, the least the block `loop-saving` found), reaches LLVM's
+    /// share of it LLVM's code saves for its kind of loop (13% without a group-by, 11% with an
+    /// array, 2% with a hash table, the least the block `proven-sums` found), reaches LLVM's
     /// compile in a running engine for its kind of loop: 2.7, 2.8 and 3.4 ms (`llvm-tier`). A
     /// loop's code dropped to make room starts again in Cranelift's. The result names the code
     /// that ran.
