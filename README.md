@@ -233,7 +233,7 @@ times a query as its number of groups grows to 500,000, building the result incl
 `benches/fold.rs` times a roll-up folded from a finer result against the same query
 recomputed. `benches/llvm.rs` times compiling a loop through Cranelift and through LLVM
 at each level, by step; `benches/llvm_run.rs` times the code each makes, warm and on a first
-run.
+run; `benches/llvm_tier.rs` a tiered engine against a plain one over whole workloads.
 
 ```sh
 cargo test
@@ -250,4 +250,5 @@ cargo bench --bench nulls
 cargo bench --bench fold
 cargo bench --features llvm --bench llvm
 cargo bench --features llvm --bench llvm_run
+cargo bench --features llvm --bench llvm_tier
 ```
