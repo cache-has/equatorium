@@ -129,9 +129,10 @@ impl<L> Cached<L> {
 #[cfg(feature = "llvm")]
 #[derive(Clone, Copy)]
 struct Promotion {
-    /// The share of a run LLVM's code saves, at or under the least `llvm-run` found (without a
-    /// group-by 0.06 to 0.28, an array 0.05 to 0.18, a hash table 0.02 to 0.05). Too high
-    /// promotes early and loses; too low only delays.
+    /// The share of the time in generated code that LLVM's saves, the same time `spent`
+    /// counts: the least `loop-saving` found at 1M rows over 10 to 90% passing, rounded down
+    /// (without a group-by 0.08 to 0.28, an array 0.14 to 0.19, a hash table 0.04 to 0.06).
+    /// Too high promotes early and loses; too low only delays.
     saving: f64,
     /// LLVM's compile at O2 in a running engine, in seconds: the median of 46 promotions in
     /// `llvm-tier` (1.5 to 4.8 ms). Not estimated from Cranelift's compile of the loop, which
@@ -143,11 +144,11 @@ struct Promotion {
 #[cfg(feature = "llvm")]
 fn promotion(grouping: Option<Grouping>) -> Promotion {
     match grouping {
-        Some(Grouping::None) => Promotion { saving: 0.06, compile: 2.7e-3 },
+        Some(Grouping::None) => Promotion { saving: 0.08, compile: 2.7e-3 },
         Some(Grouping::InMemory | Grouping::CurrentInRegisters) => {
-            Promotion { saving: 0.10, compile: 2.8e-3 }
+            Promotion { saving: 0.13, compile: 2.8e-3 }
         }
-        Some(Grouping::HashTable) | None => Promotion { saving: 0.02, compile: 3.4e-3 },
+        Some(Grouping::HashTable) | None => Promotion { saving: 0.04, compile: 3.4e-3 },
     }
 }
 
